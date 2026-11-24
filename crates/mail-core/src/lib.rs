@@ -3,6 +3,7 @@
 //! Mail backend for COSMIC Mail: accounts, IMAP sync into a local SQLite
 //! cache, message bodies, flags and SMTP sending. Independent of the UI.
 
+pub mod autoconfig;
 pub mod config;
 pub mod db;
 pub mod error;

@@ -20,6 +20,7 @@ use crate::pages::{message_list, reader};
 pub const APP_ID: &str = "io.github.satyakommula96.CosmicMail";
 const LIST_LIMIT: usize = 500;
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
 
 /// What a sidebar entry opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,9 @@ pub enum Message {
     OpenAddAccount,
     CloseDrawer,
     Form(add_account::Msg),
+    /// Debounce finished for lookup generation `u64`.
+    StartLookup(u64),
+    Discovered(u64, mail_core::autoconfig::Discovered),
     SubmitAccount,
     AccountAdded(Result<Account, String>),
     DismissNotice,
@@ -213,8 +217,40 @@ impl cosmic::Application for App {
                 self.core.window.show_context = false;
             }
             Message::Form(msg) => {
-                if let Some(form) = &mut self.form {
-                    form.update(msg);
+                let Some(form) = &mut self.form else {
+                    return Task::none();
+                };
+                let email_changed = matches!(msg, add_account::Msg::Email(_));
+                form.update(msg);
+                if email_changed && form.wants_lookup() {
+                    let generation = form.lookup_gen;
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(LOOKUP_DEBOUNCE).await;
+                        Message::StartLookup(generation)
+                    });
+                }
+            }
+            Message::StartLookup(generation) => {
+                let Some(form) = &mut self.form else {
+                    return Task::none();
+                };
+                if form.lookup_gen != generation || !form.wants_lookup() {
+                    return Task::none();
+                }
+                form.lookup = add_account::Lookup::Searching;
+                let (name, email) = (form.name.clone(), form.email.trim().to_owned());
+                return cosmic::task::future(async move {
+                    Message::Discovered(
+                        generation,
+                        mail_core::autoconfig::discover(&name, &email).await,
+                    )
+                });
+            }
+            Message::Discovered(generation, found) => {
+                if let Some(form) = &mut self.form
+                    && form.lookup_gen == generation
+                {
+                    form.apply(found);
                 }
             }
             Message::SubmitAccount => {
@@ -291,6 +327,8 @@ impl cosmic::Application for App {
         let form = self.form.as_ref()?;
         let connect = if form.busy {
             widget::button::suggested(fl!("connecting"))
+        } else if form.lookup == add_account::Lookup::Searching {
+            widget::button::suggested(fl!("connect"))
         } else {
             widget::button::suggested(fl!("connect")).on_press(Message::SubmitAccount)
         };

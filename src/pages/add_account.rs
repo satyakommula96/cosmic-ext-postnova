@@ -5,6 +5,7 @@
 use cosmic::iced::Length;
 use cosmic::prelude::*;
 use cosmic::widget::{self, settings};
+use mail_core::autoconfig::{Discovered, Source};
 use mail_core::config::{self, AccountConfig, Security, ServerConfig};
 
 use crate::fl;
@@ -27,8 +28,19 @@ pub enum Msg {
     SmtpSecurity(usize),
 }
 
+/// Progress of the automatic server lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Idle,
+    Searching,
+    Found { source: Source, oauth_only: bool },
+}
+
 #[derive(Debug, Clone)]
 pub struct Form {
+    /// Bumped on every address change so stale lookups are ignored.
+    pub lookup_gen: u64,
+    pub lookup: Lookup,
     pub name: String,
     pub email: String,
     pub password: String,
@@ -51,6 +63,8 @@ pub struct Form {
 impl Default for Form {
     fn default() -> Self {
         Self {
+            lookup_gen: 0,
+            lookup: Lookup::Idle,
             name: String::new(),
             email: String::new(),
             password: String::new(),
@@ -85,6 +99,8 @@ impl Form {
                     self.username = v.clone();
                 }
                 self.email = v;
+                self.lookup_gen += 1;
+                self.lookup = Lookup::Idle;
                 if !self.edited_servers {
                     self.fill_servers();
                 }
@@ -119,6 +135,66 @@ impl Form {
         self.smtp_host = c.smtp.host;
         self.smtp_port = c.smtp.port.to_string();
         self.smtp_security = index(c.smtp.security);
+    }
+
+    /// Whether the address is complete enough to look up its servers.
+    pub fn wants_lookup(&self) -> bool {
+        !self.edited_servers
+            && self
+                .email
+                .trim()
+                .rsplit_once('@')
+                .is_some_and(|(local, domain)| {
+                    !local.is_empty() && domain.contains('.') && !domain.ends_with('.')
+                })
+    }
+
+    /// Fills the server fields from a finished lookup.
+    pub fn apply(&mut self, d: Discovered) {
+        self.lookup = Lookup::Found {
+            source: d.source,
+            oauth_only: d.oauth_only,
+        };
+        if self.edited_servers {
+            return;
+        }
+        let index = |s: Security| SECURITY.iter().position(|x| *x == s).unwrap_or(0);
+        let c = d.config;
+        self.username = c.username;
+        self.imap_host = c.imap.host;
+        self.imap_port = c.imap.port.to_string();
+        self.imap_security = index(c.imap.security);
+        self.smtp_host = c.smtp.host;
+        self.smtp_port = c.smtp.port.to_string();
+        self.smtp_security = index(c.smtp.security);
+        // A guess is unverified: show the fields so they can be checked.
+        if matches!(
+            self.lookup,
+            Lookup::Found {
+                source: Source::Guess,
+                ..
+            }
+        ) {
+            self.advanced = true;
+        }
+    }
+
+    fn lookup_status(&self) -> Option<String> {
+        Some(match &self.lookup {
+            Lookup::Idle => return None,
+            Lookup::Searching => fl!("lookup-searching"),
+            Lookup::Found { source, .. } => match source {
+                Source::Preset(name) => fl!("lookup-found", provider = name.to_string()),
+                Source::Provider(name) if !name.is_empty() => {
+                    fl!("lookup-found", provider = name.as_str())
+                }
+                Source::Provider(_) => fl!("lookup-found-domain"),
+                Source::MailHost(host) => fl!("lookup-hosted", host = host.as_str()),
+                Source::Srv => fl!("lookup-dns"),
+                Source::Probe => fl!("lookup-probe"),
+                Source::Guess => fl!("lookup-guess"),
+            },
+        })
     }
 
     /// The account settings, or a message saying what is missing.
@@ -187,8 +263,20 @@ impl Form {
                 .width(Length::Fill)
                 .into(),
             ]));
+        if let Some(status) = self.lookup_status() {
+            account = account.add(widget::text::caption(status));
+        }
         if let Some(hint) = hint {
             account = account.add(widget::text::caption(hint));
+        }
+        if matches!(
+            self.lookup,
+            Lookup::Found {
+                oauth_only: true,
+                ..
+            }
+        ) {
+            account = account.add(widget::warning(fl!("lookup-oauth-only")));
         }
 
         let mut column = widget::column::with_capacity(4)

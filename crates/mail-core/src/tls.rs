@@ -10,7 +10,7 @@ use tokio_rustls::rustls::{self, ClientConfig, pki_types::ServerName};
 
 use crate::error::{Error, Result};
 
-fn config() -> Result<Arc<ClientConfig>> {
+pub(crate) fn config() -> Result<Arc<ClientConfig>> {
     static CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
