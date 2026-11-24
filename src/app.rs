@@ -1,36 +1,69 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
+
+use cosmic::app::context_drawer::{self, ContextDrawer};
 use cosmic::app::{Core, Task};
-use cosmic::iced::Length;
+use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, icon, nav_bar};
-use mail_core::demo::DemoStore;
-use mail_core::models::{FolderId, FolderRole, MessageId, MessageSummary};
+use mail_core::MailService;
+use mail_core::events::Event;
+use mail_core::models::*;
 
 use crate::fl;
+use crate::pages::add_account::{self, Form};
 use crate::pages::{message_list, reader};
 
 pub const APP_ID: &str = "io.github.satyakommula96.CosmicMail";
+const LIST_LIMIT: usize = 500;
+const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// What a sidebar entry opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mailbox {
     Unified,
+    /// The account row; shows that account's inbox.
+    Account(AccountId),
     Folder(FolderId),
+}
+
+pub enum BodyState {
+    Loading,
+    Loaded(MessageBody),
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    SelectMessage(MessageId),
+    Core(Event),
+    Refresh,
+    Done(Result<(), String>),
+    Open(MessageId),
+    BodyLoaded(MessageId, Result<MessageBody, String>),
     SetUnread(MessageId, bool),
+    SetFlagged(MessageId, bool),
+    OpenAddAccount,
+    CloseDrawer,
+    Form(add_account::Msg),
+    SubmitAccount,
+    AccountAdded(Result<Account, String>),
+    DismissNotice,
 }
 
 pub struct App {
     core: Core,
     nav: nav_bar::Model,
-    store: DemoStore,
+    service: Result<MailService, String>,
+    accounts: Vec<Account>,
     messages: Vec<MessageSummary>,
     selected: Option<MessageId>,
+    body: Option<BodyState>,
+    syncing: HashSet<AccountId>,
+    form: Option<Form>,
+    notice: Option<String>,
 }
 
 impl cosmic::Application for App {
@@ -48,65 +81,283 @@ impl cosmic::Application for App {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
+        let service = MailService::open_default().map_err(|e| e.to_string());
         let mut app = App {
             core,
             nav: nav_bar::Model::default(),
-            store: DemoStore::new(),
+            service,
+            accounts: Vec::new(),
             messages: Vec::new(),
             selected: None,
+            body: None,
+            syncing: HashSet::new(),
+            form: None,
+            notice: None,
         };
-        app.rebuild_nav();
-        app.reload_messages();
+        app.reload();
         let title = match app.core.main_window_id() {
             Some(id) => app.set_window_title(fl!("app-title"), id),
             None => Task::none(),
         };
-        (app, title)
+        let sync = app.sync_all();
+        (app, Task::batch([title, sync]))
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav)
+        (!self.accounts.is_empty()).then_some(&self.nav)
     }
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
         self.selected = None;
+        self.body = None;
         self.reload_messages();
         Task::none()
     }
 
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![cosmic::iced::time::every(SYNC_INTERVAL).map(|_| Message::Refresh)];
+        if let Ok(service) = &self.service {
+            subs.push(Subscription::run_with(Events(service.clone()), |events| {
+                futures::stream::unfold(events.0.subscribe(), |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(event) => return Some((Message::Core(event), rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+            }));
+        }
+        Subscription::batch(subs)
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::SelectMessage(id) => {
-                self.selected = Some(id);
-                self.set_unread(id, false);
+            Message::Core(event) => match event {
+                Event::SyncStarted(id) => {
+                    self.syncing.insert(id);
+                }
+                Event::SyncFinished(id) => {
+                    self.syncing.remove(&id);
+                }
+                Event::SyncFailed(id, error) => {
+                    self.syncing.remove(&id);
+                    let name = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.config.email.clone());
+                    self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
+                }
+                Event::MailboxChanged(_) => self.reload(),
+            },
+            Message::Refresh => return self.sync_all(),
+            Message::Done(result) => {
+                if let Err(e) = result {
+                    self.notice = Some(e);
+                }
             }
-            Message::SetUnread(id, unread) => self.set_unread(id, unread),
+            Message::Open(id) => {
+                self.selected = Some(id);
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let mut tasks = vec![];
+                if self.messages.iter().any(|m| m.id == id && m.unread) {
+                    tasks.push(self.set_unread(id, false));
+                }
+                match service.cached_body(id) {
+                    Ok(Some(body)) => self.body = Some(BodyState::Loaded(body)),
+                    _ => {
+                        self.body = Some(BodyState::Loading);
+                        tasks.push(cosmic::task::future(async move {
+                            Message::BodyLoaded(
+                                id,
+                                service.body(id).await.map_err(|e| e.to_string()),
+                            )
+                        }));
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Message::BodyLoaded(id, result) => {
+                if self.selected == Some(id) {
+                    self.body = Some(match result {
+                        Ok(body) => BodyState::Loaded(body),
+                        Err(e) => BodyState::Failed(e),
+                    });
+                }
+            }
+            Message::SetUnread(id, unread) => return self.set_unread(id, unread),
+            Message::SetFlagged(id, flagged) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    Message::Done(
+                        service
+                            .set_flagged(id, flagged)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+            }
+            Message::OpenAddAccount => {
+                self.form = Some(Form::default());
+                self.core.window.show_context = true;
+            }
+            Message::CloseDrawer => {
+                self.form = None;
+                self.core.window.show_context = false;
+            }
+            Message::Form(msg) => {
+                if let Some(form) = &mut self.form {
+                    form.update(msg);
+                }
+            }
+            Message::SubmitAccount => {
+                let (Some(form), Ok(service)) = (&mut self.form, self.service.clone()) else {
+                    return Task::none();
+                };
+                match form.config() {
+                    Err(e) => form.error = Some(e),
+                    Ok(config) => {
+                        form.busy = true;
+                        let password = form.password.clone();
+                        return cosmic::task::future(async move {
+                            Message::AccountAdded(
+                                service
+                                    .add_account(config, password)
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                            )
+                        });
+                    }
+                }
+            }
+            Message::AccountAdded(result) => match result {
+                Ok(account) => {
+                    self.form = None;
+                    self.core.window.show_context = false;
+                    self.reload();
+                    let Ok(service) = self.service.clone() else {
+                        return Task::none();
+                    };
+                    return cosmic::task::future(async move {
+                        Message::Done(
+                            service
+                                .sync_account(account.id)
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+                Err(e) => {
+                    if let Some(form) = &mut self.form {
+                        form.busy = false;
+                        form.error = Some(e);
+                    }
+                }
+            },
+            Message::DismissNotice => self.notice = None,
         }
         Task::none()
     }
 
+    fn header_end(&self) -> Vec<Element<'_, Message>> {
+        if self.service.is_err() {
+            return vec![];
+        }
+        let refresh = widget::button::icon(icon::from_name("view-refresh-symbolic"))
+            .tooltip(if self.syncing.is_empty() {
+                fl!("refresh")
+            } else {
+                fl!("syncing")
+            })
+            .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh));
+        let add = widget::button::icon(icon::from_name("list-add-symbolic"))
+            .tooltip(fl!("add-account"))
+            .on_press(Message::OpenAddAccount);
+        vec![refresh.into(), add.into()]
+    }
+
+    fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
+        if !self.core.window.show_context {
+            return None;
+        }
+        let form = self.form.as_ref()?;
+        let connect = if form.busy {
+            widget::button::suggested(fl!("connecting"))
+        } else {
+            widget::button::suggested(fl!("connect")).on_press(Message::SubmitAccount)
+        };
+        let footer = widget::row::with_capacity(3)
+            .spacing(cosmic::theme::spacing().space_xs)
+            .push(widget::space::horizontal())
+            .push(widget::button::standard(fl!("cancel")).on_press(Message::CloseDrawer))
+            .push(connect);
+        Some(
+            context_drawer::context_drawer(form.view().map(Message::Form), Message::CloseDrawer)
+                .title(fl!("add-account"))
+                .footer(footer),
+        )
+    }
+
     fn view(&self) -> Element<'_, Message> {
-        let accounts = self.store.accounts();
-        let show_account = matches!(self.active_mailbox(), Some(Mailbox::Unified));
-        let list = message_list::view(&self.messages, self.selected, accounts, show_account);
+        let spacing = cosmic::theme::spacing();
+        if let Err(e) = &self.service {
+            return widget::container(widget::text::body(fl!("storage-error", error = e.as_str())))
+                .center(Length::Fill)
+                .into();
+        }
 
-        let selected = self.selected.and_then(|id| {
-            let summary = self.messages.iter().find(|m| m.id == id)?;
-            Some((summary, self.store.body(id)?))
-        });
-        let reader = reader::view(selected);
+        if self.accounts.is_empty() {
+            let welcome = widget::column::with_capacity(3)
+                .spacing(spacing.space_s)
+                .align_x(Alignment::Center)
+                .push(widget::text::title3(fl!("welcome")))
+                .push(widget::text::body(fl!("welcome-body")))
+                .push(
+                    widget::button::suggested(fl!("add-account")).on_press(Message::OpenAddAccount),
+                );
+            return widget::container(welcome).center(Length::Fill).into();
+        }
 
-        // On narrow windows show one pane at a time.
+        let show_account =
+            matches!(self.active_mailbox(), Some(Mailbox::Unified)) && self.accounts.len() > 1;
+        let mut list = widget::column::with_capacity(2);
+        if let Some(notice) = &self.notice {
+            list = list.push(
+                widget::container(
+                    widget::warning(notice.as_str()).on_close(Message::DismissNotice),
+                )
+                .padding(spacing.space_xs),
+            );
+        }
+        let list = list.push(message_list::view(
+            &self.messages,
+            self.selected,
+            &self.accounts,
+            show_account,
+        ));
+
+        let selected = self
+            .selected
+            .and_then(|id| self.messages.iter().find(|m| m.id == id));
+        let reader = reader::view(selected, self.body.as_ref());
+
         if self.core.is_condensed() {
-            return if self.selected.is_some() {
+            return if selected.is_some() {
                 reader
             } else {
-                list
+                list.into()
             };
         }
 
-        widget::row::with_capacity(4)
+        widget::row::with_capacity(3)
             .push(
                 widget::container(list)
                     .width(Length::Fixed(380.0))
@@ -122,8 +373,23 @@ impl cosmic::Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
-        self.selected = None;
+        if self.core.window.show_context {
+            self.form = None;
+            self.core.window.show_context = false;
+        } else {
+            self.selected = None;
+            self.body = None;
+        }
         Task::none()
+    }
+}
+
+/// Hashable handle so the event subscription is created once.
+struct Events(MailService);
+
+impl Hash for Events {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        "mail-core-events".hash(state);
     }
 }
 
@@ -132,78 +398,145 @@ impl App {
         self.nav.active_data::<Mailbox>().copied()
     }
 
-    fn rebuild_nav(&mut self) {
-        let active = self.active_mailbox();
-        self.nav.clear();
-        self.nav
-            .insert()
-            .text(fl!("all-inboxes"))
-            .icon(icon::from_name("mail-inbox-symbolic"))
-            .data(Mailbox::Unified);
+    fn sync_all(&self) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        if self.accounts.is_empty() {
+            return Task::none();
+        }
+        // Per-account failures arrive as SyncFailed events.
+        cosmic::task::future(async move {
+            let _ = service.sync_all().await;
+            Message::Done(Ok(()))
+        })
+    }
 
-        for account in self.store.accounts() {
-            let folders = self.store.folders(account.id);
-            let mut first = true;
-            for folder in folders {
-                let label = match folder.unread {
-                    0 => folder_label(folder.role, &folder.name),
-                    n => format!("{}  ({n})", folder_label(folder.role, &folder.name)),
-                };
-                let entry = self
-                    .nav
+    fn set_unread(&mut self, id: MessageId, unread: bool) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        if let Some(m) = self.messages.iter_mut().find(|m| m.id == id) {
+            m.unread = unread;
+        }
+        cosmic::task::future(async move {
+            Message::Done(
+                service
+                    .set_unread(id, unread)
+                    .await
+                    .map_err(|e| e.to_string()),
+            )
+        })
+    }
+
+    /// Re-reads accounts, folders and messages from the cache.
+    fn reload(&mut self) {
+        let Ok(service) = &self.service else { return };
+        self.accounts = service.accounts().unwrap_or_default();
+        self.rebuild_nav();
+        self.reload_messages();
+    }
+
+    fn rebuild_nav(&mut self) {
+        let Ok(service) = &self.service else { return };
+        let active = self.active_mailbox();
+        let folders: HashMap<AccountId, Vec<Folder>> = self
+            .accounts
+            .iter()
+            .map(|a| (a.id, service.folders(a.id).unwrap_or_default()))
+            .collect();
+
+        self.nav.clear();
+        if self.accounts.len() > 1 {
+            let unread: u32 = folders
+                .values()
+                .flatten()
+                .filter(|f| f.role == Some(FolderRole::Inbox))
+                .map(|f| f.unread)
+                .sum();
+            self.nav
+                .insert()
+                .text(with_count(fl!("all-inboxes"), unread))
+                .icon(icon::from_name("mail-inbox-symbolic"))
+                .data(Mailbox::Unified);
+        }
+        for account in &self.accounts {
+            self.nav
+                .insert()
+                .text(account.config.email.clone())
+                .icon(icon::from_name("avatar-default-symbolic"))
+                .divider_above(self.accounts.len() > 1 || account.id != self.accounts[0].id)
+                .data(Mailbox::Account(account.id));
+            for folder in folders.get(&account.id).into_iter().flatten() {
+                self.nav
                     .insert()
-                    .text(label)
+                    .text(with_count(folder_label(folder), folder.unread))
                     .icon(icon::from_name(folder_icon(folder.role)))
-                    .indent(if first { 0 } else { 1 })
-                    .divider_above(first)
+                    .indent(1)
                     .data(Mailbox::Folder(folder.id));
-                if first {
-                    // The account's inbox doubles as its header in Phase 0.
-                    entry.text(format!(
-                        "{} — {}",
-                        account.name,
-                        folder_label(folder.role, &folder.name)
-                    ));
-                }
-                first = false;
             }
         }
 
-        let target = active.unwrap_or(Mailbox::Unified);
-        let id = self
-            .nav
-            .iter()
-            .find(|id| self.nav.data::<Mailbox>(*id) == Some(&target));
-        if let Some(id) = id {
-            self.nav.activate(id);
+        let target = active.or_else(|| {
+            self.nav
+                .iter()
+                .next()
+                .and_then(|id| self.nav.data::<Mailbox>(id).copied())
+        });
+        let found = target.and_then(|t| {
+            self.nav
+                .iter()
+                .find(|id| self.nav.data::<Mailbox>(*id) == Some(&t))
+        });
+        if let Some(id) = found.or_else(|| self.nav.iter().next()) {
+            self.nav.activate(id)
         }
     }
 
     fn reload_messages(&mut self) {
-        self.messages = match self.active_mailbox() {
-            Some(Mailbox::Folder(id)) => self.store.messages(id),
-            _ => self.store.unified_inbox(),
+        let Ok(service) = &self.service else { return };
+        let result = match self.active_mailbox() {
+            Some(Mailbox::Folder(id)) => service.messages(id, LIST_LIMIT),
+            Some(Mailbox::Account(account)) => {
+                let inbox = service
+                    .folders(account)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|f| f.role == Some(FolderRole::Inbox));
+                match inbox {
+                    Some(f) => service.messages(f.id, LIST_LIMIT),
+                    None => Ok(vec![]),
+                }
+            }
+            Some(Mailbox::Unified) | None => service.unified_inbox(LIST_LIMIT),
         };
-    }
-
-    fn set_unread(&mut self, id: MessageId, unread: bool) {
-        self.store.set_unread(id, unread);
-        if let Some(m) = self.messages.iter_mut().find(|m| m.id == id) {
-            m.unread = unread;
+        self.messages = result.unwrap_or_default();
+        if let Some(id) = self.selected
+            && !self.messages.iter().any(|m| m.id == id)
+        {
+            self.selected = None;
+            self.body = None;
         }
-        self.rebuild_nav();
     }
 }
 
-fn folder_label(role: Option<FolderRole>, name: &str) -> String {
-    match role {
+fn with_count(label: String, count: u32) -> String {
+    if count == 0 {
+        label
+    } else {
+        format!("{label}  {count}")
+    }
+}
+
+fn folder_label(folder: &Folder) -> String {
+    match folder.role {
         Some(FolderRole::Inbox) => fl!("folder-inbox"),
         Some(FolderRole::Drafts) => fl!("folder-drafts"),
         Some(FolderRole::Sent) => fl!("folder-sent"),
         Some(FolderRole::Archive) => fl!("folder-archive"),
         Some(FolderRole::Junk) => fl!("folder-junk"),
         Some(FolderRole::Trash) => fl!("folder-trash"),
-        None => name.to_owned(),
+        None => folder.name.clone(),
     }
 }
 

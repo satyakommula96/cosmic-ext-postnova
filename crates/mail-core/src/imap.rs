@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! IMAP access: connecting, listing folders and syncing them into the cache.
+
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use async_imap::types::{Flag, NameAttribute};
+use chrono::Utc;
+use futures::TryStreamExt;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::config::{Security, ServerConfig};
+use crate::db::{Db, NewMessage};
+use crate::error::{Error, Result};
+use crate::models::{Folder, FolderRole};
+use crate::parse;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many of the newest messages to fetch the first time a folder syncs.
+pub const INITIAL_WINDOW: u32 = 300;
+const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
+
+#[derive(Debug)]
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
+            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub type Session = async_imap::Session<Stream>;
+
+/// Connects and logs in.
+pub async fn connect(server: &ServerConfig, username: &str, password: &str) -> Result<Session> {
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let tcp = TcpStream::connect((server.host.as_str(), server.port)).await?;
+        let client = match server.security {
+            Security::Tls => {
+                let tls = crate::tls::connect(tcp, &server.host).await?;
+                let mut client = async_imap::Client::new(Stream::Tls(Box::new(tls)));
+                read_greeting(&mut client).await?;
+                client
+            }
+            Security::StartTls => {
+                let mut client = async_imap::Client::new(Stream::Plain(tcp));
+                read_greeting(&mut client).await?;
+                client.run_command_and_check_ok("STARTTLS", None).await?;
+                let Stream::Plain(tcp) = client.into_inner() else {
+                    unreachable!()
+                };
+                let tls = crate::tls::connect(tcp, &server.host).await?;
+                async_imap::Client::new(Stream::Tls(Box::new(tls)))
+            }
+            Security::None => {
+                let mut client = async_imap::Client::new(Stream::Plain(tcp));
+                read_greeting(&mut client).await?;
+                client
+            }
+        };
+        client
+            .login(username, password)
+            .await
+            .map_err(|(e, _)| match e {
+                async_imap::error::Error::No(msg) | async_imap::error::Error::Bad(msg) => {
+                    Error::Auth(msg)
+                }
+                other => Error::Imap(other),
+            })
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
+}
+
+async fn read_greeting(client: &mut async_imap::Client<Stream>) -> Result<()> {
+    client
+        .read_response()
+        .await?
+        .ok_or_else(|| Error::Io(std::io::ErrorKind::UnexpectedEof.into()))?;
+    Ok(())
+}
+
+/// Lists selectable folders as (path, display name, role).
+pub async fn list_folders(
+    session: &mut Session,
+) -> Result<Vec<(String, String, Option<FolderRole>)>> {
+    let names: Vec<_> = session
+        .list(Some(""), Some("*"))
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+
+    let mut folders: Vec<(String, String, Option<FolderRole>)> = Vec::new();
+    for n in &names {
+        let attrs = n.attributes();
+        // Virtual folders duplicate everything else; skip them for now.
+        if attrs.iter().any(|a| {
+            matches!(
+                a,
+                NameAttribute::NoSelect | NameAttribute::All | NameAttribute::Flagged
+            )
+        }) {
+            continue;
+        }
+        let path = n.name().to_owned();
+        let role = if path.eq_ignore_ascii_case("INBOX") {
+            Some(FolderRole::Inbox)
+        } else {
+            attrs.iter().find_map(|a| match a {
+                NameAttribute::Sent => Some(FolderRole::Sent),
+                NameAttribute::Drafts => Some(FolderRole::Drafts),
+                NameAttribute::Trash => Some(FolderRole::Trash),
+                NameAttribute::Junk => Some(FolderRole::Junk),
+                NameAttribute::Archive => Some(FolderRole::Archive),
+                _ => None,
+            })
+        };
+        let leaf = match n.delimiter() {
+            Some(d) if !d.is_empty() => path.rsplit(d).next().unwrap_or(&path),
+            _ => &path,
+        };
+        folders.push((path.clone(), decode_utf7(leaf), role));
+    }
+
+    // Servers without SPECIAL-USE: guess roles from common names.
+    for (role, guesses) in [
+        (
+            FolderRole::Sent,
+            &["sent", "sent items", "sent messages", "sent mail"][..],
+        ),
+        (FolderRole::Drafts, &["drafts"][..]),
+        (
+            FolderRole::Trash,
+            &["trash", "deleted items", "deleted messages", "bin"][..],
+        ),
+        (
+            FolderRole::Junk,
+            &["junk", "spam", "junk e-mail", "junk email"][..],
+        ),
+        (FolderRole::Archive, &["archive", "archives"][..]),
+    ] {
+        if folders.iter().any(|f| f.2 == Some(role)) {
+            continue;
+        }
+        if let Some(f) = folders
+            .iter_mut()
+            .find(|f| f.2.is_none() && guesses.contains(&f.1.to_lowercase().as_str()))
+        {
+            f.2 = Some(role);
+        }
+    }
+    Ok(folders)
+}
+
+/// Brings one folder's cache up to date: new headers, changed flags and
+/// removed messages. Returns how many new messages arrived.
+pub async fn sync_folder(
+    session: &mut Session,
+    db: &std::sync::Mutex<Db>,
+    folder: &Folder,
+) -> Result<usize> {
+    let mailbox = session.examine(&folder.path).await?;
+    drain(session);
+    if let Some(v) = mailbox.uid_validity {
+        db.lock().unwrap().set_uid_validity(folder.id, v)?;
+    }
+    if mailbox.exists == 0 {
+        db.lock().unwrap().retain_uids(folder.id, &HashSet::new())?;
+        return Ok(0);
+    }
+
+    let known_max = db.lock().unwrap().max_uid(folder.id)?;
+
+    // Flags of everything we already know, and which UIDs still exist.
+    if let Some(max) = known_max {
+        let fetches: Vec<_> = session
+            .uid_fetch(format!("1:{max}"), "(UID FLAGS)")
+            .await?
+            .try_collect()
+            .await?;
+        let flags: Vec<(u32, bool, bool)> = fetches
+            .iter()
+            .filter_map(|f| {
+                let (unread, flagged) = flag_state(f.flags());
+                Some((f.uid?, unread, flagged))
+            })
+            .collect();
+        let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
+        let mut db = db.lock().unwrap();
+        db.update_flags(folder.id, &flags)?;
+        db.retain_uids(folder.id, &alive)?;
+    }
+
+    // New messages.
+    let fetches: Vec<_> = match known_max {
+        Some(max) => {
+            session
+                .uid_fetch(format!("{}:*", max + 1), HEADER_QUERY)
+                .await?
+                .try_collect()
+                .await?
+        }
+        None => {
+            let start = mailbox.exists.saturating_sub(INITIAL_WINDOW - 1).max(1);
+            session
+                .fetch(format!("{start}:*"), HEADER_QUERY)
+                .await?
+                .try_collect()
+                .await?
+        }
+    };
+    drain(session);
+
+    let new: Vec<NewMessage> = fetches
+        .iter()
+        .filter_map(|f| {
+            let uid = f.uid?;
+            // `max+1:*` always returns the last message, even if already known.
+            if known_max.is_some_and(|max| uid <= max) {
+                return None;
+            }
+            let (unread, flagged) = flag_state(f.flags());
+            let date = f.internal_date().map(|d| d.with_timezone(&Utc));
+            Some(parse::headers(
+                uid,
+                f.header().unwrap_or_default(),
+                date,
+                unread,
+                flagged,
+            ))
+        })
+        .collect();
+    db.lock().unwrap().insert_messages(folder.id, &new)?;
+    Ok(new.len())
+}
+
+/// Downloads a full message without marking it read.
+pub async fn fetch_raw(session: &mut Session, folder: &str, uid: u32) -> Result<Vec<u8>> {
+    session.examine(folder).await?;
+    let fetches: Vec<_> = session
+        .uid_fetch(uid.to_string(), "BODY.PEEK[]")
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    fetches
+        .iter()
+        .find_map(|f| f.body().map(<[u8]>::to_vec))
+        .ok_or(Error::NotFound("message on server"))
+}
+
+/// Adds or removes a system flag such as `\Seen` or `\Flagged`.
+pub async fn store_flag(
+    session: &mut Session,
+    folder: &str,
+    uid: u32,
+    flag: &str,
+    on: bool,
+) -> Result<()> {
+    session.select(folder).await?;
+    let op = if on { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
+    let _: Vec<_> = session
+        .uid_store(uid.to_string(), format!("{op} ({flag})"))
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    Ok(())
+}
+
+/// Saves a sent message into a folder.
+pub async fn append(session: &mut Session, folder: &str, raw: &[u8]) -> Result<()> {
+    session.append(folder, Some("(\\Seen)"), None, raw).await?;
+    drain(session);
+    Ok(())
+}
+
+fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> (bool, bool) {
+    let mut seen = false;
+    let mut flagged = false;
+    for f in flags {
+        match f {
+            Flag::Seen => seen = true,
+            Flag::Flagged => flagged = true,
+            _ => {}
+        }
+    }
+    (!seen, flagged)
+}
+
+/// The library queues untagged responses on a bounded channel; empty it so a
+/// long session never stalls.
+fn drain(session: &mut Session) {
+    while session.unsolicited_responses.try_recv().is_ok() {}
+}
+
+/// Decodes IMAP's modified UTF-7 folder names (RFC 3501 §5.1.3).
+pub fn decode_utf7(s: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('-') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let encoded = &after[..end];
+        if encoded.is_empty() {
+            out.push('&');
+        } else {
+            let mut bits = 0u32;
+            let mut nbits = 0;
+            let mut units = Vec::new();
+            for c in encoded.bytes() {
+                let Some(v) = ALPHABET.iter().position(|&a| a == c) else {
+                    continue;
+                };
+                bits = (bits << 6) | v as u32;
+                nbits += 6;
+                if nbits >= 16 {
+                    nbits -= 16;
+                    units.push((bits >> nbits) as u16);
+                    bits &= (1 << nbits) - 1;
+                }
+            }
+            out.push_str(&String::from_utf16_lossy(&units));
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_utf7;
+
+    #[test]
+    fn decodes_modified_utf7() {
+        assert_eq!(decode_utf7("INBOX"), "INBOX");
+        assert_eq!(decode_utf7("Entw&APw-rfe"), "Entwürfe");
+        assert_eq!(decode_utf7("&ZeVnLIqe-"), "日本語");
+        assert_eq!(decode_utf7("Tom &- Jerry"), "Tom & Jerry");
+    }
+}

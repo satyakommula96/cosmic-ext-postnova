@@ -3,16 +3,19 @@
 use chrono::Local;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
-use cosmic::widget;
-use mail_core::models::{MessageBody, MessageSummary};
+use cosmic::widget::{self, icon};
+use mail_core::models::{Address, MessageSummary};
 
-use crate::app::Message;
+use crate::app::{BodyState, Message};
 use crate::fl;
 
-pub fn view<'a>(selected: Option<(&'a MessageSummary, &'a MessageBody)>) -> Element<'a, Message> {
+pub fn view<'a>(
+    selected: Option<&'a MessageSummary>,
+    body: Option<&'a BodyState>,
+) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
-    let Some((summary, body)) = selected else {
+    let Some(summary) = selected else {
         return widget::container(widget::text::body(fl!("select-message")))
             .center(Length::Fill)
             .into();
@@ -23,19 +26,32 @@ pub fn view<'a>(selected: Option<(&'a MessageSummary, &'a MessageBody)>) -> Elem
     } else {
         widget::button::standard(fl!("mark-unread")).on_press(Message::SetUnread(summary.id, true))
     };
+    let flag = widget::button::icon(icon::from_name(if summary.flagged {
+        "starred-symbolic"
+    } else {
+        "non-starred-symbolic"
+    }))
+    .tooltip(if summary.flagged {
+        fl!("unflag")
+    } else {
+        fl!("flag")
+    })
+    .on_press(Message::SetFlagged(summary.id, !summary.flagged));
 
-    let actions = widget::row::with_capacity(4)
+    let actions = widget::row::with_capacity(3)
         .spacing(spacing.space_xs)
+        .align_y(Alignment::Center)
         // Reply is wired up with the composer in Phase 4.
         .push(widget::button::standard(fl!("reply")))
-        .push(toggle_read);
+        .push(toggle_read)
+        .push(flag);
 
     let from = format!("{} <{}>", summary.from.display(), summary.from.email);
-    let header = widget::column::with_capacity(4)
+    let mut header = widget::column::with_capacity(4)
         .spacing(spacing.space_xxs)
         .push(widget::text::title3(&summary.subject))
         .push(
-            widget::row::with_capacity(4)
+            widget::row::with_capacity(2)
                 .align_y(Alignment::Center)
                 .push(widget::text::body(format!("{}: {from}", fl!("from"))).width(Length::Fill))
                 .push(widget::text::caption(
@@ -46,14 +62,58 @@ pub fn view<'a>(selected: Option<(&'a MessageSummary, &'a MessageBody)>) -> Elem
                         .to_string(),
                 )),
         );
+    if !summary.to.is_empty() {
+        header = header.push(widget::text::caption(format!(
+            "{}: {}",
+            fl!("to"),
+            join(&summary.to)
+        )));
+    }
 
-    let content = widget::column::with_capacity(4)
+    let content: Element<'a, Message> = match body {
+        None | Some(BodyState::Loading) => widget::text::body(fl!("loading")).into(),
+        Some(BodyState::Failed(e)) => widget::warning(e.as_str()).into(),
+        Some(BodyState::Loaded(body)) => {
+            let mut col = widget::column::with_capacity(3)
+                .spacing(spacing.space_s)
+                .push(widget::text::body(body.text.as_str()));
+            if !body.attachments.is_empty() {
+                col = col.push(widget::text::heading(fl!("attachments")));
+                for a in &body.attachments {
+                    col = col.push(widget::text::caption(format!(
+                        "📎 {} ({})",
+                        a.name,
+                        human_size(a.size)
+                    )));
+                }
+            }
+            col.into()
+        }
+    };
+
+    let page = widget::column::with_capacity(4)
         .spacing(spacing.space_m)
         .padding(spacing.space_l)
         .push(actions)
         .push(header)
         .push(widget::divider::horizontal::default())
-        .push(widget::text::body(&body.text));
+        .push(content);
 
-    widget::scrollable(content).height(Length::Fill).into()
+    widget::scrollable(page).height(Length::Fill).into()
+}
+
+fn join(addresses: &[Address]) -> String {
+    addresses
+        .iter()
+        .map(Address::display)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn human_size(bytes: usize) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
 }

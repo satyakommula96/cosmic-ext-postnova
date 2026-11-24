@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Server settings for an account, plus presets for common providers.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Security {
+    /// TLS from the first byte (IMAPS 993, SMTPS 465).
+    Tls,
+    /// Plain connection upgraded with STARTTLS (IMAP 143, SMTP 587).
+    StartTls,
+    /// No encryption. Only for local bridges and test servers.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Display name used in the From header.
+    pub name: String,
+    pub email: String,
+    /// Login user name; usually the email address.
+    pub username: String,
+    pub imap: ServerConfig,
+    pub smtp: ServerConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preset {
+    pub label: &'static str,
+    pub domains: &'static [&'static str],
+    pub imap: (&'static str, u16, Security),
+    pub smtp: (&'static str, u16, Security),
+    /// Shown next to the password field, e.g. that an app password is needed.
+    pub hint: Option<&'static str>,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        label: "Gmail",
+        domains: &["gmail.com", "googlemail.com"],
+        imap: ("imap.gmail.com", 993, Security::Tls),
+        smtp: ("smtp.gmail.com", 465, Security::Tls),
+        hint: Some("Use an app password until Google sign-in is supported."),
+    },
+    Preset {
+        label: "Fastmail",
+        domains: &["fastmail.com", "fastmail.fm"],
+        imap: ("imap.fastmail.com", 993, Security::Tls),
+        smtp: ("smtp.fastmail.com", 465, Security::Tls),
+        hint: Some("Use an app password."),
+    },
+    Preset {
+        label: "iCloud",
+        domains: &["icloud.com", "me.com", "mac.com"],
+        imap: ("imap.mail.me.com", 993, Security::Tls),
+        smtp: ("smtp.mail.me.com", 587, Security::StartTls),
+        hint: Some("Use an app-specific password."),
+    },
+    Preset {
+        label: "Yahoo",
+        domains: &["yahoo.com", "ymail.com"],
+        imap: ("imap.mail.yahoo.com", 993, Security::Tls),
+        smtp: ("smtp.mail.yahoo.com", 465, Security::Tls),
+        hint: Some("Use an app password."),
+    },
+    Preset {
+        label: "Mailbox.org",
+        domains: &["mailbox.org"],
+        imap: ("imap.mailbox.org", 993, Security::Tls),
+        smtp: ("smtp.mailbox.org", 465, Security::Tls),
+        hint: None,
+    },
+    Preset {
+        label: "Proton Mail Bridge",
+        domains: &[],
+        imap: ("127.0.0.1", 1143, Security::StartTls),
+        smtp: ("127.0.0.1", 1025, Security::StartTls),
+        hint: Some("Use the password shown in Proton Mail Bridge."),
+    },
+];
+
+/// The preset whose domain matches the address, if any.
+pub fn preset_for_email(email: &str) -> Option<&'static Preset> {
+    let domain = email.rsplit_once('@')?.1.to_ascii_lowercase();
+    PRESETS
+        .iter()
+        .find(|p| p.domains.contains(&domain.as_str()))
+}
+
+impl Preset {
+    pub fn config(&self, name: &str, email: &str) -> AccountConfig {
+        let server = |(host, port, security): (&str, u16, Security)| ServerConfig {
+            host: host.into(),
+            port,
+            security,
+        };
+        AccountConfig {
+            name: name.into(),
+            email: email.into(),
+            username: email.into(),
+            imap: server(self.imap),
+            smtp: server(self.smtp),
+        }
+    }
+}
+
+/// A best guess for unknown domains: imap.<domain> and smtp.<domain>.
+pub fn guess_config(name: &str, email: &str) -> AccountConfig {
+    let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
+    AccountConfig {
+        name: name.into(),
+        email: email.into(),
+        username: email.into(),
+        imap: ServerConfig {
+            host: format!("imap.{domain}"),
+            port: 993,
+            security: Security::Tls,
+        },
+        smtp: ServerConfig {
+            host: format!("smtp.{domain}"),
+            port: 465,
+            security: Security::Tls,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_preset_case_insensitively() {
+        assert_eq!(
+            preset_for_email("Someone@GMail.com").unwrap().label,
+            "Gmail"
+        );
+        assert!(preset_for_email("me@example.org").is_none());
+    }
+
+    #[test]
+    fn guesses_hosts_from_domain() {
+        let c = guess_config("Me", "me@example.org");
+        assert_eq!(c.imap.host, "imap.example.org");
+        assert_eq!(c.smtp.host, "smtp.example.org");
+    }
+}

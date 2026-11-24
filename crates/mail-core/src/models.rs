@@ -3,15 +3,16 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub type AccountId = u64;
-pub type FolderId = u64;
-pub type MessageId = u64;
+use crate::config::AccountConfig;
+
+pub type AccountId = i64;
+pub type FolderId = i64;
+pub type MessageId = i64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
-    pub name: String,
-    pub email: String,
+    pub config: AccountConfig,
     /// Colour used to tell accounts apart in the unified inbox (RGB).
     pub color: [u8; 3],
 }
@@ -27,10 +28,51 @@ pub enum FolderRole {
     Trash,
 }
 
+impl FolderRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Drafts => "drafts",
+            Self::Sent => "sent",
+            Self::Archive => "archive",
+            Self::Junk => "junk",
+            Self::Trash => "trash",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "inbox" => Self::Inbox,
+            "drafts" => Self::Drafts,
+            "sent" => Self::Sent,
+            "archive" => Self::Archive,
+            "junk" => Self::Junk,
+            "trash" => Self::Trash,
+            _ => return None,
+        })
+    }
+
+    /// Sort order in the sidebar.
+    pub fn rank(role: Option<Self>) -> u8 {
+        match role {
+            Some(Self::Inbox) => 0,
+            Some(Self::Drafts) => 1,
+            Some(Self::Sent) => 2,
+            Some(Self::Archive) => 3,
+            Some(Self::Junk) => 4,
+            Some(Self::Trash) => 5,
+            None => 6,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: FolderId,
     pub account_id: AccountId,
+    /// Full IMAP mailbox name, e.g. `INBOX` or `[Gmail]/Sent Mail`.
+    pub path: String,
+    /// Last path segment, for display.
     pub name: String,
     pub role: Option<FolderRole>,
     pub unread: u32,
@@ -44,7 +86,10 @@ pub struct Address {
 
 impl Address {
     pub fn display(&self) -> &str {
-        self.name.as_deref().unwrap_or(&self.email)
+        self.name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.email)
     }
 }
 
@@ -53,7 +98,10 @@ pub struct MessageSummary {
     pub id: MessageId,
     pub account_id: AccountId,
     pub folder_id: FolderId,
+    pub uid: u32,
     pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
     pub subject: String,
     pub preview: String,
     pub date: DateTime<Utc>,
@@ -62,10 +110,27 @@ pub struct MessageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub mime_type: String,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
     pub id: MessageId,
-    pub to: Vec<Address>,
-    pub cc: Vec<Address>,
     pub text: String,
     pub html: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// A message to send.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outgoing {
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub text: String,
+    pub in_reply_to: Option<String>,
 }

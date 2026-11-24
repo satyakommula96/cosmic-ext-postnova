@@ -32,10 +32,8 @@ pub fn view<'a>(
         let mut top = widget::row::with_capacity(4)
             .spacing(spacing.space_xxs)
             .align_y(Alignment::Center);
-        if show_account {
-            if let Some(a) = accounts.iter().find(|a| a.id == m.account_id) {
-                top = top.push(account_dot(a.color));
-            }
+        if show_account && let Some(a) = accounts.iter().find(|a| a.id == m.account_id) {
+            top = top.push(account_dot(a.color));
         }
         top = top
             .push(sender.width(Length::Fill))
@@ -54,7 +52,7 @@ pub fn view<'a>(
             .push(widget::text::caption(&m.preview));
 
         widget::button::custom(content)
-            .on_press(Message::SelectMessage(m.id))
+            .on_press(Message::Open(m.id))
             .selected(selected == Some(m.id))
             .class(cosmic::theme::Button::ListItem([8.0; 4]))
             .padding(spacing.space_xs)

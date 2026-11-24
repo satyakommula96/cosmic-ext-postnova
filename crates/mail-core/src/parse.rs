@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Turning raw RFC 5322 bytes into model types.
+
+use chrono::{DateTime, TimeZone, Utc};
+use mail_parser::{MessageParser, MimeHeaders};
+
+use crate::db::NewMessage;
+use crate::models::{Address, Attachment, MessageBody, MessageId};
+
+const PREVIEW_CHARS: usize = 160;
+
+/// Builds cache headers from a raw header block (or full message).
+pub fn headers(
+    uid: u32,
+    raw: &[u8],
+    fallback_date: Option<DateTime<Utc>>,
+    unread: bool,
+    flagged: bool,
+) -> NewMessage {
+    let parsed = MessageParser::default().parse_headers(raw);
+    let addresses = |a: Option<&mail_parser::Address<'_>>| -> Vec<Address> {
+        a.map(|a| a.iter().filter_map(to_address).collect())
+            .unwrap_or_default()
+    };
+    let (subject, from, to, cc, date, message_id) = match &parsed {
+        Some(m) => (
+            m.subject().unwrap_or_default().to_owned(),
+            addresses(m.from()).into_iter().next(),
+            addresses(m.to()),
+            addresses(m.cc()),
+            m.date()
+                .and_then(|d| Utc.timestamp_opt(d.to_timestamp(), 0).single()),
+            m.message_id().map(str::to_owned),
+        ),
+        None => (String::new(), None, vec![], vec![], None, None),
+    };
+    NewMessage {
+        uid,
+        message_id,
+        subject,
+        from: from.unwrap_or(Address {
+            name: None,
+            email: String::new(),
+        }),
+        to,
+        cc,
+        date: date.or(fallback_date).unwrap_or_else(Utc::now),
+        unread,
+        flagged,
+    }
+}
+
+/// Parses a full message into its readable parts.
+pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
+    let Some(m) = MessageParser::default().parse(raw) else {
+        return MessageBody {
+            id,
+            text: String::from_utf8_lossy(raw).into_owned(),
+            html: None,
+            attachments: vec![],
+        };
+    };
+    let attachments = m
+        .attachments()
+        .map(|part| Attachment {
+            name: part.attachment_name().unwrap_or("attachment").to_owned(),
+            mime_type: part
+                .content_type()
+                .map(|c| match c.subtype() {
+                    Some(sub) => format!("{}/{sub}", c.ctype()),
+                    None => c.ctype().to_owned(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            size: part.contents().len(),
+        })
+        .collect();
+    MessageBody {
+        id,
+        text: m.body_text(0).map(|t| t.into_owned()).unwrap_or_default(),
+        html: m
+            .html_part(0)
+            .is_some_and(|p| p.is_text_html())
+            .then(|| m.body_html(0).map(|h| h.into_owned()))
+            .flatten(),
+        attachments,
+    }
+}
+
+/// A one-line summary of a message's text, skipping quoted replies.
+pub fn preview(text: &str) -> String {
+    let mut out = String::new();
+    for word in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(str::split_whitespace)
+    {
+        if out.chars().count() >= PREVIEW_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out.chars().take(PREVIEW_CHARS).collect()
+}
+
+fn to_address(a: &mail_parser::Addr<'_>) -> Option<Address> {
+    Some(Address {
+        name: a.name().map(str::to_owned),
+        email: a.address()?.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAW: &[u8] = b"From: Ada Lovelace <ada@example.org>\r\n\
+To: me@example.com, Bob <bob@example.com>\r\n\
+Subject: =?UTF-8?Q?Caf=C3=A9_notes?=\r\n\
+Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\
+Message-ID: <abc@example.org>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello there,\r\n\
+> quoted line\r\n\
+see you soon.\r\n";
+
+    #[test]
+    fn parses_headers() {
+        let m = headers(7, RAW, None, true, false);
+        assert_eq!(m.uid, 7);
+        assert_eq!(m.subject, "Café notes");
+        assert_eq!(m.from.display(), "Ada Lovelace");
+        assert_eq!(m.to.len(), 2);
+        assert_eq!(m.message_id.as_deref(), Some("abc@example.org"));
+        assert_eq!(m.date.to_rfc3339(), "2026-12-01T10:00:00+00:00");
+    }
+
+    #[test]
+    fn parses_body_and_preview() {
+        let b = body(1, RAW);
+        assert!(b.text.contains("see you soon"));
+        assert!(b.html.is_none());
+        assert_eq!(preview(&b.text), "Hello there, see you soon.");
+    }
+}

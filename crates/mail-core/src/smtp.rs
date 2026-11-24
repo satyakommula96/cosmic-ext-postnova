@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Building and sending messages over SMTP.
+
+use lettre::message::{Mailbox, header::ContentType};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+
+use crate::config::{AccountConfig, Security};
+use crate::error::{Error, Result};
+use crate::models::{Address, Outgoing};
+
+/// Builds the RFC 5322 message for `out`, sent from `account`.
+pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
+    let mut builder = Message::builder()
+        .from(mailbox(&Address {
+            name: Some(account.name.clone()),
+            email: account.email.clone(),
+        })?)
+        .subject(&out.subject);
+    for a in &out.to {
+        builder = builder.to(mailbox(a)?);
+    }
+    for a in &out.cc {
+        builder = builder.cc(mailbox(a)?);
+    }
+    for a in &out.bcc {
+        builder = builder.bcc(mailbox(a)?);
+    }
+    if let Some(id) = &out.in_reply_to {
+        builder = builder.in_reply_to(id.clone()).references(id.clone());
+    }
+    builder
+        .header(ContentType::TEXT_PLAIN)
+        .body(out.text.clone())
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
+pub async fn send(account: &AccountConfig, password: &str, message: &Message) -> Result<()> {
+    let server = &account.smtp;
+    let tls = |host: &str| TlsParameters::new(host.to_owned());
+    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host)
+        .port(server.port)
+        .tls(match server.security {
+            Security::Tls => Tls::Wrapper(tls(&server.host)?),
+            Security::StartTls => Tls::Required(tls(&server.host)?),
+            Security::None => Tls::None,
+        })
+        .credentials(Credentials::new(
+            account.username.clone(),
+            password.to_owned(),
+        ))
+        .timeout(Some(std::time::Duration::from_secs(60)))
+        .build();
+    transport.send(message.clone()).await?;
+    Ok(())
+}
+
+fn mailbox(a: &Address) -> Result<Mailbox> {
+    let email = a
+        .email
+        .parse()
+        .map_err(|e| Error::Message(format!("{}: {e}", a.email)))?;
+    Ok(Mailbox::new(
+        a.name.clone().filter(|n| !n.is_empty()),
+        email,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::guess_config;
+
+    #[test]
+    fn builds_reply_with_headers() {
+        let account = guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            to: vec![Address {
+                name: Some("Ada".into()),
+                email: "ada@example.org".into(),
+            }],
+            subject: "Re: notes".into(),
+            text: "Thanks!".into(),
+            in_reply_to: Some("<abc@example.org>".into()),
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build(&account, &out).unwrap().formatted()).unwrap();
+        assert!(raw.contains("From: Me <me@example.org>"));
+        assert!(raw.contains("To: Ada <ada@example.org>"));
+        assert!(raw.contains("In-Reply-To: <abc@example.org>"));
+        assert!(raw.contains("Thanks!"));
+    }
+
+    #[test]
+    fn rejects_bad_address() {
+        let account = guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "not an address".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(build(&account, &out).is_err());
+    }
+}

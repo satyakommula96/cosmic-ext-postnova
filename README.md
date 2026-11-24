@@ -3,8 +3,20 @@
 A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop, built with
 [libcosmic](https://github.com/pop-os/libcosmic) (iced) and Rust.
 
-> **Status:** early development. The UI currently runs against built-in sample data;
-> real IMAP/SMTP accounts arrive in Phase 0.5 (see [docs/PLAN.md](docs/PLAN.md)).
+> **Status:** early development. IMAP accounts with password login work: folders and
+> messages sync into a local cache, messages can be read, marked read/unread and flagged.
+> See [docs/PLAN.md](docs/PLAN.md) for what comes next.
+
+Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
+
+## Testing against a real server
+
+```sh
+docker run -d --rm --name cm-greenmail -p 3025:3025 -p 3143:3143 \
+  -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=me:secret@localhost' \
+  greenmail/standalone:2.1.2
+cargo test -p mail-core --test greenmail -- --ignored
+```
 
 ## Building
 

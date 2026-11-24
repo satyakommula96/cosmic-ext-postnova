@@ -6,7 +6,7 @@ resolver = "3"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/satyakommula96/cosmic-mail"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +34,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
 i18n-embed-fl = "0.10"
 rust-embed = "8"
+futures = "0.3.34"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
