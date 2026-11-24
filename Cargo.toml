@@ -1,0 +1,56 @@
+[workspace]
+members = [".", "crates/mail-core"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/satyakommula96/cosmic-mail"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+
+[package]
+name = "cosmic-mail"
+version = "0.1.0"
+description = "An email client for the COSMIC desktop"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mail-core = { path = "crates/mail-core" }
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10"
+rust-embed = "8"
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+rev = "12ae9ef3a8b9e36e6fb8459444341b680c2ccc7a"
+default-features = false
+features = [
+    "a11y",
+    "about",
+    "dbus-config",
+    "multi-window",
+    "single-instance",
+    "tokio",
+    "winit",
+    "wayland",
+    "wgpu",
+    "xdg-portal",
+]
+
+[profile.release]
+lto = "thin"

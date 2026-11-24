@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=COSMIC Mail
+Comment=Read and send email
+Type=Application
+Exec=cosmic-mail %u
+Icon=io.github.satyakommula96.CosmicMail
+Terminal=false
+Categories=Network;Email;COSMIC;
+Keywords=Email;Mail;IMAP;SMTP;
+MimeType=x-scheme-handler/mailto;
+StartupNotify=true

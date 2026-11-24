@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.satyakommula96.CosmicMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>COSMIC Mail</name>
+  <summary>Read and send email</summary>
+  <description>
+    <p>A lightweight email client for the COSMIC desktop.</p>
+  </description>
+  <launchable type="desktop-id">io.github.satyakommula96.CosmicMail.desktop</launchable>
+  <url type="homepage">https://github.com/satyakommula96/cosmic-mail</url>
+  <content_rating type="oars-1.1"/>
+</component>

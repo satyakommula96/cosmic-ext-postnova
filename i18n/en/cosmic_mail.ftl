@@ -1,0 +1,16 @@
+app-title = COSMIC Mail
+all-inboxes = All Inboxes
+no-messages = No messages
+select-message = Select a message to read it
+from = From
+to = To
+mark-read = Mark as read
+mark-unread = Mark as unread
+reply = Reply
+compose = New message
+folder-inbox = Inbox
+folder-drafts = Drafts
+folder-sent = Sent
+folder-archive = Archive
+folder-junk = Junk
+folder-trash = Trash

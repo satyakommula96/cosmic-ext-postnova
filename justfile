@@ -1,0 +1,34 @@
+name := 'cosmic-mail'
+appid := 'io.github.satyakommula96.CosmicMail'
+rootdir := ''
+prefix := '/usr'
+base-dir := absolute_path(clean(rootdir / prefix))
+bin-dst := base-dir / 'bin' / name
+desktop-dst := base-dir / 'share' / 'applications' / appid + '.desktop'
+metainfo-dst := base-dir / 'share' / 'metainfo' / appid + '.metainfo.xml'
+icon-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / appid + '.svg'
+
+default: build-release
+
+build-debug *args:
+    cargo build {{args}}
+
+build-release *args:
+    cargo build --release {{args}}
+
+run *args:
+    env RUST_BACKTRACE=full cargo run --release {{args}}
+
+check:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+
+install:
+    install -Dm0755 target/release/{{name}} {{bin-dst}}
+    install -Dm0644 res/{{appid}}.desktop {{desktop-dst}}
+    install -Dm0644 res/{{appid}}.metainfo.xml {{metainfo-dst}}
+    install -Dm0644 res/icons/hicolor/scalable/apps/{{appid}}.svg {{icon-dst}}
+
+uninstall:
+    rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}}

@@ -1,0 +1,35 @@
+# COSMIC Mail roadmap
+
+Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
+
+## Stack
+
+| Area | Choice |
+|---|---|
+| UI | libcosmic (iced) |
+| Protocols | `async-imap` (with IDLE), `lettre` (SMTP), `mail-parser`, `mail-builder` |
+| Storage | `rusqlite` + FTS5 |
+| Auth | `oauth2` with loopback redirect; Secret Service via `keyring` |
+| HTML mail | Blitz (`blitz-dom`, `blitz-html`) → CPU raster → iced image; `ammonia` sanitising |
+| Rich-text composer | Custom widget on `cosmic-text` styled spans, exporting HTML + plain text |
+| Contacts | CardDAV (`reqwest` + `quick-xml`) |
+| Crypto | `sequoia-openpgp`; RustCrypto `cms` / `p12` for S/MIME |
+| Config / i18n | `cosmic-config`, Fluent |
+
+## Phases
+
+| # | Phase | Scope | Status |
+|---|---|---|---|
+| 0 | Bootstrap | Workspace, app skeleton, three-pane layout on sample data, CI, desktop file | ✅ |
+| 0.5 | Core | Account model + keyring → IMAP folders/headers sync → SQLite cache → bodies → flags/move/delete → IDLE → SMTP → OAuth (Gmail, Microsoft 365) → provider presets / autoconfig | |
+| 1 | Read-only UI | Real accounts in the sidebar, paged message list, plain-text reader, add-account flow, core events → iced `Subscription` | |
+| 2 | Reader + actions | HTML rendering, remote-image prompt, tracker removal, archive/spam/flag/move/undo, unified inbox, conversations | |
+| 3 | Search, notifications, keyboard | Local + IMAP search, notifications that open the message, sync on resume (logind), vim-style shortcuts | |
+| 4 | Composer | Separate window, recipient autocomplete, attachments, rich editor, signatures, reply/forward quoting, drafts, outbox | |
+| 5 | Security | PGP (sign/encrypt/verify, WKD/HKP), S/MIME (PKCS#12 import, sign/encrypt) | |
+| 6 | Polish | Settings pages, custom OAuth endpoints, unread-count panel applet, calendar/contacts | |
+
+## Risks
+
+- **Rich-text editor**: iced has none; we build one on `cosmic-text`.
+- **HTML view**: input, text selection and HiDPI on a rasterised Blitz page need early prototyping.
