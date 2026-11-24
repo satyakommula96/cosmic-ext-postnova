@@ -53,3 +53,5 @@ lookup-dns = Found settings in your domain's DNS records.
 lookup-probe = Found servers that accept connections; check them below.
 lookup-guess = Could not find settings automatically. Please check the servers below.
 lookup-oauth-only = This provider only allows signing in through its website. That is coming soon; password sign-in will likely be refused.
+open = Open
+new-messages = { $count } new messages

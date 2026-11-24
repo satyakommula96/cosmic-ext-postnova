@@ -2,15 +2,28 @@
 
 mod app;
 mod i18n;
+mod logging;
+mod notifications;
 mod pages;
 
 fn main() -> cosmic::iced::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,cosmic_mail=info".into()),
-        )
-        .init();
+    if std::env::args().any(|a| a == "--test-notification") {
+        let requested = i18n_embed::DesktopLanguageRequester::requested_languages();
+        i18n::init(&requested);
+        if let Err(e) = notifications::test() {
+            eprintln!("notification failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let log = logging::init();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        log = ?log,
+        db = %mail_core::service::default_db_path().display(),
+        "COSMIC Mail starting"
+    );
 
     let requested = i18n_embed::DesktopLanguageRequester::requested_languages();
     i18n::init(&requested);

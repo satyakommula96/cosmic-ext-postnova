@@ -91,6 +91,11 @@ impl MailService {
         let _ = session.logout().await;
 
         let account = self.db.lock().unwrap().insert_account(&config)?;
+        tracing::info!(
+            account = account.id,
+            host = config.imap.host,
+            "account added"
+        );
         if let Err(e) = self.secrets.set(account.id, &password) {
             self.db.lock().unwrap().delete_account(account.id)?;
             return Err(e);
@@ -140,6 +145,12 @@ impl MailService {
 
     async fn sync_account_inner(&self, id: AccountId) -> Result<()> {
         let account = self.db.lock().unwrap().account(id)?;
+        let started = std::time::Instant::now();
+        tracing::info!(
+            account = id,
+            host = account.config.imap.host,
+            "sync started"
+        );
         let mut session = self.session(&account).await?;
 
         let remote = imap::list_folders(&mut session).await?;
@@ -149,17 +160,42 @@ impl MailService {
         // Inbox first so it is usable as early as possible.
         let folders = self.folders(id)?;
         for folder in &folders {
-            match imap::sync_folder(&mut session, &self.db, folder).await {
-                Ok(0) => {}
-                Ok(_) => self.emit(Event::MailboxChanged(id)),
-                Err(e) => tracing::warn!(folder = folder.path, "folder sync failed: {e}"),
+            let is_inbox = folder.role == Some(FolderRole::Inbox);
+            let first_sync = self.db.lock().unwrap().max_uid(folder.id)?.is_none();
+            let new = match imap::sync_folder(&mut session, &self.db, folder).await {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(folder = folder.path, "folder sync failed: {e}");
+                    0
+                }
+            };
+            if new > 0 {
+                self.emit(Event::MailboxChanged(id));
             }
-            if folder.role == Some(FolderRole::Inbox) {
+            if is_inbox {
+                // Bodies first, so notifications can show a preview.
                 self.prefetch(&mut session, folder).await;
                 self.emit(Event::MailboxChanged(id));
+                if new > 0 && !first_sync {
+                    let fresh: Vec<MessageSummary> = self
+                        .messages(folder.id, new)?
+                        .into_iter()
+                        .filter(|m| m.unread)
+                        .collect();
+                    if !fresh.is_empty() {
+                        tracing::info!(account = id, count = fresh.len(), "new mail");
+                        self.emit(Event::NewMail(id, fresh));
+                    }
+                }
             }
         }
         let _ = session.logout().await;
+        tracing::info!(
+            account = id,
+            folders = folders.len(),
+            ms = started.elapsed().as_millis() as u64,
+            "sync finished"
+        );
         Ok(())
     }
 
@@ -172,6 +208,13 @@ impl MailService {
         else {
             return;
         };
+        if !missing.is_empty() {
+            tracing::debug!(
+                folder = folder.path,
+                count = missing.len(),
+                "prefetching bodies"
+            );
+        }
         for (id, uid) in missing {
             match imap::fetch_raw(session, &folder.path, uid).await {
                 Ok(raw) => {
@@ -245,6 +288,11 @@ impl MailService {
         let account = self.db.lock().unwrap().account(account)?;
         let password = self.secrets.get(account.id)?;
         let message = smtp::build(&account.config, &out)?;
+        tracing::info!(
+            account = account.id,
+            recipients = out.to.len() + out.cc.len() + out.bcc.len(),
+            "sending message"
+        );
         smtp::send(&account.config, &password, &message).await?;
 
         // Gmail files sent mail itself; elsewhere the client must.

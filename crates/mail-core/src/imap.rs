@@ -75,7 +75,9 @@ pub type Session = async_imap::Session<Stream>;
 
 /// Connects and logs in.
 pub async fn connect(server: &ServerConfig, username: &str, password: &str) -> Result<Session> {
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
+    let started = std::time::Instant::now();
+    tracing::debug!(host = server.host, port = server.port, security = ?server.security, "IMAP connecting");
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let tcp = TcpStream::connect((server.host.as_str(), server.port)).await?;
         let client = match server.security {
             Security::Tls => {
@@ -111,7 +113,21 @@ pub async fn connect(server: &ServerConfig, username: &str, password: &str) -> R
             })
     })
     .await
-    .map_err(|_| Error::Timeout)?
+    .map_err(|_| Error::Timeout)
+    .flatten();
+    match &result {
+        Ok(_) => tracing::info!(
+            host = server.host,
+            ms = started.elapsed().as_millis() as u64,
+            "IMAP logged in"
+        ),
+        Err(e) => tracing::warn!(
+            host = server.host,
+            port = server.port,
+            "IMAP connect failed: {e}"
+        ),
+    }
+    result
 }
 
 async fn read_greeting(client: &mut async_imap::Client<Stream>) -> Result<()> {
@@ -164,6 +180,11 @@ pub async fn list_folders(
         };
         folders.push((path.clone(), decode_utf7(leaf), role));
     }
+    tracing::debug!(
+        listed = names.len(),
+        selectable = folders.len(),
+        "IMAP folders"
+    );
 
     // Servers without SPECIAL-USE: guess roles from common names.
     for (role, guesses) in [
@@ -202,6 +223,7 @@ pub async fn sync_folder(
     db: &std::sync::Mutex<Db>,
     folder: &Folder,
 ) -> Result<usize> {
+    let started = std::time::Instant::now();
     let mailbox = session.examine(&folder.path).await?;
     drain(session);
     if let Some(v) = mailbox.uid_validity {
@@ -231,7 +253,10 @@ pub async fn sync_folder(
         let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
         let mut db = db.lock().unwrap();
         db.update_flags(folder.id, &flags)?;
-        db.retain_uids(folder.id, &alive)?;
+        let removed = db.retain_uids(folder.id, &alive)?;
+        if removed > 0 {
+            tracing::debug!(folder = folder.path, removed, "messages gone from server");
+        }
     }
 
     // New messages.
@@ -274,6 +299,14 @@ pub async fn sync_folder(
         })
         .collect();
     db.lock().unwrap().insert_messages(folder.id, &new)?;
+    tracing::info!(
+        folder = folder.path,
+        exists = mailbox.exists,
+        new = new.len(),
+        first_sync = known_max.is_none(),
+        ms = started.elapsed().as_millis() as u64,
+        "folder synced"
+    );
     Ok(new.len())
 }
 
@@ -286,10 +319,12 @@ pub async fn fetch_raw(session: &mut Session, folder: &str, uid: u32) -> Result<
         .try_collect()
         .await?;
     drain(session);
-    fetches
+    let raw = fetches
         .iter()
         .find_map(|f| f.body().map(<[u8]>::to_vec))
-        .ok_or(Error::NotFound("message on server"))
+        .ok_or(Error::NotFound("message on server"))?;
+    tracing::debug!(folder, uid, bytes = raw.len(), "message downloaded");
+    Ok(raw)
 }
 
 /// Adds or removes a system flag such as `\Seen` or `\Flagged`.
@@ -307,6 +342,7 @@ pub async fn store_flag(
         .await?
         .try_collect()
         .await?;
+    tracing::debug!(folder, uid, flag, on, "flag stored on server");
     drain(session);
     Ok(())
 }

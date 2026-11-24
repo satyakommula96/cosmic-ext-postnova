@@ -55,6 +55,7 @@ pub enum Message {
     SubmitAccount,
     AccountAdded(Result<Account, String>),
     DismissNotice,
+    NotificationClicked(AccountId, Option<MessageId>),
 }
 
 pub struct App {
@@ -86,6 +87,9 @@ impl cosmic::Application for App {
 
     fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
         let service = MailService::open_default().map_err(|e| e.to_string());
+        if let Err(e) = &service {
+            tracing::error!("could not open mail database: {e}");
+        }
         let mut app = App {
             core,
             nav: nav_bar::Model::default(),
@@ -99,6 +103,7 @@ impl cosmic::Application for App {
             notice: None,
         };
         app.reload();
+        tracing::info!(accounts = app.accounts.len(), "app ready");
         let title = match app.core.main_window_id() {
             Some(id) => app.set_window_title(fl!("app-title"), id),
             None => Task::none(),
@@ -139,27 +144,38 @@ impl cosmic::Application for App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Core(event) => match event {
-                Event::SyncStarted(id) => {
-                    self.syncing.insert(id);
+            Message::Core(event) => {
+                tracing::debug!(?event, "core event");
+                match event {
+                    Event::SyncStarted(id) => {
+                        self.syncing.insert(id);
+                    }
+                    Event::SyncFinished(id) => {
+                        self.syncing.remove(&id);
+                    }
+                    Event::SyncFailed(id, error) => {
+                        self.syncing.remove(&id);
+                        let name = self
+                            .accounts
+                            .iter()
+                            .find(|a| a.id == id)
+                            .map(|a| a.config.email.clone());
+                        self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
+                    }
+                    Event::MailboxChanged(_) => self.reload(),
+                    Event::NewMail(account, messages) => {
+                        self.reload();
+                        let Some(account) = self.accounts.iter().find(|a| a.id == account) else {
+                            return Task::none();
+                        };
+                        return Task::batch(crate::notifications::new_mail(account, &messages));
+                    }
                 }
-                Event::SyncFinished(id) => {
-                    self.syncing.remove(&id);
-                }
-                Event::SyncFailed(id, error) => {
-                    self.syncing.remove(&id);
-                    let name = self
-                        .accounts
-                        .iter()
-                        .find(|a| a.id == id)
-                        .map(|a| a.config.email.clone());
-                    self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
-                }
-                Event::MailboxChanged(_) => self.reload(),
-            },
+            }
             Message::Refresh => return self.sync_all(),
             Message::Done(result) => {
                 if let Err(e) = result {
+                    tracing::warn!("action failed: {e}");
                     self.notice = Some(e);
                 }
             }
@@ -190,7 +206,10 @@ impl cosmic::Application for App {
                 if self.selected == Some(id) {
                     self.body = Some(match result {
                         Ok(body) => BodyState::Loaded(body),
-                        Err(e) => BodyState::Failed(e),
+                        Err(e) => {
+                            tracing::warn!(message = id, "could not load message: {e}");
+                            BodyState::Failed(e)
+                        }
                     });
                 }
             }
@@ -292,6 +311,7 @@ impl cosmic::Application for App {
                     });
                 }
                 Err(e) => {
+                    tracing::warn!("adding account failed: {e}");
                     if let Some(form) = &mut self.form {
                         form.busy = false;
                         form.error = Some(e);
@@ -299,6 +319,28 @@ impl cosmic::Application for App {
                 }
             },
             Message::DismissNotice => self.notice = None,
+            Message::NotificationClicked(account, message) => {
+                tracing::debug!(account, ?message, "notification clicked");
+                // Show the account's inbox, then the message.
+                let target = Mailbox::Account(account);
+                let entry = self
+                    .nav
+                    .iter()
+                    .find(|id| self.nav.data::<Mailbox>(*id) == Some(&target));
+                if let Some(id) = entry {
+                    self.nav.activate(id);
+                }
+                self.reload_messages();
+                let focus = match self.core.main_window_id() {
+                    Some(id) => cosmic::iced::window::gain_focus(id),
+                    None => Task::none(),
+                };
+                let open = match message {
+                    Some(id) => self.update(Message::Open(id)),
+                    None => Task::none(),
+                };
+                return Task::batch([focus, open]);
+            }
         }
         Task::none()
     }

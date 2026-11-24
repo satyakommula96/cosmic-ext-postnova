@@ -50,6 +50,20 @@ pub struct Discovered {
 
 /// Looks up settings for `email`. Never fails: the last resort is a guess.
 pub async fn discover(name: &str, email: &str) -> Discovered {
+    let started = std::time::Instant::now();
+    let found = discover_inner(name, email).await;
+    tracing::info!(
+        imap = found.config.imap.host,
+        smtp = found.config.smtp.host,
+        source = ?found.source,
+        oauth_only = found.oauth_only,
+        ms = started.elapsed().as_millis() as u64,
+        "server settings discovered"
+    );
+    found
+}
+
+async fn discover_inner(name: &str, email: &str) -> Discovered {
     let Some(domain) = domain_of(email) else {
         return guess(name, email);
     };
@@ -162,14 +176,30 @@ async fn fetch_xml(
     name: &str,
     email: &str,
 ) -> Option<Discovered> {
-    let response = http.get(url).send().await.ok()?;
+    let response = match http.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(url = without_query(url), "autoconfig request failed: {e}");
+            return None;
+        }
+    };
     if !response.status().is_success() {
+        tracing::debug!(
+            url = without_query(url),
+            status = response.status().as_u16(),
+            "no autoconfig"
+        );
         return None;
     }
     let body = response.text().await.ok()?;
     let d = parse_autoconfig(&body, name, email);
-    tracing::debug!(url, found = d.is_some(), "autoconfig");
+    tracing::debug!(url = without_query(url), found = d.is_some(), "autoconfig");
     d
+}
+
+/// Strips the query so the email address does not end up in logs.
+fn without_query(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
 }
 
 #[derive(Default, Debug)]
@@ -306,7 +336,13 @@ fn fill(template: &str, email: &str) -> String {
 /// The registrable domain of the preferred MX host, e.g. `google.com` for
 /// `aspmx.l.google.com`.
 async fn mx_domain(resolver: &TokioResolver, domain: &str) -> Option<String> {
-    let lookup = resolver.mx_lookup(format!("{domain}.")).await.ok()?;
+    let lookup = match resolver.mx_lookup(format!("{domain}.")).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::debug!(domain, "MX lookup failed: {e}");
+            return None;
+        }
+    };
     let host = lookup
         .answers()
         .iter()
@@ -316,6 +352,7 @@ async fn mx_domain(resolver: &TokioResolver, domain: &str) -> Option<String> {
         })
         .min_by_key(|(pref, _)| *pref)?
         .1;
+    tracing::debug!(domain, mx = host, "MX found");
     registrable_domain(&host)
 }
 

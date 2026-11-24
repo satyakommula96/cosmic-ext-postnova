@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::models::AccountId;
+use crate::models::{AccountId, MessageSummary};
 
 /// Things the UI should react to. Sent on a broadcast channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,4 +10,7 @@ pub enum Event {
     SyncFailed(AccountId, String),
     /// Folders or messages of this account changed in the local cache.
     MailboxChanged(AccountId),
+    /// New unread messages arrived in an inbox (not sent for the first sync
+    /// of a folder, so adding an account does not flood notifications).
+    NewMail(AccountId, Vec<MessageSummary>),
 }

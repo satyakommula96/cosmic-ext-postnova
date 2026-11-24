@@ -9,6 +9,17 @@ A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop
 
 Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
 
+## Debugging
+
+Logs go to the terminal and to `~/.local/state/cosmic-mail/cosmic-mail.log`
+(the previous run is kept as `cosmic-mail.log.1`). Passwords and message contents are never logged.
+
+```sh
+COSMIC_MAIL_DEBUG=1 cargo run        # detailed logs for COSMIC Mail
+RUST_LOG=debug cargo run             # everything, including libraries
+cargo run -- --test-notification     # check desktop notifications work
+```
+
 ## Testing against a real server
 
 ```sh

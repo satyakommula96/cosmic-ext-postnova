@@ -53,8 +53,17 @@ pub async fn send(account: &AccountConfig, password: &str, message: &Message) ->
         ))
         .timeout(Some(std::time::Duration::from_secs(60)))
         .build();
-    transport.send(message.clone()).await?;
-    Ok(())
+    tracing::debug!(host = server.host, port = server.port, security = ?server.security, "SMTP sending");
+    match transport.send(message.clone()).await {
+        Ok(response) => {
+            tracing::info!(host = server.host, code = %response.code(), "SMTP accepted message");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(host = server.host, "SMTP send failed: {e}");
+            Err(e.into())
+        }
+    }
 }
 
 fn mailbox(a: &Address) -> Result<Mailbox> {
