@@ -251,11 +251,37 @@ pub async fn sync_folder(
             })
             .collect();
         let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
-        let mut db = db.lock().unwrap();
-        db.update_flags(folder.id, &flags)?;
-        let removed = db.retain_uids(folder.id, &alive)?;
-        if removed > 0 {
-            tracing::debug!(folder = folder.path, removed, "messages gone from server");
+        // Messages inside our window that the cache lacks (e.g. a failed
+        // insert, or one moved back here) are fetched again.
+        let mut missing: Vec<u32> = {
+            let mut cache = db.lock().unwrap();
+            cache.update_flags(folder.id, &flags)?;
+            let removed = cache.retain_uids(folder.id, &alive)?;
+            if removed > 0 {
+                tracing::debug!(folder = folder.path, removed, "messages gone from server");
+            }
+            let known: HashSet<u32> = cache.uids(folder.id)?.into_iter().collect();
+            let lowest = known.iter().min().copied().unwrap_or(max);
+            alive
+                .iter()
+                .filter(|u| **u >= lowest && !known.contains(u))
+                .copied()
+                .collect()
+        };
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            tracing::debug!(
+                folder = folder.path,
+                count = missing.len(),
+                "refetching missing headers"
+            );
+            let fetches: Vec<_> = session
+                .uid_fetch(uid_set(&missing), HEADER_QUERY)
+                .await?
+                .try_collect()
+                .await?;
+            let refetched: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
+            db.lock().unwrap().insert_messages(folder.id, &refetched)?;
         }
     }
 
@@ -281,22 +307,9 @@ pub async fn sync_folder(
 
     let new: Vec<NewMessage> = fetches
         .iter()
-        .filter_map(|f| {
-            let uid = f.uid?;
-            // `max+1:*` always returns the last message, even if already known.
-            if known_max.is_some_and(|max| uid <= max) {
-                return None;
-            }
-            let (unread, flagged) = flag_state(f.flags());
-            let date = f.internal_date().map(|d| d.with_timezone(&Utc));
-            Some(parse::headers(
-                uid,
-                f.header().unwrap_or_default(),
-                date,
-                unread,
-                flagged,
-            ))
-        })
+        // `max+1:*` always returns the last message, even if already known.
+        .filter(|f| !known_max.is_some_and(|max| f.uid.is_some_and(|uid| uid <= max)))
+        .filter_map(header_from_fetch)
         .collect();
     db.lock().unwrap().insert_messages(folder.id, &new)?;
     tracing::info!(
@@ -351,6 +364,91 @@ pub async fn store_flag(
 pub async fn append(session: &mut Session, folder: &str, raw: &[u8]) -> Result<()> {
     session.append(folder, Some("(\\Seen)"), None, raw).await?;
     drain(session);
+    Ok(())
+}
+
+fn header_from_fetch(f: &async_imap::types::Fetch) -> Option<NewMessage> {
+    let uid = f.uid?;
+    let (unread, flagged) = flag_state(f.flags());
+    let date = f.internal_date().map(|d| d.with_timezone(&Utc));
+    Some(parse::headers(
+        uid,
+        f.header().unwrap_or_default(),
+        date,
+        unread,
+        flagged,
+    ))
+}
+
+/// `1,5,7` style UID set.
+pub fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn has_capability(session: &mut Session, name: &str) -> Result<bool> {
+    let caps = session.capabilities().await?;
+    drain(session);
+    Ok(caps.has_str(name))
+}
+
+/// Moves messages to another folder: `UID MOVE` when the server has it,
+/// otherwise copy, mark deleted and expunge.
+pub async fn move_uids(session: &mut Session, from: &str, uids: &[u32], to: &str) -> Result<()> {
+    let set = uid_set(uids);
+    let can_move = has_capability(session, "MOVE").await?;
+    session.select(from).await?;
+    if can_move {
+        session.uid_mv(&set, to).await?;
+    } else {
+        session.uid_copy(&set, to).await?;
+        expunge_uids(session, &set).await?;
+    }
+    drain(session);
+    tracing::info!(
+        from,
+        to,
+        count = uids.len(),
+        via_move = can_move,
+        "messages moved"
+    );
+    Ok(())
+}
+
+/// Permanently removes messages from a folder.
+pub async fn delete_uids(session: &mut Session, folder: &str, uids: &[u32]) -> Result<()> {
+    session.select(folder).await?;
+    expunge_uids(session, &uid_set(uids)).await?;
+    drain(session);
+    tracing::info!(folder, count = uids.len(), "messages deleted");
+    Ok(())
+}
+
+/// Marks `set` deleted in the selected folder and expunges it. Without
+/// UIDPLUS a plain EXPUNGE also removes other messages already marked
+/// deleted, which is what other clients expect anyway.
+async fn expunge_uids(session: &mut Session, set: &str) -> Result<()> {
+    let _: Vec<_> = session
+        .uid_store(set, "+FLAGS.SILENT (\\Deleted)")
+        .await?
+        .try_collect()
+        .await?;
+    if has_capability(session, "UIDPLUS").await? {
+        let _: Vec<_> = session.uid_expunge(set).await?.try_collect().await?;
+    } else {
+        let _: Vec<_> = session.expunge().await?.try_collect().await?;
+    }
+    Ok(())
+}
+
+/// Creates a folder and subscribes to it.
+pub async fn create_folder(session: &mut Session, path: &str) -> Result<()> {
+    session.create(path).await?;
+    let _ = session.subscribe(path).await;
+    drain(session);
+    tracing::info!(path, "folder created");
     Ok(())
 }
 

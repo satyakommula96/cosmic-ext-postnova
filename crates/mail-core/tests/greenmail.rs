@@ -16,6 +16,7 @@ use mail_core::config::{AccountConfig, Security, ServerConfig};
 use mail_core::db::Db;
 use mail_core::models::{Address, FolderRole, Outgoing};
 use mail_core::secrets::MemoryStore;
+use mail_core::service::Destination;
 
 fn config() -> AccountConfig {
     let host = std::env::var("GREENMAIL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -108,4 +109,43 @@ async fn add_send_sync_read_flag() {
         .find(|m| m.subject == subject)
         .unwrap();
     assert!(!seen.unread && seen.flagged);
+
+    // Archive creates the folder when missing and moves the message there.
+    service
+        .move_messages(&[msg.id], Destination::Archive)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .messages(inbox.id, 50)
+            .unwrap()
+            .iter()
+            .all(|m| m.subject != subject)
+    );
+    service.sync_account(account.id).await.unwrap();
+    let find = |role: FolderRole| {
+        let folder = service
+            .folders(account.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.role == Some(role));
+        folder.and_then(|f| {
+            service
+                .messages(f.id, 50)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.subject == subject)
+        })
+    };
+    let archived = find(FolderRole::Archive).expect("message is in Archive");
+
+    // Delete moves to Trash when there is one, else removes for good.
+    service.delete_messages(&[archived.id]).await.unwrap();
+    service.sync_account(account.id).await.unwrap();
+    assert!(find(FolderRole::Archive).is_none());
+    if let Some(trashed) = find(FolderRole::Trash) {
+        service.delete_messages(&[trashed.id]).await.unwrap();
+        service.sync_account(account.id).await.unwrap();
+        assert!(find(FolderRole::Trash).is_none());
+    }
 }

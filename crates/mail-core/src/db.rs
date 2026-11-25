@@ -373,6 +373,15 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn delete_messages(&mut self, ids: &[MessageId]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_unread(&self, id: MessageId, unread: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET unread = ?2 WHERE id = ?1",

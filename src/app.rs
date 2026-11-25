@@ -12,6 +12,7 @@ use cosmic::widget::{self, icon, nav_bar};
 use mail_core::MailService;
 use mail_core::events::Event;
 use mail_core::models::*;
+use mail_core::service::Destination;
 
 use crate::fl;
 use crate::pages::add_account::{self, Form};
@@ -56,6 +57,30 @@ pub enum Message {
     AccountAdded(Result<Account, String>),
     DismissNotice,
     NotificationClicked(AccountId, Option<MessageId>),
+    Move(MessageId, Destination),
+    Delete(MessageId),
+    SyncAccount(AccountId),
+    AskRemoveAccount(AccountId),
+    RemoveAccount(AccountId),
+    CancelDialog,
+}
+
+/// Right-click menu on an account in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavAction {
+    Sync(AccountId),
+    Remove(AccountId),
+}
+
+impl widget::menu::Action for NavAction {
+    type Message = cosmic::Action<Message>;
+
+    fn message(&self) -> Self::Message {
+        cosmic::Action::App(match self {
+            NavAction::Sync(id) => Message::SyncAccount(*id),
+            NavAction::Remove(id) => Message::AskRemoveAccount(*id),
+        })
+    }
 }
 
 pub struct App {
@@ -69,6 +94,11 @@ pub struct App {
     syncing: HashSet<AccountId>,
     form: Option<Form>,
     notice: Option<String>,
+    /// Folder roles, to offer the right actions (e.g. "Not junk").
+    roles: HashMap<FolderId, FolderRole>,
+    /// Sidebar entry that was right-clicked.
+    nav_context: Option<nav_bar::Id>,
+    confirm_remove: Option<AccountId>,
 }
 
 impl cosmic::Application for App {
@@ -101,6 +131,9 @@ impl cosmic::Application for App {
             syncing: HashSet::new(),
             form: None,
             notice: None,
+            roles: HashMap::new(),
+            nav_context: None,
+            confirm_remove: None,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -114,6 +147,48 @@ impl cosmic::Application for App {
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
         (!self.accounts.is_empty()).then_some(&self.nav)
+    }
+
+    fn on_nav_context(&mut self, id: nav_bar::Id) -> Task<Message> {
+        self.nav_context = Some(id);
+        Task::none()
+    }
+
+    fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Message>>>> {
+        let id = self.nav_context?;
+        let Some(Mailbox::Account(account)) = self.nav.data::<Mailbox>(id).copied() else {
+            return None;
+        };
+        Some(widget::menu::nav_context(
+            &HashMap::new(),
+            vec![vec![
+                widget::menu::Item::Button(fl!("refresh"), None, NavAction::Sync(account)),
+                widget::menu::Item::Button(fl!("remove-account"), None, NavAction::Remove(account)),
+            ]],
+        ))
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        let id = self.confirm_remove?;
+        let email = self
+            .accounts
+            .iter()
+            .find(|a| a.id == id)?
+            .config
+            .email
+            .as_str();
+        Some(
+            widget::dialog()
+                .title(fl!("remove-account-title"))
+                .body(fl!("remove-account-body", email = email))
+                .primary_action(
+                    widget::button::destructive(fl!("remove")).on_press(Message::RemoveAccount(id)),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::CancelDialog),
+                )
+                .into(),
+        )
     }
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
@@ -176,6 +251,8 @@ impl cosmic::Application for App {
             Message::Done(result) => {
                 if let Err(e) = result {
                     tracing::warn!("action failed: {e}");
+                    // Put back anything optimistically removed from the list.
+                    self.reload();
                     self.notice = Some(e);
                 }
             }
@@ -319,6 +396,61 @@ impl cosmic::Application for App {
                 }
             },
             Message::DismissNotice => self.notice = None,
+            Message::Move(id, dest) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let next = self.remove_and_advance(id);
+                let task = cosmic::task::future(async move {
+                    Message::Done(
+                        service
+                            .move_messages(&[id], dest)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                return Task::batch([next, task]);
+            }
+            Message::Delete(id) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let next = self.remove_and_advance(id);
+                let task = cosmic::task::future(async move {
+                    Message::Done(
+                        service
+                            .delete_messages(&[id])
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                return Task::batch([next, task]);
+            }
+            Message::SyncAccount(id) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    let _ = service.sync_account(id).await;
+                    Message::Done(Ok(()))
+                });
+            }
+            Message::AskRemoveAccount(id) => self.confirm_remove = Some(id),
+            Message::CancelDialog => self.confirm_remove = None,
+            Message::RemoveAccount(id) => {
+                self.confirm_remove = None;
+                if let Ok(service) = &self.service {
+                    if let Err(e) = service.remove_account(id) {
+                        tracing::warn!(account = id, "could not remove account: {e}");
+                        self.notice = Some(e.to_string());
+                    } else {
+                        tracing::info!(account = id, "account removed");
+                    }
+                }
+                self.selected = None;
+                self.body = None;
+                self.reload();
+            }
             Message::NotificationClicked(account, message) => {
                 tracing::debug!(account, ?message, "notification clicked");
                 // Show the account's inbox, then the message.
@@ -427,7 +559,8 @@ impl cosmic::Application for App {
         let selected = self
             .selected
             .and_then(|id| self.messages.iter().find(|m| m.id == id));
-        let reader = reader::view(selected, self.body.as_ref());
+        let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
+        let reader = reader::view(selected, role, self.body.as_ref());
 
         if self.core.is_condensed() {
             return if selected.is_some() {
@@ -492,6 +625,29 @@ impl App {
         })
     }
 
+    /// Takes a message out of the list at once (the server catches up in
+    /// the background) and opens the one after it.
+    fn remove_and_advance(&mut self, id: MessageId) -> Task<Message> {
+        let Some(index) = self.messages.iter().position(|m| m.id == id) else {
+            return Task::none();
+        };
+        self.messages.remove(index);
+        if self.selected != Some(id) {
+            return Task::none();
+        }
+        self.selected = None;
+        self.body = None;
+        let next = self
+            .messages
+            .get(index)
+            .or_else(|| index.checked_sub(1).and_then(|i| self.messages.get(i)))
+            .map(|m| m.id);
+        match next {
+            Some(next) => cosmic::Application::update(self, Message::Open(next)),
+            None => Task::none(),
+        }
+    }
+
     fn set_unread(&mut self, id: MessageId, unread: bool) -> Task<Message> {
         let Ok(service) = self.service.clone() else {
             return Task::none();
@@ -524,6 +680,11 @@ impl App {
             .accounts
             .iter()
             .map(|a| (a.id, service.folders(a.id).unwrap_or_default()))
+            .collect();
+        self.roles = folders
+            .values()
+            .flatten()
+            .filter_map(|f| Some((f.id, f.role?)))
             .collect();
 
         self.nav.clear();

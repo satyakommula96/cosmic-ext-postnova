@@ -3,6 +3,7 @@
 //! The façade the UI talks to. Reads come from the local cache; anything
 //! that touches the network is async and reports progress as [`Event`]s.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,9 +23,21 @@ use crate::smtp;
 /// newest messages open instantly and get a preview line.
 const PREFETCH_BODIES: usize = 30;
 
+/// Where [`MailService::move_messages`] puts messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Inbox,
+    Archive,
+    Junk,
+    Trash,
+    Folder(FolderId),
+}
+
 #[derive(Clone)]
 pub struct MailService {
     db: Arc<Mutex<Db>>,
+    /// One sync at a time per account.
+    sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
     secrets: Arc<dyn SecretStore>,
     events: broadcast::Sender<Event>,
 }
@@ -42,6 +55,7 @@ impl MailService {
     pub fn with_db(db: Db, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             db: Arc::new(Mutex::new(db)),
+            sync_locks: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
         }
@@ -143,7 +157,18 @@ impl MailService {
         }
     }
 
+    fn sync_lock(&self, id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.sync_locks
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+
     async fn sync_account_inner(&self, id: AccountId) -> Result<()> {
+        let lock = self.sync_lock(id);
+        let _guard = lock.lock().await;
         let account = self.db.lock().unwrap().account(id)?;
         let started = std::time::Instant::now();
         tracing::info!(
@@ -275,6 +300,124 @@ impl MailService {
         Ok(())
     }
 
+    /// Moves messages; they may come from different folders and accounts.
+    pub async fn move_messages(&self, ids: &[MessageId], dest: Destination) -> Result<()> {
+        for ((account, folder), uids) in self.group(ids)? {
+            let (account, folder) = self.account_folder(account, folder)?;
+            let mut session = self.session(&account).await?;
+            let result = self
+                .move_group(&mut session, &account, &folder, &uids, dest)
+                .await;
+            let _ = session.logout().await;
+            result?;
+            self.forget(&folder, &uids)?;
+            self.emit(Event::MailboxChanged(account.id));
+        }
+        Ok(())
+    }
+
+    /// Moves messages to Trash, or deletes them for good if they are
+    /// already there or the account has no Trash.
+    pub async fn delete_messages(&self, ids: &[MessageId]) -> Result<()> {
+        for ((account, folder), uids) in self.group(ids)? {
+            let (account, folder) = self.account_folder(account, folder)?;
+            let trash = self
+                .db
+                .lock()
+                .unwrap()
+                .folder_by_role(account.id, FolderRole::Trash)?;
+            let mut session = self.session(&account).await?;
+            let result = match trash {
+                Some(trash) if trash.id != folder.id => {
+                    imap::move_uids(&mut session, &folder.path, &uids, &trash.path).await
+                }
+                _ => imap::delete_uids(&mut session, &folder.path, &uids).await,
+            };
+            let _ = session.logout().await;
+            result?;
+            self.forget(&folder, &uids)?;
+            self.emit(Event::MailboxChanged(account.id));
+        }
+        Ok(())
+    }
+
+    fn account_folder(&self, account: AccountId, folder: FolderId) -> Result<(Account, Folder)> {
+        let db = self.db.lock().unwrap();
+        Ok((db.account(account)?, db.folder(folder)?))
+    }
+
+    async fn move_group(
+        &self,
+        session: &mut Session,
+        account: &Account,
+        folder: &Folder,
+        uids: &[u32],
+        dest: Destination,
+    ) -> Result<()> {
+        let role = match dest {
+            Destination::Inbox => Some(FolderRole::Inbox),
+            Destination::Archive => Some(FolderRole::Archive),
+            Destination::Junk => Some(FolderRole::Junk),
+            Destination::Trash => Some(FolderRole::Trash),
+            Destination::Folder(_) => None,
+        };
+        let target = match (dest, role) {
+            (Destination::Folder(id), _) => Some(self.db.lock().unwrap().folder(id)?),
+            (_, Some(role)) => self.db.lock().unwrap().folder_by_role(account.id, role)?,
+            _ => None,
+        };
+        let target = match target {
+            Some(t) if t.account_id != account.id => {
+                return Err(Error::NotFound("folder in this account"));
+            }
+            Some(t) => t.path,
+            // Gmail archives by removing the Inbox label; the message stays in All Mail.
+            None if dest == Destination::Archive && is_gmail(account) => {
+                return imap::delete_uids(session, &folder.path, uids).await;
+            }
+            None if dest == Destination::Archive => {
+                imap::create_folder(session, "Archive").await?;
+                let remote = imap::list_folders(session).await?;
+                self.db
+                    .lock()
+                    .unwrap()
+                    .replace_folders(account.id, &remote)?;
+                "Archive".to_owned()
+            }
+            None => return Err(Error::NotFound("destination folder")),
+        };
+        if target == folder.path {
+            return Ok(());
+        }
+        imap::move_uids(session, &folder.path, uids, &target).await
+    }
+
+    /// Groups message ids by (account, folder) with their UIDs.
+    fn group(&self, ids: &[MessageId]) -> Result<BTreeMap<(AccountId, FolderId), Vec<u32>>> {
+        let db = self.db.lock().unwrap();
+        let mut groups: BTreeMap<_, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            let m = db.message(*id)?;
+            groups
+                .entry((m.account_id, m.folder_id))
+                .or_default()
+                .push(m.uid);
+        }
+        Ok(groups)
+    }
+
+    /// Drops moved or deleted messages from the cache.
+    fn forget(&self, folder: &Folder, uids: &[u32]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let ids: Vec<MessageId> = db
+            .messages(folder.id, i32::MAX as usize)?
+            .into_iter()
+            .filter(|m| uids.contains(&m.uid))
+            .map(|m| m.id)
+            .collect();
+        db.delete_messages(&ids)
+    }
+
     fn locate(&self, id: MessageId) -> Result<(Account, Folder, u32)> {
         let db = self.db.lock().unwrap();
         let message = db.message(id)?;
@@ -318,6 +461,14 @@ impl MailService {
         }
         Ok(())
     }
+}
+
+fn is_gmail(account: &Account) -> bool {
+    account
+        .config
+        .imap
+        .host
+        .eq_ignore_ascii_case("imap.gmail.com")
 }
 
 pub fn default_db_path() -> PathBuf {

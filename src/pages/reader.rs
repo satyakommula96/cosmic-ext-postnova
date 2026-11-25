@@ -4,13 +4,15 @@ use chrono::Local;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget::{self, icon};
-use mail_core::models::{Address, MessageSummary};
+use mail_core::models::{Address, FolderRole, MessageSummary};
+use mail_core::service::Destination;
 
 use crate::app::{BodyState, Message};
 use crate::fl;
 
 pub fn view<'a>(
     selected: Option<&'a MessageSummary>,
+    role: Option<FolderRole>,
     body: Option<&'a BodyState>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
@@ -38,11 +40,37 @@ pub fn view<'a>(
     })
     .on_press(Message::SetFlagged(summary.id, !summary.flagged));
 
-    let actions = widget::row::with_capacity(3)
+    let id = summary.id;
+    let junk = if role == Some(FolderRole::Junk) {
+        widget::button::standard(fl!("not-junk")).on_press(Message::Move(id, Destination::Inbox))
+    } else {
+        widget::button::standard(fl!("junk")).on_press(Message::Move(id, Destination::Junk))
+    };
+    let mut actions = widget::row::with_capacity(7)
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
         // Reply is wired up with the composer in Phase 4.
-        .push(widget::button::standard(fl!("reply")))
+        .push(widget::button::standard(fl!("reply")));
+    if !matches!(role, Some(FolderRole::Archive)) {
+        actions = actions.push(
+            widget::button::standard(fl!("archive"))
+                .on_press(Message::Move(id, Destination::Archive)),
+        );
+    }
+    if role == Some(FolderRole::Trash) {
+        actions = actions.push(
+            widget::button::standard(fl!("move-to-inbox"))
+                .on_press(Message::Move(id, Destination::Inbox)),
+        );
+    }
+    let delete_label = if role == Some(FolderRole::Trash) {
+        fl!("delete-forever")
+    } else {
+        fl!("delete")
+    };
+    let actions = actions
+        .push(junk)
+        .push(widget::button::destructive(delete_label).on_press(Message::Delete(id)))
         .push(toggle_read)
         .push(flag);
 
