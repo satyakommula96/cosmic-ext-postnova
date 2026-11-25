@@ -5,7 +5,7 @@ Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
 ## Stack
 
 | Area | Choice |
-|---|---|
+| --- | --- |
 | UI | libcosmic (iced) |
 | Protocols | `async-imap` (with IDLE), `lettre` (SMTP), `mail-parser`, `mail-builder` |
 | Storage | `rusqlite` + FTS5 |
@@ -19,7 +19,7 @@ Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
 ## Phases
 
 | # | Phase | Scope | Status |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 0 | Bootstrap | Workspace, app skeleton, three-pane layout on sample data, CI, desktop file | ✅ |
 | 0.5 | Core | Account model + keyring → IMAP folders/headers sync → SQLite cache → bodies → flags/move/delete → IDLE → SMTP → OAuth (Gmail, Microsoft 365) → provider presets / autoconfig | |
 | 1 | Read-only UI | ✅ real accounts in the sidebar, message list, plain-text reader, add-account form, core events → iced `Subscription`, sync every 5 min | ✅ |

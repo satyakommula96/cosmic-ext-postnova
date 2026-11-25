@@ -46,7 +46,7 @@ sudo just install # install binary, desktop file, metainfo and icon
 ## Layout
 
 | Path | What |
-|---|---|
+| --- | --- |
 | `src/` | The COSMIC application: sidebar, message list, reader |
 | `crates/mail-core/` | Accounts, sync, storage and sending (UI-independent) |
 | `i18n/` | Fluent translations |

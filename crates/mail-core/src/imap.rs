@@ -23,7 +23,11 @@ use crate::parse;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many of the newest messages to fetch the first time a folder syncs.
 pub const INITIAL_WINDOW: u32 = 300;
-const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])";
+/// Only the headers the cache uses; full Gmail headers are 5-10 KB each.
+const HEADER_QUERY: &str =
+    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])";
+/// Bodies larger than this are not downloaded ahead of time.
+const PREFETCH_MAX_BYTES: u32 = 512 * 1024;
 
 #[derive(Debug)]
 pub enum Stream {
@@ -153,12 +157,18 @@ pub async fn list_folders(
     for n in &names {
         let attrs = n.attributes();
         // Virtual folders duplicate everything else; skip them for now.
-        if attrs.iter().any(|a| {
-            matches!(
-                a,
-                NameAttribute::NoSelect | NameAttribute::All | NameAttribute::Flagged
-            )
-        }) {
+        // Gmail's "Important" is one too (RFC 8457 \Important).
+        let important = attrs.iter().any(
+            |a| matches!(a, NameAttribute::Extension(e) if e.trim_start_matches('\\').eq_ignore_ascii_case("Important")),
+        );
+        if important
+            || attrs.iter().any(|a| {
+                matches!(
+                    a,
+                    NameAttribute::NoSelect | NameAttribute::All | NameAttribute::Flagged
+                )
+            })
+        {
             continue;
         }
         let path = n.name().to_owned();
@@ -238,8 +248,17 @@ pub async fn sync_folder(
 
     // Flags of everything we already know, and which UIDs still exist.
     if let Some(max) = known_max {
+        // Only the cached window: re-reading flags of a whole 20k-message
+        // folder on every sync is what made syncs slow.
+        let lowest = db
+            .lock()
+            .unwrap()
+            .uids(folder.id)?
+            .into_iter()
+            .min()
+            .unwrap_or(max);
         let fetches: Vec<_> = session
-            .uid_fetch(format!("1:{max}"), "(UID FLAGS)")
+            .uid_fetch(format!("{lowest}:{max}"), "(UID FLAGS)")
             .await?
             .try_collect()
             .await?;
@@ -261,7 +280,6 @@ pub async fn sync_folder(
                 tracing::debug!(folder = folder.path, removed, "messages gone from server");
             }
             let known: HashSet<u32> = cache.uids(folder.id)?.into_iter().collect();
-            let lowest = known.iter().min().copied().unwrap_or(max);
             alive
                 .iter()
                 .filter(|u| **u >= lowest && !known.contains(u))
@@ -338,6 +356,48 @@ pub async fn fetch_raw(session: &mut Session, folder: &str, uid: u32) -> Result<
         .ok_or(Error::NotFound("message on server"))?;
     tracing::debug!(folder, uid, bytes = raw.len(), "message downloaded");
     Ok(raw)
+}
+
+/// Downloads several messages in one round trip, skipping very large ones.
+pub async fn fetch_raw_many(
+    session: &mut Session,
+    folder: &str,
+    uids: &[u32],
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    if uids.is_empty() {
+        return Ok(vec![]);
+    }
+    session.examine(folder).await?;
+    let sizes: Vec<_> = session
+        .uid_fetch(uid_set(uids), "(UID RFC822.SIZE)")
+        .await?
+        .try_collect()
+        .await?;
+    let small: Vec<u32> = sizes
+        .iter()
+        .filter(|f| f.size.is_some_and(|s| s <= PREFETCH_MAX_BYTES))
+        .filter_map(|f| f.uid)
+        .collect();
+    if small.is_empty() {
+        return Ok(vec![]);
+    }
+    let fetches: Vec<_> = session
+        .uid_fetch(uid_set(&small), "(UID BODY.PEEK[])")
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    let bodies: Vec<(u32, Vec<u8>)> = fetches
+        .iter()
+        .filter_map(|f| Some((f.uid?, f.body()?.to_vec())))
+        .collect();
+    tracing::debug!(
+        folder,
+        requested = uids.len(),
+        fetched = bodies.len(),
+        "bodies downloaded"
+    );
+    Ok(bodies)
 }
 
 /// Adds or removes a system flag such as `\Seen` or `\Flagged`.

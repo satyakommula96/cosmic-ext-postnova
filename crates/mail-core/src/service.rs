@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
@@ -22,6 +23,17 @@ use crate::smtp;
 /// How many bodies to download ahead of time after each inbox sync, so the
 /// newest messages open instantly and get a preview line.
 const PREFETCH_BODIES: usize = 30;
+/// Folders other than the inbox sync over this many connections at once.
+const PARALLEL_SYNCS: usize = 3;
+/// Pooled sessions per account.
+const POOL_SIZE: usize = 4;
+/// A pooled session unused this long is checked with NOOP before reuse.
+const POOL_CHECK_AFTER: Duration = Duration::from_secs(60);
+/// Servers drop idle sessions after ~30 minutes; do not reuse older ones.
+const POOL_MAX_IDLE: Duration = Duration::from_secs(20 * 60);
+
+/// Idle sessions per account, with when each was last used.
+type SessionPool = HashMap<AccountId, Vec<(Session, Instant)>>;
 
 /// Where [`MailService::move_messages`] puts messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +48,8 @@ pub enum Destination {
 #[derive(Clone)]
 pub struct MailService {
     db: Arc<Mutex<Db>>,
+    /// Logged-in IMAP sessions kept for reuse; a login costs about a second.
+    pool: Arc<Mutex<SessionPool>>,
     /// One sync at a time per account.
     sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
     secrets: Arc<dyn SecretStore>,
@@ -55,6 +69,7 @@ impl MailService {
     pub fn with_db(db: Db, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             db: Arc::new(Mutex::new(db)),
+            pool: Arc::default(),
             sync_locks: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
@@ -119,15 +134,62 @@ impl MailService {
     }
 
     pub fn remove_account(&self, id: AccountId) -> Result<()> {
+        self.pool.lock().unwrap().remove(&id);
         self.secrets.delete(id)?;
         self.db.lock().unwrap().delete_account(id)?;
         self.emit(Event::MailboxChanged(id));
         Ok(())
     }
 
+    /// A logged-in session: reused from the pool when one is alive,
+    /// otherwise a new login. Give it back with [`Self::release`].
     async fn session(&self, account: &Account) -> Result<Session> {
+        loop {
+            let pooled = self
+                .pool
+                .lock()
+                .unwrap()
+                .get_mut(&account.id)
+                .and_then(Vec::pop);
+            let Some((mut session, last_used)) = pooled else {
+                break;
+            };
+            let idle = last_used.elapsed();
+            if idle > POOL_MAX_IDLE {
+                continue;
+            }
+            if idle < POOL_CHECK_AFTER || session.noop().await.is_ok() {
+                tracing::debug!(
+                    account = account.id,
+                    idle_s = idle.as_secs(),
+                    "reusing IMAP session"
+                );
+                return Ok(session);
+            }
+        }
         let password = self.secrets.get(account.id)?;
         imap::connect(&account.config.imap, &account.config.username, &password).await
+    }
+
+    /// Returns a session to the pool. Sessions that saw a network or protocol
+    /// failure are dropped instead, since their state is unknown.
+    fn release<T>(&self, account: AccountId, session: Session, result: &Result<T>) {
+        let healthy = match result {
+            Ok(_) => true,
+            Err(Error::Imap(
+                async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_),
+            )) => true,
+            Err(Error::NotFound(_) | Error::Db(_)) => true,
+            Err(_) => false,
+        };
+        if !healthy {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap();
+        let sessions = pool.entry(account).or_default();
+        if sessions.len() < POOL_SIZE {
+            sessions.push((session, Instant::now()));
+        }
     }
 
     // ---- sync ----------------------------------------------------------
@@ -178,49 +240,95 @@ impl MailService {
         );
         let mut session = self.session(&account).await?;
 
-        let remote = imap::list_folders(&mut session).await?;
+        let remote = imap::list_folders(&mut session).await;
+        let remote = match remote {
+            Ok(r) => {
+                self.release(id, session, &Ok(()));
+                r
+            }
+            Err(e) => return Err(e),
+        };
         self.db.lock().unwrap().replace_folders(id, &remote)?;
         self.emit(Event::MailboxChanged(id));
 
-        // Inbox first so it is usable as early as possible.
+        // Inbox first so it is usable (and notifies) as early as possible,
+        // then everything else over a few connections in parallel.
         let folders = self.folders(id)?;
-        for folder in &folders {
-            let is_inbox = folder.role == Some(FolderRole::Inbox);
-            let first_sync = self.db.lock().unwrap().max_uid(folder.id)?.is_none();
-            let new = match imap::sync_folder(&mut session, &self.db, folder).await {
-                Ok(n) => n,
-                Err(e) => {
-                    tracing::warn!(folder = folder.path, "folder sync failed: {e}");
-                    0
-                }
-            };
-            if new > 0 {
-                self.emit(Event::MailboxChanged(id));
-            }
-            if is_inbox {
-                // Bodies first, so notifications can show a preview.
-                self.prefetch(&mut session, folder).await;
-                self.emit(Event::MailboxChanged(id));
-                if new > 0 && !first_sync {
-                    let fresh: Vec<MessageSummary> = self
-                        .messages(folder.id, new)?
-                        .into_iter()
-                        .filter(|m| m.unread)
-                        .collect();
-                    if !fresh.is_empty() {
-                        tracing::info!(account = id, count = fresh.len(), "new mail");
-                        self.emit(Event::NewMail(id, fresh));
-                    }
-                }
-            }
+        let (inboxes, rest): (Vec<&Folder>, Vec<&Folder>) = folders
+            .iter()
+            .partition(|f| f.role == Some(FolderRole::Inbox));
+        self.sync_lane(&account, &inboxes).await?;
+
+        let lanes = PARALLEL_SYNCS.min(rest.len()).max(1);
+        let mut chunks: Vec<Vec<&Folder>> = vec![Vec::new(); lanes];
+        for (i, folder) in rest.into_iter().enumerate() {
+            chunks[i % lanes].push(folder);
         }
-        let _ = session.logout().await;
+        let results =
+            futures::future::join_all(chunks.iter().map(|chunk| self.sync_lane(&account, chunk)))
+                .await;
+        if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
+            tracing::warn!(account = id, "some folders did not sync: {e}");
+        }
+
         tracing::info!(
             account = id,
             folders = folders.len(),
             ms = started.elapsed().as_millis() as u64,
             "sync finished"
         );
+        Ok(())
+    }
+
+    /// Syncs folders one after another on one connection.
+    async fn sync_lane(&self, account: &Account, folders: &[&Folder]) -> Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let mut session = self.session(account).await?;
+        let mut result = Ok(());
+        for folder in folders {
+            result = self.sync_one(&mut session, account.id, folder).await;
+            if let Err(e) = &result {
+                tracing::warn!(folder = folder.path, "folder sync failed: {e}");
+                if !matches!(e, Error::Imap(async_imap::error::Error::No(_))) {
+                    break; // the connection is probably gone
+                }
+                result = Ok(());
+            }
+        }
+        self.release(account.id, session, &result);
+        result
+    }
+
+    async fn sync_one(
+        &self,
+        session: &mut Session,
+        account: AccountId,
+        folder: &Folder,
+    ) -> Result<()> {
+        let first_sync = self.db.lock().unwrap().max_uid(folder.id)?.is_none();
+        let new = imap::sync_folder(session, &self.db, folder).await?;
+        if new > 0 {
+            self.emit(Event::MailboxChanged(account));
+        }
+        if folder.role != Some(FolderRole::Inbox) {
+            return Ok(());
+        }
+        // Bodies first, so notifications can show a preview.
+        self.prefetch(session, folder).await;
+        self.emit(Event::MailboxChanged(account));
+        if new > 0 && !first_sync {
+            let fresh: Vec<MessageSummary> = self
+                .messages(folder.id, new)?
+                .into_iter()
+                .filter(|m| m.unread)
+                .collect();
+            if !fresh.is_empty() {
+                tracing::info!(account, count = fresh.len(), "new mail");
+                self.emit(Event::NewMail(account, fresh));
+            }
+        }
         Ok(())
     }
 
@@ -233,20 +341,19 @@ impl MailService {
         else {
             return;
         };
-        if !missing.is_empty() {
-            tracing::debug!(
-                folder = folder.path,
-                count = missing.len(),
-                "prefetching bodies"
-            );
+        if missing.is_empty() {
+            return;
         }
-        for (id, uid) in missing {
-            match imap::fetch_raw(session, &folder.path, uid).await {
-                Ok(raw) => {
-                    let _ = self.store_body(id, &raw);
+        let uids: Vec<u32> = missing.iter().map(|(_, uid)| *uid).collect();
+        match imap::fetch_raw_many(session, &folder.path, &uids).await {
+            Ok(bodies) => {
+                for (uid, raw) in bodies {
+                    if let Some((id, _)) = missing.iter().find(|(_, u)| *u == uid) {
+                        let _ = self.store_body(*id, &raw);
+                    }
                 }
-                Err(e) => tracing::debug!("prefetch of uid {uid} failed: {e}"),
             }
+            Err(e) => tracing::debug!(folder = folder.path, "prefetch failed: {e}"),
         }
     }
 
@@ -268,9 +375,9 @@ impl MailService {
         }
         let (account, folder, uid) = self.locate(id)?;
         let mut session = self.session(&account).await?;
-        let raw = imap::fetch_raw(&mut session, &folder.path, uid).await?;
-        let _ = session.logout().await;
-        self.store_body(id, &raw)
+        let raw = imap::fetch_raw(&mut session, &folder.path, uid).await;
+        self.release(account.id, session, &raw);
+        self.store_body(id, &raw?)
     }
 
     pub async fn set_unread(&self, id: MessageId, unread: bool) -> Result<()> {
@@ -295,9 +402,9 @@ impl MailService {
         let (account, folder, uid) = self.locate(id)?;
         self.emit(Event::MailboxChanged(account.id));
         let mut session = self.session(&account).await?;
-        imap::store_flag(&mut session, &folder.path, uid, flag, on).await?;
-        let _ = session.logout().await;
-        Ok(())
+        let result = imap::store_flag(&mut session, &folder.path, uid, flag, on).await;
+        self.release(account.id, session, &result);
+        result
     }
 
     /// Moves messages; they may come from different folders and accounts.
@@ -308,7 +415,7 @@ impl MailService {
             let result = self
                 .move_group(&mut session, &account, &folder, &uids, dest)
                 .await;
-            let _ = session.logout().await;
+            self.release(account.id, session, &result);
             result?;
             self.forget(&folder, &uids)?;
             self.emit(Event::MailboxChanged(account.id));
@@ -333,7 +440,7 @@ impl MailService {
                 }
                 _ => imap::delete_uids(&mut session, &folder.path, &uids).await,
             };
-            let _ = session.logout().await;
+            self.release(account.id, session, &result);
             result?;
             self.forget(&folder, &uids)?;
             self.emit(Event::MailboxChanged(account.id));
@@ -450,9 +557,9 @@ impl MailService {
         if let Some(sent) = sent {
             let result = async {
                 let mut session = self.session(&account).await?;
-                imap::append(&mut session, &sent.path, &message.formatted()).await?;
-                let _ = session.logout().await;
-                Ok::<_, Error>(())
+                let result = imap::append(&mut session, &sent.path, &message.formatted()).await;
+                self.release(account.id, session, &result);
+                result
             }
             .await;
             if let Err(e) = result {
