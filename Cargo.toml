@@ -37,6 +37,7 @@ rust-embed = "8"
 futures = "0.3.34"
 dirs = "7.0.0"
 notify-rust = "4.19.0"
+open = "5.4.5"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"

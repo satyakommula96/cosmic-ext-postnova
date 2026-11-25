@@ -101,10 +101,10 @@ pub fn view<'a>(
     let content: Element<'a, Message> = match body {
         None | Some(BodyState::Loading) => widget::text::body(fl!("loading")).into(),
         Some(BodyState::Failed(e)) => widget::warning(e.as_str()).into(),
-        Some(BodyState::Loaded(body)) => {
+        Some(BodyState::Loaded(body, blocks)) => {
             let mut col = widget::column::with_capacity(3)
-                .spacing(spacing.space_s)
-                .push(widget::text::body(body.text.as_str()));
+                .spacing(spacing.space_m)
+                .push(super::document_view::view(blocks));
             if !body.attachments.is_empty() {
                 col = col.push(widget::text::heading(fl!("attachments")));
                 for a in &body.attachments {

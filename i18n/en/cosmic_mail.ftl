@@ -65,3 +65,4 @@ remove = Remove
 remove-account = Remove account…
 remove-account-title = Remove this account?
 remove-account-body = { $email } and its downloaded mail will be removed from this computer. Mail on the server is not affected.
+no-subject = (no subject)

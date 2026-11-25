@@ -251,24 +251,56 @@ impl MailService {
         self.db.lock().unwrap().replace_folders(id, &remote)?;
         self.emit(Event::MailboxChanged(id));
 
-        // Inbox first so it is usable (and notifies) as early as possible,
-        // then everything else over a few connections in parallel.
+        // Inbox first so it is usable (and notifies) as early as possible.
+        // Then a cheap STATUS for every other folder on the same connection;
+        // only folders that really changed get a full sync, spread over a
+        // few extra connections.
         let folders = self.folders(id)?;
         let (inboxes, rest): (Vec<&Folder>, Vec<&Folder>) = folders
             .iter()
             .partition(|f| f.role == Some(FolderRole::Inbox));
-        self.sync_lane(&account, &inboxes).await?;
-
-        let lanes = PARALLEL_SYNCS.min(rest.len()).max(1);
-        let mut chunks: Vec<Vec<&Folder>> = vec![Vec::new(); lanes];
-        for (i, folder) in rest.into_iter().enumerate() {
-            chunks[i % lanes].push(folder);
+        let mut session = self.session(&account).await?;
+        let condstore = imap::has_capability(&mut session, "CONDSTORE")
+            .await
+            .unwrap_or(false);
+        let mut full: Vec<&Folder> = Vec::new();
+        let mut result = Ok(());
+        for folder in inboxes.iter().chain(&rest) {
+            match self.quick_sync(&mut session, id, folder, condstore).await {
+                Ok(true) => {}
+                Ok(false) if folder.role == Some(FolderRole::Inbox) => {
+                    result = self.full_sync(&mut session, id, folder, condstore).await;
+                    if let Err(e) = &result {
+                        tracing::warn!(folder = folder.path, "inbox sync failed: {e}");
+                        break;
+                    }
+                }
+                Ok(false) => full.push(folder),
+                Err(e) => {
+                    tracing::warn!(folder = folder.path, "status check failed: {e}");
+                    result = Err(e);
+                    break;
+                }
+            }
         }
-        let results =
-            futures::future::join_all(chunks.iter().map(|chunk| self.sync_lane(&account, chunk)))
-                .await;
-        if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
-            tracing::warn!(account = id, "some folders did not sync: {e}");
+        self.release(id, session, &result);
+        result?;
+
+        if !full.is_empty() {
+            let lanes = PARALLEL_SYNCS.min(full.len());
+            let mut chunks: Vec<Vec<&Folder>> = vec![Vec::new(); lanes];
+            for (i, folder) in full.into_iter().enumerate() {
+                chunks[i % lanes].push(folder);
+            }
+            let results = futures::future::join_all(
+                chunks
+                    .iter()
+                    .map(|chunk| self.sync_lane(&account, chunk, condstore)),
+            )
+            .await;
+            if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
+                tracing::warn!(account = id, "some folders did not sync: {e}");
+            }
         }
 
         tracing::info!(
@@ -281,14 +313,19 @@ impl MailService {
     }
 
     /// Syncs folders one after another on one connection.
-    async fn sync_lane(&self, account: &Account, folders: &[&Folder]) -> Result<()> {
-        if folders.is_empty() {
-            return Ok(());
-        }
+    /// Fully syncs folders one after another on one connection.
+    async fn sync_lane(
+        &self,
+        account: &Account,
+        folders: &[&Folder],
+        condstore: bool,
+    ) -> Result<()> {
         let mut session = self.session(account).await?;
         let mut result = Ok(());
         for folder in folders {
-            result = self.sync_one(&mut session, account.id, folder).await;
+            result = self
+                .full_sync(&mut session, account.id, folder, condstore)
+                .await;
             if let Err(e) = &result {
                 tracing::warn!(folder = folder.path, "folder sync failed: {e}");
                 if !matches!(e, Error::Imap(async_imap::error::Error::No(_))) {
@@ -299,6 +336,60 @@ impl MailService {
         }
         self.release(account.id, session, &result);
         result
+    }
+
+    /// Handles a folder with STATUS alone when possible. Returns false when
+    /// it needs a full sync (new or removed messages, or no CONDSTORE).
+    ///
+    /// Gmail's mod-sequence is account-wide, so it moves whenever anything
+    /// changes anywhere; same UIDNEXT and count then means only flags can
+    /// differ, which CHANGEDSINCE fetches cheaply.
+    async fn quick_sync(
+        &self,
+        session: &mut Session,
+        account: AccountId,
+        folder: &Folder,
+        condstore: bool,
+    ) -> Result<bool> {
+        if !condstore {
+            return Ok(false);
+        }
+        let now = imap::status(session, &folder.path, condstore).await?;
+        let before = self.db.lock().unwrap().folder_state(folder.id)?;
+        let Some(since) = before.modseq else {
+            return Ok(false);
+        };
+        if now.uid_next != before.uid_next
+            || now.messages != before.messages
+            || now.modseq.is_none()
+        {
+            return Ok(false);
+        }
+        if now.modseq != Some(since) {
+            let changed = imap::sync_flags_since(session, &self.db, folder, since).await?;
+            if changed > 0 {
+                self.emit(Event::MailboxChanged(account));
+            }
+        } else {
+            tracing::debug!(folder = folder.path, "unchanged, skipped");
+        }
+        self.db.lock().unwrap().set_folder_state(folder.id, now)?;
+        Ok(true)
+    }
+
+    /// Full sync, then records the server state for the next quick check.
+    async fn full_sync(
+        &self,
+        session: &mut Session,
+        account: AccountId,
+        folder: &Folder,
+        condstore: bool,
+    ) -> Result<()> {
+        let now = imap::status(session, &folder.path, condstore).await?;
+        self.sync_one(session, account, folder).await?;
+        // Changes after the STATUS show up as a difference next time.
+        self.db.lock().unwrap().set_folder_state(folder.id, now)?;
+        Ok(())
     }
 
     async fn sync_one(

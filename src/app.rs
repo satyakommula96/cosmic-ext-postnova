@@ -34,8 +34,19 @@ enum Mailbox {
 
 pub enum BodyState {
     Loading,
-    Loaded(MessageBody),
+    Loaded(MessageBody, Vec<mail_core::document::Block>),
     Failed(String),
+}
+
+impl BodyState {
+    /// Parses the body for display (HTML when present, else plain text).
+    fn loaded(body: MessageBody) -> Self {
+        let blocks = match &body.html {
+            Some(html) => mail_core::document::from_html(html),
+            None => mail_core::document::from_plain(&body.text),
+        };
+        BodyState::Loaded(body, blocks)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +74,7 @@ pub enum Message {
     AskRemoveAccount(AccountId),
     RemoveAccount(AccountId),
     CancelDialog,
+    OpenLink(String),
 }
 
 /// Right-click menu on an account in the sidebar.
@@ -266,7 +278,7 @@ impl cosmic::Application for App {
                     tasks.push(self.set_unread(id, false));
                 }
                 match service.cached_body(id) {
-                    Ok(Some(body)) => self.body = Some(BodyState::Loaded(body)),
+                    Ok(Some(body)) => self.body = Some(BodyState::loaded(body)),
                     _ => {
                         self.body = Some(BodyState::Loading);
                         tasks.push(cosmic::task::future(async move {
@@ -282,7 +294,7 @@ impl cosmic::Application for App {
             Message::BodyLoaded(id, result) => {
                 if self.selected == Some(id) {
                     self.body = Some(match result {
-                        Ok(body) => BodyState::Loaded(body),
+                        Ok(body) => BodyState::loaded(body),
                         Err(e) => {
                             tracing::warn!(message = id, "could not load message: {e}");
                             BodyState::Failed(e)
@@ -434,6 +446,18 @@ impl cosmic::Application for App {
                     let _ = service.sync_account(id).await;
                     Message::Done(Ok(()))
                 });
+            }
+            Message::OpenLink(url) => {
+                let lower = url.to_ascii_lowercase();
+                if lower.starts_with("https://")
+                    || lower.starts_with("http://")
+                    || lower.starts_with("mailto:")
+                {
+                    tracing::debug!("opening link in browser");
+                    if let Err(e) = open::that_detached(&url) {
+                        tracing::warn!("could not open link: {e}");
+                    }
+                }
             }
             Message::AskRemoveAccount(id) => self.confirm_remove = Some(id),
             Message::CancelDialog => self.confirm_remove = None,

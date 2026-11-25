@@ -11,7 +11,8 @@ use crate::config::AccountConfig;
 use crate::error::{Error, Result};
 use crate::models::*;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE accounts (
     id      INTEGER PRIMARY KEY,
     config  TEXT NOT NULL,
@@ -46,7 +47,14 @@ CREATE TABLE bodies (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     raw        BLOB NOT NULL
 );
-"#];
+"#,
+    r#"
+-- What the server reported at the last complete sync, to skip unchanged folders.
+ALTER TABLE folders ADD COLUMN uid_next INTEGER;
+ALTER TABLE folders ADD COLUMN modseq INTEGER;
+ALTER TABLE folders ADD COLUMN message_count INTEGER;
+"#,
+];
 
 const ACCOUNT_COLORS: &[[u8; 3]] = &[
     [0x4c, 0x9a, 0xff],
@@ -69,6 +77,14 @@ pub struct NewMessage {
     pub date: DateTime<Utc>,
     pub unread: bool,
     pub flagged: bool,
+}
+
+/// A folder's server state, as reported by STATUS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderState {
+    pub uid_next: Option<u32>,
+    pub modseq: Option<u64>,
+    pub messages: Option<u32>,
 }
 
 pub struct Db {
@@ -257,6 +273,34 @@ impl Db {
         self.conn.execute(
             "UPDATE folders SET uid_validity = ?2 WHERE id = ?1",
             params![folder_id, validity],
+        )?;
+        Ok(())
+    }
+
+    /// (UIDNEXT, HIGHESTMODSEQ, message count) from the last complete sync.
+    pub fn folder_state(&self, id: FolderId) -> Result<FolderState> {
+        Ok(self.conn.query_row(
+            "SELECT uid_next, modseq, message_count FROM folders WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(FolderState {
+                    uid_next: r.get(0)?,
+                    modseq: r.get::<_, Option<i64>>(1)?.map(|m| m as u64),
+                    messages: r.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn set_folder_state(&self, id: FolderId, state: FolderState) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET uid_next = ?2, modseq = ?3, message_count = ?4 WHERE id = ?1",
+            params![
+                id,
+                state.uid_next,
+                state.modseq.map(|m| m as i64),
+                state.messages
+            ],
         )?;
         Ok(())
     }

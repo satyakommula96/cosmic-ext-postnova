@@ -358,6 +358,47 @@ pub async fn fetch_raw(session: &mut Session, folder: &str, uid: u32) -> Result<
     Ok(raw)
 }
 
+/// Applies flag changes made since `since` (a CONDSTORE mod-sequence) to
+/// the cached window. Used when nothing arrived or left the folder.
+pub async fn sync_flags_since(
+    session: &mut Session,
+    db: &std::sync::Mutex<Db>,
+    folder: &Folder,
+    since: u64,
+) -> Result<usize> {
+    let window = {
+        let uids = db.lock().unwrap().uids(folder.id)?;
+        uids.iter().min().copied().zip(uids.iter().max().copied())
+    };
+    let Some((lowest, max)) = window else {
+        return Ok(0);
+    };
+    session.examine(&folder.path).await?;
+    let fetches: Vec<_> = session
+        .uid_fetch(
+            format!("{lowest}:{max}"),
+            format!("(UID FLAGS) (CHANGEDSINCE {since})"),
+        )
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    let flags: Vec<(u32, bool, bool)> = fetches
+        .iter()
+        .filter_map(|f| {
+            let (unread, flagged) = flag_state(f.flags());
+            Some((f.uid?, unread, flagged))
+        })
+        .collect();
+    db.lock().unwrap().update_flags(folder.id, &flags)?;
+    tracing::debug!(
+        folder = folder.path,
+        changed = flags.len(),
+        "flags updated since modseq"
+    );
+    Ok(flags.len())
+}
+
 /// Downloads several messages in one round trip, skipping very large ones.
 pub async fn fetch_raw_many(
     session: &mut Session,
@@ -448,7 +489,27 @@ pub fn uid_set(uids: &[u32]) -> String {
         .join(",")
 }
 
-async fn has_capability(session: &mut Session, name: &str) -> Result<bool> {
+/// Cheap check of a folder's state without selecting it.
+pub async fn status(
+    session: &mut Session,
+    path: &str,
+    condstore: bool,
+) -> Result<crate::db::FolderState> {
+    let items = if condstore {
+        "(MESSAGES UIDNEXT HIGHESTMODSEQ)"
+    } else {
+        "(MESSAGES UIDNEXT)"
+    };
+    let mailbox = session.status(path, items).await?;
+    drain(session);
+    Ok(crate::db::FolderState {
+        uid_next: mailbox.uid_next,
+        modseq: mailbox.highest_modseq,
+        messages: Some(mailbox.exists),
+    })
+}
+
+pub async fn has_capability(session: &mut Session, name: &str) -> Result<bool> {
     let caps = session.capabilities().await?;
     drain(session);
     Ok(caps.has_str(name))
