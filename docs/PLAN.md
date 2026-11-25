@@ -21,7 +21,7 @@ Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
 | # | Phase | Scope | Status |
 | --- | --- | --- | --- |
 | 0 | Bootstrap | Workspace, app skeleton, three-pane layout on sample data, CI, desktop file | ✅ |
-| 0.5 | Core | Account model + keyring → IMAP folders/headers sync → SQLite cache → bodies → flags/move/delete → IDLE → SMTP → OAuth (Gmail, Microsoft 365) → provider presets / autoconfig | |
+| 0.5 | Core | Accounts + keyring, automatic server lookup, IMAP sync into SQLite (CONDSTORE quick sync, parallel folders, session pool), IDLE push, bodies + prefetch, read/flag/move/archive/junk/delete, SMTP + save to Sent, OAuth 2.0 (Google, Microsoft, custom), conversations | ✅ |
 | 1 | Read-only UI | ✅ real accounts in the sidebar, message list, plain-text reader, add-account form, core events → iced `Subscription`, sync every 5 min | ✅ |
 | 2 | Reader + actions | ✅ native themed HTML reader, conversations, cards, archive/junk/delete. **Next:** Rust-native HTML+CSS renderer (Blitz, no WebView, no scripts), remote images blocked until allowed, undo | 🚧 |
 | 3 | Search, notifications, keyboard | Local + IMAP search, notifications that open the message, sync on resume (logind), vim-style shortcuts | |
