@@ -114,7 +114,8 @@ pub struct App {
 }
 
 impl cosmic::Application for App {
-    type Executor = cosmic::executor::Default;
+    // Multi-threaded: folder syncs run in parallel.
+    type Executor = cosmic::executor::multi::Executor;
     type Flags = ();
     type Message = Message;
     const APP_ID: &'static str = APP_ID;
@@ -154,7 +155,14 @@ impl cosmic::Application for App {
             None => Task::none(),
         };
         let sync = app.sync_all();
-        (app, Task::batch([title, sync]))
+        let watch = match app.service.clone() {
+            Ok(service) => cosmic::task::future(async move {
+                service.watch_all();
+                Message::Done(Ok(()))
+            }),
+            Err(_) => Task::none(),
+        };
+        (app, Task::batch([title, sync, watch]))
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {

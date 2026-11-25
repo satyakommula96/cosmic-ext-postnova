@@ -31,6 +31,14 @@ const POOL_SIZE: usize = 4;
 const POOL_CHECK_AFTER: Duration = Duration::from_secs(60);
 /// Servers drop idle sessions after ~30 minutes; do not reuse older ones.
 const POOL_MAX_IDLE: Duration = Duration::from_secs(20 * 60);
+/// IDLE is re-issued this often; RFC 2177 asks for less than 29 minutes.
+const IDLE_REFRESH: Duration = Duration::from_secs(24 * 60);
+/// Changes arriving together (e.g. several messages) are synced once.
+const IDLE_DEBOUNCE: Duration = Duration::from_millis(800);
+/// Inbox polling interval for servers without IDLE.
+const POLL_INTERVAL: Duration = Duration::from_secs(2 * 60);
+const RECONNECT_MIN: Duration = Duration::from_secs(5);
+const RECONNECT_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// Idle sessions per account, with when each was last used.
 type SessionPool = HashMap<AccountId, Vec<(Session, Instant)>>;
@@ -50,6 +58,10 @@ pub struct MailService {
     db: Arc<Mutex<Db>>,
     /// Logged-in IMAP sessions kept for reuse; a login costs about a second.
     pool: Arc<Mutex<SessionPool>>,
+    /// Background inbox watchers (IDLE), one per account.
+    watchers: Arc<Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>>,
+    /// Whether each account's server supports CONDSTORE.
+    condstore: Arc<Mutex<HashMap<AccountId, bool>>>,
     /// One sync at a time per account.
     sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
     secrets: Arc<dyn SecretStore>,
@@ -70,6 +82,8 @@ impl MailService {
         Self {
             db: Arc::new(Mutex::new(db)),
             pool: Arc::default(),
+            watchers: Arc::default(),
+            condstore: Arc::default(),
             sync_locks: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
@@ -130,10 +144,12 @@ impl MailService {
             return Err(e);
         }
         self.emit(Event::MailboxChanged(account.id));
+        self.watch(account.id);
         Ok(account)
     }
 
     pub fn remove_account(&self, id: AccountId) -> Result<()> {
+        self.unwatch(id);
         self.pool.lock().unwrap().remove(&id);
         self.secrets.delete(id)?;
         self.db.lock().unwrap().delete_account(id)?;
@@ -260,9 +276,7 @@ impl MailService {
             .iter()
             .partition(|f| f.role == Some(FolderRole::Inbox));
         let mut session = self.session(&account).await?;
-        let condstore = imap::has_capability(&mut session, "CONDSTORE")
-            .await
-            .unwrap_or(false);
+        let condstore = self.has_condstore(id, &mut session).await;
         let mut full: Vec<&Folder> = Vec::new();
         let mut result = Ok(());
         for folder in inboxes.iter().chain(&rest) {
@@ -313,6 +327,160 @@ impl MailService {
     }
 
     /// Syncs folders one after another on one connection.
+    /// Syncs only the inbox; used when IDLE reports a change.
+    pub async fn sync_inbox(&self, id: AccountId) -> Result<()> {
+        let lock = self.sync_lock(id);
+        let _guard = lock.lock().await;
+        let account = self.db.lock().unwrap().account(id)?;
+        let Some(inbox) = self
+            .db
+            .lock()
+            .unwrap()
+            .folder_by_role(id, FolderRole::Inbox)?
+        else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let mut session = self.session(&account).await?;
+        let condstore = self.has_condstore(id, &mut session).await;
+        let result = match self.quick_sync(&mut session, id, &inbox, condstore).await {
+            Ok(true) => Ok(()),
+            Ok(false) => self.full_sync(&mut session, id, &inbox, condstore).await,
+            Err(e) => Err(e),
+        };
+        self.release(id, session, &result);
+        tracing::debug!(
+            account = id,
+            ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "inbox synced"
+        );
+        result
+    }
+
+    async fn has_condstore(&self, id: AccountId, session: &mut Session) -> bool {
+        if let Some(known) = self.condstore.lock().unwrap().get(&id) {
+            return *known;
+        }
+        let supported = imap::has_capability(session, "CONDSTORE")
+            .await
+            .unwrap_or(false);
+        self.condstore.lock().unwrap().insert(id, supported);
+        supported
+    }
+
+    // ---- push (IDLE) -----------------------------------------------------
+
+    /// Starts watching every account's inbox. Must be called from within
+    /// the tokio runtime.
+    pub fn watch_all(&self) {
+        for account in self.accounts().unwrap_or_default() {
+            self.watch(account.id);
+        }
+    }
+
+    /// Starts a background task that keeps an IDLE connection on the
+    /// account's inbox and syncs it as soon as the server reports a change.
+    pub fn watch(&self, id: AccountId) {
+        let mut watchers = self.watchers.lock().unwrap();
+        if watchers.get(&id).is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let service = self.clone();
+        watchers.insert(
+            id,
+            tokio::spawn(async move { service.watch_loop(id).await }),
+        );
+    }
+
+    pub fn unwatch(&self, id: AccountId) {
+        if let Some(handle) = self.watchers.lock().unwrap().remove(&id) {
+            handle.abort();
+            tracing::debug!(account = id, "stopped watching");
+        }
+    }
+
+    async fn watch_loop(&self, id: AccountId) {
+        let mut backoff = RECONNECT_MIN;
+        loop {
+            let started = Instant::now();
+            match self.watch_once(id).await {
+                Ok(()) => tracing::debug!(account = id, "watch connection ended"),
+                Err(Error::NotFound("account")) => return,
+                Err(e) => tracing::warn!(
+                    account = id,
+                    retry_s = backoff.as_secs(),
+                    "inbox watch failed: {e}"
+                ),
+            }
+            if started.elapsed() > Duration::from_secs(120) {
+                backoff = RECONNECT_MIN;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    }
+
+    async fn watch_once(&self, id: AccountId) -> Result<()> {
+        let account = self.db.lock().unwrap().account(id)?;
+        let Some(inbox) = self
+            .db
+            .lock()
+            .unwrap()
+            .folder_by_role(id, FolderRole::Inbox)?
+        else {
+            // Folders not listed yet; the first full sync creates them.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            return Ok(());
+        };
+        // A dedicated connection: an IDLE session cannot do other work.
+        let password = self.secrets.get(id)?;
+        let mut session =
+            imap::connect(&account.config.imap, &account.config.username, &password).await?;
+
+        if !imap::has_capability(&mut session, "IDLE").await? {
+            tracing::info!(
+                account = id,
+                every_s = POLL_INTERVAL.as_secs(),
+                "server has no IDLE; polling inbox"
+            );
+            drop(session);
+            loop {
+                tokio::time::sleep(POLL_INTERVAL).await;
+                self.sync_inbox(id).await?;
+            }
+        }
+
+        session.select(&inbox.path).await?;
+        tracing::info!(account = id, "watching inbox with IDLE");
+        loop {
+            let mut idle = session.idle();
+            idle.init().await?;
+            let response = {
+                let (wait, _stop) = idle.wait_with_timeout(IDLE_REFRESH);
+                wait.await?
+            };
+            session = idle.done().await?;
+            imap::drain(&mut session);
+            match response {
+                async_imap::extensions::idle::IdleResponse::NewData(_) => {
+                    tracing::debug!(account = id, "IDLE: inbox changed");
+                    tokio::time::sleep(IDLE_DEBOUNCE).await;
+                    if let Err(e) = self.sync_inbox(id).await {
+                        tracing::warn!(account = id, "inbox sync after IDLE failed: {e}");
+                    }
+                }
+                async_imap::extensions::idle::IdleResponse::Timeout => {
+                    tracing::debug!(account = id, "IDLE refresh");
+                }
+                async_imap::extensions::idle::IdleResponse::ManualInterrupt => {
+                    // The stream ended: the server closed the connection.
+                    return Err(Error::Io(std::io::ErrorKind::ConnectionAborted.into()));
+                }
+            }
+        }
+    }
+
     /// Fully syncs folders one after another on one connection.
     async fn sync_lane(
         &self,

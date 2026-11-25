@@ -149,3 +149,43 @@ async fn add_send_sync_read_flag() {
         assert!(find(FolderRole::Trash).is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn idle_pushes_new_mail() {
+    use mail_core::events::Event;
+
+    let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
+    let account = service.add_account(config(), "secret".into()).await.unwrap();
+    service.sync_account(account.id).await.unwrap();
+    let mut events = service.subscribe();
+    service.watch(account.id);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let subject = format!("push {}", std::process::id());
+    service
+        .send(
+            account.id,
+            Outgoing {
+                to: vec![Address { name: None, email: "me@localhost".into() }],
+                subject: subject.clone(),
+                text: "pushed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::NewMail(_, messages)) = events.recv().await
+                && messages.iter().any(|m| m.subject == subject)
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    service.unwatch(account.id);
+    assert!(arrived.is_ok(), "new mail was not pushed within 20 s");
+}

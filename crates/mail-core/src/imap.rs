@@ -588,7 +588,7 @@ fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> (bool, bool) {
 
 /// The library queues untagged responses on a bounded channel; empty it so a
 /// long session never stalls.
-fn drain(session: &mut Session) {
+pub(crate) fn drain(session: &mut Session) {
     while session.unsolicited_responses.try_recv().is_ok() {}
 }
 
