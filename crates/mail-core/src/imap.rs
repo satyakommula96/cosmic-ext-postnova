@@ -78,7 +78,47 @@ impl AsyncWrite for Stream {
 pub type Session = async_imap::Session<Stream>;
 
 /// Connects and logs in.
-pub async fn connect(server: &ServerConfig, username: &str, password: &str) -> Result<Session> {
+/// What to log in with.
+#[derive(Clone)]
+pub enum Credential {
+    Password(String),
+    /// OAuth 2.0 access token, sent with SASL XOAUTH2.
+    Token(String),
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Credential::Password(_) => "Password(***)",
+            Credential::Token(_) => "Token(***)",
+        })
+    }
+}
+
+struct XOAuth2 {
+    payload: String,
+    sent: bool,
+}
+
+impl async_imap::Authenticator for XOAuth2 {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        // On failure the server sends an error challenge; an empty reply
+        // ends the exchange so the NO comes back.
+        if std::mem::replace(&mut self.sent, true) {
+            String::new()
+        } else {
+            self.payload.clone()
+        }
+    }
+}
+
+pub async fn connect(
+    server: &ServerConfig,
+    username: &str,
+    credential: &Credential,
+) -> Result<Session> {
     let started = std::time::Instant::now();
     tracing::debug!(host = server.host, port = server.port, security = ?server.security, "IMAP connecting");
     let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
@@ -106,15 +146,22 @@ pub async fn connect(server: &ServerConfig, username: &str, password: &str) -> R
                 client
             }
         };
-        client
-            .login(username, password)
-            .await
-            .map_err(|(e, _)| match e {
-                async_imap::error::Error::No(msg) | async_imap::error::Error::Bad(msg) => {
-                    Error::Auth(msg)
-                }
-                other => Error::Imap(other),
-            })
+        let logged_in = match credential {
+            Credential::Password(password) => client.login(username, password).await,
+            Credential::Token(token) => {
+                let auth = XOAuth2 {
+                    payload: crate::oauth::xoauth2(username, token),
+                    sent: false,
+                };
+                client.authenticate("XOAUTH2", auth).await
+            }
+        };
+        logged_in.map_err(|(e, _)| match e {
+            async_imap::error::Error::No(msg) | async_imap::error::Error::Bad(msg) => {
+                Error::Auth(msg)
+            }
+            other => Error::Imap(other),
+        })
     })
     .await
     .map_err(|_| Error::Timeout)

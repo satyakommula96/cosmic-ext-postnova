@@ -375,6 +375,22 @@ impl cosmic::Application for App {
                 };
                 match form.config() {
                     Err(e) => form.error = Some(e),
+                    Ok(config) if config.auth.is_oauth() => {
+                        form.busy = true;
+                        return cosmic::task::future(async move {
+                            let open = |url: &str| {
+                                if let Err(e) = open::that_detached(url) {
+                                    tracing::warn!("could not open the browser: {e}");
+                                }
+                            };
+                            Message::AccountAdded(
+                                service
+                                    .add_oauth_account(config, open)
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                            )
+                        });
+                    }
                     Ok(config) => {
                         form.busy = true;
                         let password = form.password.clone();
@@ -531,12 +547,14 @@ impl cosmic::Application for App {
             return None;
         }
         let form = self.form.as_ref()?;
-        let connect = if form.busy {
+        let connect = if form.busy && form.uses_browser() {
+            widget::button::suggested(fl!("waiting-for-browser"))
+        } else if form.busy {
             widget::button::suggested(fl!("connecting"))
         } else if form.lookup == add_account::Lookup::Searching {
-            widget::button::suggested(fl!("connect"))
+            widget::button::suggested(form.connect_label())
         } else {
-            widget::button::suggested(fl!("connect")).on_press(Message::SubmitAccount)
+            widget::button::suggested(form.connect_label()).on_press(Message::SubmitAccount)
         };
         let footer = widget::row::with_capacity(3)
             .spacing(cosmic::theme::spacing().space_xs)

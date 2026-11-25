@@ -3,7 +3,7 @@
 //! Building and sending messages over SMTP.
 
 use lettre::message::{Mailbox, header::ContentType};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
@@ -37,7 +37,11 @@ pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
         .map_err(|e| Error::Message(e.to_string()))
 }
 
-pub async fn send(account: &AccountConfig, password: &str, message: &Message) -> Result<()> {
+pub async fn send(
+    account: &AccountConfig,
+    credential: &crate::imap::Credential,
+    message: &Message,
+) -> Result<()> {
     let server = &account.smtp;
     let tls = |host: &str| TlsParameters::new(host.to_owned());
     let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host)
@@ -49,8 +53,16 @@ pub async fn send(account: &AccountConfig, password: &str, message: &Message) ->
         })
         .credentials(Credentials::new(
             account.username.clone(),
-            password.to_owned(),
+            match credential {
+                crate::imap::Credential::Password(p) | crate::imap::Credential::Token(p) => {
+                    p.clone()
+                }
+            },
         ))
+        .authentication(match credential {
+            crate::imap::Credential::Password(_) => vec![Mechanism::Plain, Mechanism::Login],
+            crate::imap::Credential::Token(_) => vec![Mechanism::Xoauth2],
+        })
         .timeout(Some(std::time::Duration::from_secs(60)))
         .build();
     tracing::debug!(host = server.host, port = server.port, security = ?server.security, "SMTP sending");

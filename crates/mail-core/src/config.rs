@@ -21,6 +21,36 @@ pub struct ServerConfig {
     pub security: Security,
 }
 
+/// How the account signs in to its servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Auth {
+    /// Password (or app password) kept in the keyring.
+    #[default]
+    Password,
+    /// Browser sign-in with Google.
+    Google,
+    /// Browser sign-in with Microsoft.
+    Microsoft,
+    /// Browser sign-in with another OAuth 2.0 server.
+    Custom(crate::oauth::Provider),
+}
+
+impl Auth {
+    pub fn is_oauth(&self) -> bool {
+        !matches!(self, Auth::Password)
+    }
+
+    /// The OAuth provider to use, or why there is none.
+    pub fn provider(&self) -> std::result::Result<crate::oauth::Provider, String> {
+        match self {
+            Auth::Password => Err("this account uses a password".into()),
+            Auth::Google => crate::oauth::Builtin::Google.provider(),
+            Auth::Microsoft => crate::oauth::Builtin::Microsoft.provider(),
+            Auth::Custom(p) => Ok(p.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountConfig {
     /// Display name used in the From header.
@@ -30,6 +60,8 @@ pub struct AccountConfig {
     pub username: String,
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +176,7 @@ impl Preset {
             security,
         };
         AccountConfig {
+            auth: Default::default(),
             name: name.into(),
             email: email.into(),
             username: email.into(),
@@ -157,6 +190,7 @@ impl Preset {
 pub fn guess_config(name: &str, email: &str) -> AccountConfig {
     let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
     AccountConfig {
+        auth: Default::default(),
         name: name.into(),
         email: email.into(),
         username: email.into(),

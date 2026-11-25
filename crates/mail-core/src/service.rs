@@ -62,6 +62,8 @@ pub struct MailService {
     watchers: Arc<Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>>,
     /// Whether each account's server supports CONDSTORE.
     condstore: Arc<Mutex<HashMap<AccountId, bool>>>,
+    /// Serializes OAuth token refreshes.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// One sync at a time per account.
     sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
     secrets: Arc<dyn SecretStore>,
@@ -84,6 +86,7 @@ impl MailService {
             pool: Arc::default(),
             watchers: Arc::default(),
             condstore: Arc::default(),
+            refresh_lock: Arc::default(),
             sync_locks: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
@@ -130,7 +133,8 @@ impl MailService {
 
     /// Checks the IMAP login, then saves the account and its password.
     pub async fn add_account(&self, config: AccountConfig, password: String) -> Result<Account> {
-        let mut session = imap::connect(&config.imap, &config.username, &password).await?;
+        let credential = imap::Credential::Password(password.clone());
+        let mut session = imap::connect(&config.imap, &config.username, &credential).await?;
         let _ = session.logout().await;
 
         let account = self.db.lock().unwrap().insert_account(&config)?;
@@ -183,8 +187,54 @@ impl MailService {
                 return Ok(session);
             }
         }
-        let password = self.secrets.get(account.id)?;
-        imap::connect(&account.config.imap, &account.config.username, &password).await
+        let credential = self.credential(account).await?;
+        imap::connect(&account.config.imap, &account.config.username, &credential).await
+    }
+
+    /// The password, or a fresh OAuth access token (refreshed and saved
+    /// when close to expiry).
+    async fn credential(&self, account: &Account) -> Result<imap::Credential> {
+        if !account.config.auth.is_oauth() {
+            return Ok(imap::Credential::Password(self.secrets.get(account.id)?));
+        }
+        let _refreshing = self.refresh_lock.lock().await;
+        let tokens = crate::oauth::Tokens::from_secret(&self.secrets.get(account.id)?)?;
+        if !tokens.needs_refresh() {
+            return Ok(imap::Credential::Token(tokens.access_token));
+        }
+        let provider = account.config.auth.provider().map_err(Error::Auth)?;
+        let fresh = crate::oauth::refresh(&provider, &tokens).await?;
+        self.secrets.set(account.id, &fresh.to_secret())?;
+        Ok(imap::Credential::Token(fresh.access_token))
+    }
+
+    /// Adds an account that signs in through the browser. `open_browser`
+    /// gets the provider's sign-in page URL.
+    pub async fn add_oauth_account(
+        &self,
+        config: AccountConfig,
+        open_browser: impl FnOnce(&str) + Send,
+    ) -> Result<Account> {
+        let provider = config.auth.provider().map_err(Error::Auth)?;
+        let tokens = crate::oauth::sign_in(&provider, &config.email, open_browser).await?;
+        let credential = imap::Credential::Token(tokens.access_token.clone());
+        let mut session = imap::connect(&config.imap, &config.username, &credential).await?;
+        let _ = session.logout().await;
+
+        let account = self.db.lock().unwrap().insert_account(&config)?;
+        tracing::info!(
+            account = account.id,
+            host = config.imap.host,
+            provider = provider.name,
+            "account added"
+        );
+        if let Err(e) = self.secrets.set(account.id, &tokens.to_secret()) {
+            self.db.lock().unwrap().delete_account(account.id)?;
+            return Err(e);
+        }
+        self.emit(Event::MailboxChanged(account.id));
+        self.watch(account.id);
+        Ok(account)
     }
 
     /// Returns a session to the pool. Sessions that saw a network or protocol
@@ -434,9 +484,9 @@ impl MailService {
             return Ok(());
         };
         // A dedicated connection: an IDLE session cannot do other work.
-        let password = self.secrets.get(id)?;
+        let credential = self.credential(&account).await?;
         let mut session =
-            imap::connect(&account.config.imap, &account.config.username, &password).await?;
+            imap::connect(&account.config.imap, &account.config.username, &credential).await?;
 
         if !imap::has_capability(&mut session, "IDLE").await? {
             tracing::info!(
@@ -795,14 +845,14 @@ impl MailService {
     /// Sends a message and files a copy in the Sent folder.
     pub async fn send(&self, account: AccountId, out: Outgoing) -> Result<()> {
         let account = self.db.lock().unwrap().account(account)?;
-        let password = self.secrets.get(account.id)?;
+        let credential = self.credential(&account).await?;
         let message = smtp::build(&account.config, &out)?;
         tracing::info!(
             account = account.id,
             recipients = out.to.len() + out.cc.len() + out.bcc.len(),
             "sending message"
         );
-        smtp::send(&account.config, &password, &message).await?;
+        smtp::send(&account.config, &credential, &message).await?;
 
         // Gmail files sent mail itself; elsewhere the client must.
         if account.config.smtp.host.ends_with("gmail.com") {

@@ -23,7 +23,6 @@ use tokio::net::TcpStream;
 
 use crate::config::{self, AccountConfig, Security, ServerConfig};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ISPDB: &str = "https://autoconfig.thunderbird.net/v1.1/";
 
@@ -160,14 +159,7 @@ fn urlencode(s: &str) -> String {
 // ---- autoconfig XML ------------------------------------------------------
 
 fn http_client() -> Option<reqwest::Client> {
-    let mut tls = (*crate::tls::config().ok()?).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .timeout(HTTP_TIMEOUT)
-        .user_agent("cosmic-mail")
-        .build()
-        .ok()
+    crate::http::client()
 }
 
 async fn fetch_xml(
@@ -307,6 +299,7 @@ pub fn parse_autoconfig(xml: &str, name: &str, email: &str) -> Option<Discovered
 
     Some(Discovered {
         config: AccountConfig {
+            auth: Default::default(),
             name: name.into(),
             email: email.into(),
             username: if username.is_empty() {
@@ -395,6 +388,7 @@ async fn srv(resolver: &TokioResolver, name: &str, email: &str) -> Option<Accoun
         None => lookup("_submission._tcp", Security::StartTls).await?,
     };
     Some(AccountConfig {
+        auth: Default::default(),
         name: name.into(),
         email: email.into(),
         username: email.into(),
@@ -430,6 +424,7 @@ async fn probe(name: &str, email: &str, domain: &str) -> Option<AccountConfig> {
     );
     let (imap, smtp) = tokio::join!(imap, smtp);
     Some(AccountConfig {
+        auth: Default::default(),
         name: name.into(),
         email: email.into(),
         username: email.into(),

@@ -6,7 +6,8 @@ use cosmic::iced::Length;
 use cosmic::prelude::*;
 use cosmic::widget::{self, settings};
 use mail_core::autoconfig::{Discovered, Source};
-use mail_core::config::{self, AccountConfig, Security, ServerConfig};
+use mail_core::config::{self, AccountConfig, Auth, Security, ServerConfig};
+use mail_core::oauth::{Builtin, Provider};
 
 use crate::fl;
 
@@ -26,6 +27,18 @@ pub enum Msg {
     SmtpHost(String),
     SmtpPort(String),
     SmtpSecurity(usize),
+    SignIn(usize),
+    OAuthAuthUrl(String),
+    OAuthTokenUrl(String),
+    OAuthClientId(String),
+    OAuthScopes(String),
+}
+
+/// How to sign in, as offered in the form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    Password,
+    Browser,
 }
 
 /// Progress of the automatic server lookup.
@@ -56,6 +69,14 @@ pub struct Form {
     smtp_port: String,
     smtp_security: usize,
     security_labels: Vec<String>,
+    sign_in: SignIn,
+    /// The sign-in method was chosen by hand; stop changing it automatically.
+    chose_sign_in: bool,
+    sign_in_labels: Vec<String>,
+    oauth_auth_url: String,
+    oauth_token_url: String,
+    oauth_client_id: String,
+    oauth_scopes: String,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -83,6 +104,13 @@ impl Default for Form {
                 fl!("security-starttls"),
                 fl!("security-none"),
             ],
+            sign_in: SignIn::Password,
+            chose_sign_in: false,
+            sign_in_labels: vec![fl!("sign-in-password"), fl!("sign-in-browser")],
+            oauth_auth_url: String::new(),
+            oauth_token_url: String::new(),
+            oauth_client_id: String::new(),
+            oauth_scopes: String::new(),
             busy: false,
             error: None,
         }
@@ -115,6 +143,45 @@ impl Form {
             Msg::SmtpHost(v) => self.edit(|f| f.smtp_host = v),
             Msg::SmtpPort(v) => self.edit(|f| f.smtp_port = v),
             Msg::SmtpSecurity(i) => self.edit(|f| f.smtp_security = i),
+            Msg::SignIn(i) => {
+                self.chose_sign_in = true;
+                self.sign_in = if i == 1 {
+                    SignIn::Browser
+                } else {
+                    SignIn::Password
+                };
+            }
+            Msg::OAuthAuthUrl(v) => self.oauth_auth_url = v,
+            Msg::OAuthTokenUrl(v) => self.oauth_token_url = v,
+            Msg::OAuthClientId(v) => self.oauth_client_id = v,
+            Msg::OAuthScopes(v) => self.oauth_scopes = v,
+        }
+        self.default_sign_in();
+    }
+
+    /// Browser sign-in for Google and Microsoft when this build has their
+    /// client IDs; passwords otherwise.
+    fn default_sign_in(&mut self) {
+        if self.chose_sign_in {
+            return;
+        }
+        let builtin = Builtin::for_imap_host(&self.imap_host);
+        self.sign_in = match builtin.map(Builtin::provider) {
+            Some(Ok(_)) => SignIn::Browser,
+            _ => SignIn::Password,
+        };
+    }
+
+    pub fn uses_browser(&self) -> bool {
+        self.sign_in == SignIn::Browser
+    }
+
+    /// Label for the connect button.
+    pub fn connect_label(&self) -> String {
+        match (self.sign_in, Builtin::for_imap_host(&self.imap_host)) {
+            (SignIn::Browser, Some(b)) => fl!("sign-in-with", provider = b.label()),
+            (SignIn::Browser, None) => fl!("sign-in-in-browser"),
+            (SignIn::Password, _) => fl!("connect"),
         }
     }
 
@@ -167,6 +234,7 @@ impl Form {
         self.smtp_host = c.smtp.host;
         self.smtp_port = c.smtp.port.to_string();
         self.smtp_security = index(c.smtp.security);
+        self.default_sign_in();
         // A guess is unverified: show the fields so they can be checked.
         if matches!(
             self.lookup,
@@ -203,9 +271,44 @@ impl Form {
         if !email.contains('@') {
             return Err(fl!("error-email"));
         }
-        if self.password.is_empty() {
-            return Err(fl!("error-password"));
-        }
+        let auth = match self.sign_in {
+            SignIn::Password if self.password.is_empty() => return Err(fl!("error-password")),
+            SignIn::Password => Auth::Password,
+            SignIn::Browser => match Builtin::for_imap_host(&self.imap_host) {
+                Some(builtin) => {
+                    builtin.provider()?;
+                    match builtin {
+                        Builtin::Google => Auth::Google,
+                        Builtin::Microsoft => Auth::Microsoft,
+                    }
+                }
+                None => {
+                    let (auth_url, token_url, client_id) = (
+                        self.oauth_auth_url.trim(),
+                        self.oauth_token_url.trim(),
+                        self.oauth_client_id.trim(),
+                    );
+                    if !auth_url.starts_with("https://")
+                        || !token_url.starts_with("https://")
+                        || client_id.is_empty()
+                    {
+                        return Err(fl!("error-oauth"));
+                    }
+                    Auth::Custom(Provider {
+                        name: self.imap_host.trim().to_owned(),
+                        auth_url: auth_url.into(),
+                        token_url: token_url.into(),
+                        scopes: self
+                            .oauth_scopes
+                            .split_whitespace()
+                            .map(str::to_owned)
+                            .collect(),
+                        client_id: client_id.into(),
+                        client_secret: None,
+                    })
+                }
+            },
+        };
         let port = |s: &str| s.trim().parse::<u16>().map_err(|_| fl!("error-port"));
         let server = |host: &str, p: &str, sec: usize| -> Result<ServerConfig, String> {
             if host.trim().is_empty() {
@@ -232,6 +335,7 @@ impl Form {
             },
             imap: server(&self.imap_host, &self.imap_port, self.imap_security)?,
             smtp: server(&self.smtp_host, &self.smtp_port, self.smtp_security)?,
+            auth,
         })
     }
 
@@ -252,7 +356,16 @@ impl Form {
                     .width(Length::Fill)
                     .into(),
             ]))
-            .add(settings::item_row(vec![
+            .add(settings::item(
+                fl!("sign-in-method"),
+                widget::dropdown(
+                    &self.sign_in_labels,
+                    Some(if self.uses_browser() { 1 } else { 0 }),
+                    Msg::SignIn,
+                ),
+            ));
+        if !self.uses_browser() {
+            account = account.add(settings::item_row(vec![
                 widget::secure_input(
                     fl!("password"),
                     &self.password,
@@ -263,10 +376,15 @@ impl Form {
                 .width(Length::Fill)
                 .into(),
             ]));
+        } else if let Some(Err(why)) =
+            Builtin::for_imap_host(&self.imap_host).map(Builtin::provider)
+        {
+            account = account.add(widget::warning(why));
+        }
         if let Some(status) = self.lookup_status() {
             account = account.add(widget::text::caption(status));
         }
-        if let Some(hint) = hint {
+        if let (Some(hint), false) = (hint, self.uses_browser()) {
             account = account.add(widget::text::caption(hint));
         }
         if matches!(
@@ -337,6 +455,28 @@ impl Form {
                             security(self.smtp_security, Msg::SmtpSecurity),
                         )),
                 );
+            if self.uses_browser() && Builtin::for_imap_host(&self.imap_host).is_none() {
+                column = column.push(
+                    settings::section()
+                        .title(fl!("oauth-settings"))
+                        .add(settings::item(
+                            fl!("oauth-auth-url"),
+                            input(&self.oauth_auth_url, Msg::OAuthAuthUrl),
+                        ))
+                        .add(settings::item(
+                            fl!("oauth-token-url"),
+                            input(&self.oauth_token_url, Msg::OAuthTokenUrl),
+                        ))
+                        .add(settings::item(
+                            fl!("oauth-client-id"),
+                            input(&self.oauth_client_id, Msg::OAuthClientId),
+                        ))
+                        .add(settings::item(
+                            fl!("oauth-scopes"),
+                            input(&self.oauth_scopes, Msg::OAuthScopes),
+                        )),
+                );
+            }
         }
 
         if let Some(error) = &self.error {

@@ -21,6 +21,7 @@ use mail_core::service::Destination;
 fn config() -> AccountConfig {
     let host = std::env::var("GREENMAIL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     AccountConfig {
+        auth: Default::default(),
         name: "Me".into(),
         email: "me@localhost".into(),
         username: "me".into(),
@@ -156,7 +157,10 @@ async fn idle_pushes_new_mail() {
     use mail_core::events::Event;
 
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
-    let account = service.add_account(config(), "secret".into()).await.unwrap();
+    let account = service
+        .add_account(config(), "secret".into())
+        .await
+        .unwrap();
     service.sync_account(account.id).await.unwrap();
     let mut events = service.subscribe();
     service.watch(account.id);
@@ -167,7 +171,10 @@ async fn idle_pushes_new_mail() {
         .send(
             account.id,
             Outgoing {
-                to: vec![Address { name: None, email: "me@localhost".into() }],
+                to: vec![Address {
+                    name: None,
+                    email: "me@localhost".into(),
+                }],
                 subject: subject.clone(),
                 text: "pushed".into(),
                 ..Default::default()
