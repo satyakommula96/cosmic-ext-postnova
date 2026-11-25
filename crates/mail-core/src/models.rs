@@ -107,6 +107,10 @@ pub struct MessageSummary {
     pub date: DateTime<Utc>,
     pub unread: bool,
     pub flagged: bool,
+    pub message_id: Option<String>,
+    pub thread_key: Option<String>,
+    /// Messages in this message's conversation (1 when not threaded).
+    pub thread_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,6 +23,20 @@ pub fn headers(
         a.map(|a| a.iter().filter_map(to_address).collect())
             .unwrap_or_default()
     };
+    let thread_key = parsed.as_ref().and_then(|m| {
+        let first = |v: &mail_parser::HeaderValue<'_>| -> Option<String> {
+            v.as_text_list()
+                .and_then(|l| l.first().map(|s| s.to_string()))
+                .or_else(|| v.as_text().map(str::to_owned))
+        };
+        // The conversation's root: the first References entry, else the
+        // message being replied to, else this message itself.
+        first(m.references())
+            .or_else(|| first(m.in_reply_to()))
+            .or_else(|| m.message_id().map(str::to_owned))
+            .map(|id| id.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+    });
     let (subject, from, to, cc, date, message_id) = match &parsed {
         Some(m) => (
             m.subject().unwrap_or_default().to_owned(),
@@ -38,6 +52,7 @@ pub fn headers(
     NewMessage {
         uid,
         message_id,
+        thread_key,
         subject,
         from: from.unwrap_or(Address {
             name: None,
@@ -138,6 +153,27 @@ see you soon.\r\n";
         assert_eq!(m.to.len(), 2);
         assert_eq!(m.message_id.as_deref(), Some("abc@example.org"));
         assert_eq!(m.date.to_rfc3339(), "2026-12-01T10:00:00+00:00");
+    }
+
+    #[test]
+    fn thread_key_is_conversation_root() {
+        let reply = b"Message-ID: <c@x>\r\nIn-Reply-To: <b@x>\r\nReferences: <A@x> <b@x>\r\nSubject: Re: hi\r\n\r\n";
+        assert_eq!(
+            headers(1, reply, None, false, false).thread_key.as_deref(),
+            Some("a@x")
+        );
+        let first = b"Message-ID: <A@x>\r\nSubject: hi\r\n\r\n";
+        assert_eq!(
+            headers(2, first, None, false, false).thread_key.as_deref(),
+            Some("a@x")
+        );
+        let only_reply_to = b"Message-ID: <d@x>\r\nIn-Reply-To: <a@X>\r\n\r\n";
+        assert_eq!(
+            headers(3, only_reply_to, None, false, false)
+                .thread_key
+                .as_deref(),
+            Some("a@x")
+        );
     }
 
     #[test]

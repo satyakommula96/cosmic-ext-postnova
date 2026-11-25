@@ -55,6 +55,8 @@ pub enum Message {
     Refresh,
     Done(Result<(), String>),
     Open(MessageId),
+    /// Show or hide one message of the open conversation.
+    ToggleExpand(MessageId),
     BodyLoaded(MessageId, Result<MessageBody, String>),
     SetUnread(MessageId, bool),
     SetFlagged(MessageId, bool),
@@ -101,8 +103,12 @@ pub struct App {
     service: Result<MailService, String>,
     accounts: Vec<Account>,
     messages: Vec<MessageSummary>,
+    /// The conversation head selected in the list.
     selected: Option<MessageId>,
-    body: Option<BodyState>,
+    /// Messages of the open conversation, oldest first.
+    conversation: Vec<MessageSummary>,
+    bodies: HashMap<MessageId, BodyState>,
+    expanded: HashSet<MessageId>,
     syncing: HashSet<AccountId>,
     form: Option<Form>,
     notice: Option<String>,
@@ -140,7 +146,9 @@ impl cosmic::Application for App {
             accounts: Vec::new(),
             messages: Vec::new(),
             selected: None,
-            body: None,
+            conversation: Vec::new(),
+            bodies: HashMap::new(),
+            expanded: HashSet::new(),
             syncing: HashSet::new(),
             form: None,
             notice: None,
@@ -214,7 +222,7 @@ impl cosmic::Application for App {
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
         self.selected = None;
-        self.body = None;
+        self.clear_reader();
         self.reload_messages();
         Task::none()
     }
@@ -257,7 +265,10 @@ impl cosmic::Application for App {
                             .map(|a| a.config.email.clone());
                         self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
                     }
-                    Event::MailboxChanged(_) => self.reload(),
+                    Event::MailboxChanged(_) => {
+                        self.reload();
+                        return self.load_missing_bodies();
+                    }
                     Event::NewMail(account, messages) => {
                         self.reload();
                         let Some(account) = self.accounts.iter().find(|a| a.id == account) else {
@@ -281,33 +292,61 @@ impl cosmic::Application for App {
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
-                let mut tasks = vec![];
-                if self.messages.iter().any(|m| m.id == id && m.unread) {
-                    tasks.push(self.set_unread(id, false));
+                self.conversation = service.conversation(id).unwrap_or_default();
+                if self.conversation.is_empty()
+                    && let Some(head) = self.messages.iter().find(|m| m.id == id)
+                {
+                    self.conversation.push(head.clone());
                 }
-                match service.cached_body(id) {
-                    Ok(Some(body)) => self.body = Some(BodyState::loaded(body)),
-                    _ => {
-                        self.body = Some(BodyState::Loading);
-                        tasks.push(cosmic::task::future(async move {
-                            Message::BodyLoaded(
-                                id,
-                                service.body(id).await.map_err(|e| e.to_string()),
-                            )
-                        }));
-                    }
+                self.bodies.clear();
+                // The newest message and anything unread start expanded.
+                self.expanded = self
+                    .conversation
+                    .iter()
+                    .filter(|m| m.unread)
+                    .map(|m| m.id)
+                    .collect();
+                if let Some(last) = self.conversation.last() {
+                    self.expanded.insert(last.id);
+                }
+                let mut tasks: Vec<Task<Message>> = self
+                    .expanded
+                    .clone()
+                    .into_iter()
+                    .map(|m| self.load_body(m))
+                    .collect();
+                let unread: Vec<MessageId> = self
+                    .conversation
+                    .iter()
+                    .filter(|m| m.unread)
+                    .map(|m| m.id)
+                    .collect();
+                for m in unread {
+                    tasks.push(self.set_unread(m, false));
+                }
+                if let Some(head) = self.messages.iter_mut().find(|m| m.id == id) {
+                    head.unread = false;
                 }
                 return Task::batch(tasks);
             }
+            Message::ToggleExpand(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                    return self.load_body(id);
+                }
+            }
             Message::BodyLoaded(id, result) => {
-                if self.selected == Some(id) {
-                    self.body = Some(match result {
-                        Ok(body) => BodyState::loaded(body),
-                        Err(e) => {
-                            tracing::warn!(message = id, "could not load message: {e}");
-                            BodyState::Failed(e)
-                        }
-                    });
+                if self.conversation.iter().any(|m| m.id == id) {
+                    self.bodies.insert(
+                        id,
+                        match result {
+                            Ok(body) => BodyState::loaded(body),
+                            Err(e) => {
+                                tracing::warn!(message = id, "could not load message: {e}");
+                                BodyState::Failed(e)
+                            }
+                        },
+                    );
                 }
             }
             Message::SetUnread(id, unread) => return self.set_unread(id, unread),
@@ -436,11 +475,12 @@ impl cosmic::Application for App {
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
+                let ids = self.thread_ids(id);
                 let next = self.remove_and_advance(id);
                 let task = cosmic::task::future(async move {
                     Message::Done(
                         service
-                            .move_messages(&[id], dest)
+                            .move_messages(&ids, dest)
                             .await
                             .map_err(|e| e.to_string()),
                     )
@@ -451,11 +491,12 @@ impl cosmic::Application for App {
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
+                let ids = self.thread_ids(id);
                 let next = self.remove_and_advance(id);
                 let task = cosmic::task::future(async move {
                     Message::Done(
                         service
-                            .delete_messages(&[id])
+                            .delete_messages(&ids)
                             .await
                             .map_err(|e| e.to_string()),
                     )
@@ -496,7 +537,7 @@ impl cosmic::Application for App {
                     }
                 }
                 self.selected = None;
-                self.body = None;
+                self.clear_reader();
                 self.reload();
             }
             Message::NotificationClicked(account, message) => {
@@ -610,7 +651,13 @@ impl cosmic::Application for App {
             .selected
             .and_then(|id| self.messages.iter().find(|m| m.id == id));
         let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
-        let reader = reader::view(selected, role, self.body.as_ref());
+        let reader = reader::view(
+            selected,
+            role,
+            &self.conversation,
+            &self.bodies,
+            &self.expanded,
+        );
 
         if self.core.is_condensed() {
             return if selected.is_some() {
@@ -641,7 +688,7 @@ impl cosmic::Application for App {
             self.core.window.show_context = false;
         } else {
             self.selected = None;
-            self.body = None;
+            self.clear_reader();
         }
         Task::none()
     }
@@ -686,7 +733,7 @@ impl App {
             return Task::none();
         }
         self.selected = None;
-        self.body = None;
+        self.clear_reader();
         let next = self
             .messages
             .get(index)
@@ -696,6 +743,69 @@ impl App {
             Some(next) => cosmic::Application::update(self, Message::Open(next)),
             None => Task::none(),
         }
+    }
+
+    fn clear_reader(&mut self) {
+        self.conversation.clear();
+        self.bodies.clear();
+        self.expanded.clear();
+    }
+
+    /// Shows a cached body at once or starts downloading it.
+    fn load_body(&mut self, id: MessageId) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        if matches!(
+            self.bodies.get(&id),
+            Some(BodyState::Loaded(..) | BodyState::Loading)
+        ) {
+            return Task::none();
+        }
+        match service.cached_body(id) {
+            Ok(Some(body)) => {
+                self.bodies.insert(id, BodyState::loaded(body));
+                Task::none()
+            }
+            _ => {
+                self.bodies.insert(id, BodyState::Loading);
+                cosmic::task::future(async move {
+                    Message::BodyLoaded(id, service.body(id).await.map_err(|e| e.to_string()))
+                })
+            }
+        }
+    }
+
+    /// Loads bodies of expanded messages that have none yet (e.g. a reply
+    /// that just arrived in the open conversation).
+    fn load_missing_bodies(&mut self) -> Task<Message> {
+        let missing: Vec<MessageId> = self
+            .expanded
+            .iter()
+            .copied()
+            .filter(|id| !self.bodies.contains_key(id))
+            .collect();
+        Task::batch(
+            missing
+                .into_iter()
+                .map(|id| self.load_body(id))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The messages an action on conversation head `id` applies to: those
+    /// of the conversation in the same folder.
+    fn thread_ids(&self, id: MessageId) -> Vec<MessageId> {
+        let Some(head) = self.messages.iter().find(|m| m.id == id) else {
+            return vec![id];
+        };
+        let ids: Vec<MessageId> = self
+            .conversation
+            .iter()
+            .filter(|m| m.folder_id == head.folder_id && self.selected == Some(id))
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() { vec![id] } else { ids }
     }
 
     fn set_unread(&mut self, id: MessageId, unread: bool) -> Task<Message> {
@@ -787,7 +897,7 @@ impl App {
     fn reload_messages(&mut self) {
         let Ok(service) = &self.service else { return };
         let result = match self.active_mailbox() {
-            Some(Mailbox::Folder(id)) => service.messages(id, LIST_LIMIT),
+            Some(Mailbox::Folder(id)) => service.threads(id, LIST_LIMIT),
             Some(Mailbox::Account(account)) => {
                 let inbox = service
                     .folders(account)
@@ -795,18 +905,42 @@ impl App {
                     .into_iter()
                     .find(|f| f.role == Some(FolderRole::Inbox));
                 match inbox {
-                    Some(f) => service.messages(f.id, LIST_LIMIT),
+                    Some(f) => service.threads(f.id, LIST_LIMIT),
                     None => Ok(vec![]),
                 }
             }
-            Some(Mailbox::Unified) | None => service.unified_inbox(LIST_LIMIT),
+            Some(Mailbox::Unified) | None => service.unified_threads(LIST_LIMIT),
         };
+        let selected_thread = self
+            .selected
+            .and_then(|id| self.messages.iter().find(|m| m.id == id))
+            .map(|m| (m.thread_key.clone(), m.folder_id));
         self.messages = result.unwrap_or_default();
-        if let Some(id) = self.selected
-            && !self.messages.iter().any(|m| m.id == id)
-        {
-            self.selected = None;
-            self.body = None;
+        let Some(id) = self.selected else { return };
+        // A new reply makes a different message the conversation's head.
+        let head = self.messages.iter().find(|m| m.id == id).or_else(|| {
+            let (key, folder) = selected_thread.as_ref()?;
+            key.as_ref()?;
+            self.messages
+                .iter()
+                .find(|m| m.thread_key == *key && m.folder_id == *folder)
+        });
+        match head.map(|m| m.id) {
+            Some(head) => {
+                self.selected = Some(head);
+                if let Ok(convo) = service.conversation(head) {
+                    for m in &convo {
+                        if !self.conversation.iter().any(|c| c.id == m.id) {
+                            self.expanded.insert(m.id);
+                        }
+                    }
+                    self.conversation = convo;
+                }
+            }
+            None => {
+                self.selected = None;
+                self.clear_reader();
+            }
         }
     }
 }

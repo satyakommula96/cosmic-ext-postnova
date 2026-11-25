@@ -359,18 +359,19 @@ fn is_block(name: &str) -> bool {
 
 /// Inline styles that hide content, as used for email preheaders.
 fn is_hidden(style: &str) -> bool {
+    // Not `font-size:0`: layout cells use it to remove the gaps between
+    // inline blocks and reset the size on their content.
     let s: String = style
         .to_ascii_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    s.contains("display:none")
-        || s.contains("visibility:hidden")
-        || (s.contains("max-height:0") && s.contains("overflow:hidden"))
-        || s.contains("font-size:0;")
-        || s.ends_with("font-size:0")
-        || s.contains("opacity:0;")
-        || s.ends_with("opacity:0")
+    let decls: Vec<&str> = s.split(';').collect();
+    let has = |d: &str| decls.contains(&d);
+    has("display:none")
+        || has("visibility:hidden")
+        || has("opacity:0")
+        || ((has("max-height:0") || has("max-height:0px")) && has("overflow:hidden"))
 }
 
 fn css_has(style: &str, property: &str, values: &[&str]) -> bool {
@@ -549,6 +550,17 @@ mod tests {
             .collect();
         assert_eq!(markers, ["1.", "2.", "•"]);
         assert!(matches!(blocks[3], Block::Text { quote: 1, .. }));
+    }
+
+    #[test]
+    fn font_size_zero_layout_cells_stay_visible() {
+        let blocks = from_html(
+            r#"<table><tr><td style="direction:ltr;font-size:0;padding:0 32px">
+                 <div style="font-size:14px">Your account summary</div>
+               </td></tr></table>
+               <span style="display: none; font-size: 1px; opacity: 0">preheader</span>"#,
+        );
+        assert_eq!(texts(&blocks), ["Your account summary"]);
     }
 
     #[test]

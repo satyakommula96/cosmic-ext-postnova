@@ -24,8 +24,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many of the newest messages to fetch the first time a folder syncs.
 pub const INITIAL_WINDOW: u32 = 300;
 /// Only the headers the cache uses; full Gmail headers are 5-10 KB each.
-const HEADER_QUERY: &str =
-    "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])";
+const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)])";
 /// Bodies larger than this are not downloaded ahead of time.
 const PREFETCH_MAX_BYTES: u32 = 512 * 1024;
 

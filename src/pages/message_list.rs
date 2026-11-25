@@ -68,6 +68,13 @@ fn card<'a>(
     if m.flagged {
         top = top.push(icon::from_name("starred-symbolic").size(14));
     }
+    if m.thread_count > 1 {
+        top = top.push(
+            widget::container(widget::text::caption(m.thread_count.to_string()))
+                .padding([0, 6])
+                .class(cosmic::theme::Container::Secondary),
+        );
+    }
     if let Some(rgb) = account_color {
         top = top.push(dot(Some(rgb), 8.0));
     }

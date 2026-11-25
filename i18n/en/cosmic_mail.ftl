@@ -78,3 +78,4 @@ oauth-token-url = Token URL
 oauth-client-id = Client ID
 oauth-scopes = Scopes
 error-oauth = Enter the sign-in URLs (https) and a client ID.
+conversation-count = { $count } messages

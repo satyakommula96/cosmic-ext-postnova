@@ -119,6 +119,21 @@ impl MailService {
         self.db.lock().unwrap().unified_inbox(limit)
     }
 
+    /// Conversations in a folder (one entry each, newest first).
+    pub fn threads(&self, folder: FolderId, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().threads(folder, limit)
+    }
+
+    /// Conversations in every inbox.
+    pub fn unified_threads(&self, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().unified_threads(limit)
+    }
+
+    /// All messages of a conversation, oldest first.
+    pub fn conversation(&self, id: MessageId) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().conversation(id)
+    }
+
     /// The parsed body if it is already cached.
     pub fn cached_body(&self, id: MessageId) -> Result<Option<MessageBody>> {
         Ok(self

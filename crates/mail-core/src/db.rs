@@ -54,6 +54,14 @@ ALTER TABLE folders ADD COLUMN uid_next INTEGER;
 ALTER TABLE folders ADD COLUMN modseq INTEGER;
 ALTER TABLE folders ADD COLUMN message_count INTEGER;
 "#,
+    r#"
+-- Conversations. Cached headers lack the threading fields, so the cache is
+-- emptied once and refilled by the next sync.
+ALTER TABLE messages ADD COLUMN thread_key TEXT;
+CREATE INDEX messages_by_thread ON messages (thread_key);
+DELETE FROM messages;
+UPDATE folders SET uid_validity = NULL, uid_next = NULL, modseq = NULL, message_count = NULL;
+"#,
 ];
 
 const ACCOUNT_COLORS: &[[u8; 3]] = &[
@@ -70,6 +78,8 @@ const ACCOUNT_COLORS: &[[u8; 3]] = &[
 pub struct NewMessage {
     pub uid: u32,
     pub message_id: Option<String>,
+    /// Message-ID of the conversation's first message (see `parse::headers`).
+    pub thread_key: Option<String>,
     pub subject: String,
     pub from: Address,
     pub to: Vec<Address>,
@@ -329,8 +339,8 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO messages
-                   (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                   (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged, thread_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                    unread = excluded.unread, flagged = excluded.flagged",
             )?;
@@ -346,6 +356,7 @@ impl Db {
                     m.date.timestamp(),
                     m.unread,
                     m.flagged,
+                    m.thread_key,
                 ])?;
             }
         }
@@ -407,14 +418,91 @@ impl Db {
 
     fn query_messages(&self, filter: &str, arg: i64, limit: usize) -> Result<Vec<MessageSummary>> {
         let sql = format!(
-            "SELECT m.id, f.account_id, m.folder_id, m.uid, m.from_addr, m.to_addr, m.cc_addr,
-                    m.subject, m.preview, m.date, m.unread, m.flagged
+            "SELECT {SUMMARY_COLUMNS}, 1, m.unread
              FROM messages m JOIN folders f ON f.id = m.folder_id
              {filter} ORDER BY m.date DESC LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![arg, limit as i64], summary_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One entry per conversation in a folder: its newest message there,
+    /// how many messages the conversation has across the account (sent
+    /// replies included, Trash and Junk not), and unread if any is.
+    pub fn threads(&self, folder_id: FolderId, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.query_threads("m.folder_id = ?1", folder_id, limit)
+    }
+
+    /// Conversations in every inbox.
+    pub fn unified_threads(&self, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.query_threads("f.role = 'inbox' AND ?1 = ?1", 0, limit)
+    }
+
+    fn query_threads(&self, filter: &str, arg: i64, limit: usize) -> Result<Vec<MessageSummary>> {
+        let sql = format!(
+            "WITH scoped AS (
+                 SELECT m.id, m.folder_id, m.date, m.unread,
+                        COALESCE(m.thread_key, 'id:' || m.id) AS tk
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE {filter}
+             ),
+             heads AS (
+                 SELECT id, tk,
+                        ROW_NUMBER() OVER (PARTITION BY folder_id, tk ORDER BY date DESC) AS rn,
+                        MAX(unread) OVER (PARTITION BY folder_id, tk) AS any_unread
+                 FROM scoped
+             )
+             SELECT {SUMMARY_COLUMNS},
+                    MAX(1, (SELECT COUNT(DISTINCT COALESCE(m2.message_id, m2.id))
+                            FROM messages m2 JOIN folders f2 ON f2.id = m2.folder_id
+                            WHERE f2.account_id = f.account_id AND m2.thread_key = m.thread_key
+                              AND COALESCE(f2.role, '') NOT IN ('trash', 'junk'))),
+                    h.any_unread
+             FROM heads h JOIN messages m ON m.id = h.id JOIN folders f ON f.id = m.folder_id
+             WHERE h.rn = 1
+             ORDER BY m.date DESC LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![arg, limit as i64], summary_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every message of the conversation `id` belongs to, oldest first, one
+    /// copy each (Gmail shows a message in several folders). Trash and Junk
+    /// are left out unless the message itself is there.
+    pub fn conversation(&self, id: MessageId) -> Result<Vec<MessageSummary>> {
+        let head = self.message(id)?;
+        let Some(key) = head.thread_key.clone() else {
+            return Ok(vec![head]);
+        };
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS}, 1, m.unread
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.thread_key = ?1 AND f.account_id = ?2
+               AND (COALESCE(f.role, '') NOT IN ('trash', 'junk') OR m.folder_id = ?3)
+             ORDER BY m.date ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let all: Vec<MessageSummary> = stmt
+            .query_map(
+                params![key, head.account_id, head.folder_id],
+                summary_from_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        // Keep one copy per Message-ID, preferring the one in the head's folder.
+        let mut out: Vec<MessageSummary> = Vec::with_capacity(all.len());
+        for m in all {
+            let dup = out
+                .iter()
+                .position(|o| o.message_id.is_some() && o.message_id == m.message_id);
+            match dup {
+                Some(i) if m.folder_id == head.folder_id => out[i] = m,
+                Some(_) => {}
+                None => out.push(m),
+            }
+        }
+        Ok(out)
     }
 
     pub fn delete_messages(&mut self, ids: &[MessageId]) -> Result<()> {
@@ -492,6 +580,11 @@ fn folder_from_row(r: &Row<'_>) -> rusqlite::Result<Folder> {
     })
 }
 
+const SUMMARY_COLUMNS: &str =
+    "m.id, f.account_id, m.folder_id, m.uid, m.from_addr, m.to_addr, m.cc_addr,
+     m.subject, m.preview, m.date, m.unread, m.flagged, m.message_id, m.thread_key";
+
+/// Reads [`SUMMARY_COLUMNS`] followed by thread size and "any unread".
 fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
     let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
     let date: i64 = r.get(9)?;
@@ -509,8 +602,11 @@ fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         subject: r.get(7)?,
         preview: r.get(8)?,
         date: Utc.timestamp_opt(date, 0).single().unwrap_or_default(),
-        unread: r.get(10)?,
+        unread: r.get::<_, bool>(10)? || r.get::<_, bool>(15)?,
         flagged: r.get(11)?,
+        message_id: r.get(12)?,
+        thread_key: r.get(13)?,
+        thread_count: r.get(14)?,
     })
 }
 
@@ -539,7 +635,8 @@ mod tests {
     fn msg(uid: u32, hours_ago: i64, unread: bool) -> NewMessage {
         NewMessage {
             uid,
-            message_id: Some(format!("<{uid}@test>")),
+            message_id: Some(format!("{uid}@test")),
+            thread_key: Some(format!("{uid}@test")),
             subject: format!("Message {uid}"),
             from: Address {
                 name: Some("Ada".into()),
@@ -657,6 +754,43 @@ mod tests {
         assert!(db.missing_bodies(inbox, 10).unwrap().is_empty());
         assert_eq!(db.raw_body(id).unwrap().as_deref(), Some(&b"raw"[..]));
         assert_eq!(db.message(id).unwrap().preview, "Hello");
+    }
+
+    #[test]
+    fn conversations_group_across_folders() {
+        let (mut db, account, inbox) = setup();
+        let sent = db
+            .folder_by_role(account.id, FolderRole::Sent)
+            .unwrap()
+            .unwrap()
+            .id;
+        let in_thread = |uid, hours, key: &str, unread| NewMessage {
+            thread_key: Some(key.into()),
+            ..msg(uid, hours, unread)
+        };
+        db.insert_messages(
+            inbox,
+            &[
+                in_thread(1, 5, "t1", false),
+                in_thread(3, 1, "t1", true),
+                msg(4, 2, false),
+            ],
+        )
+        .unwrap();
+        db.insert_messages(sent, &[in_thread(2, 3, "t1", false)])
+            .unwrap();
+
+        let threads = db.threads(inbox, 10).unwrap();
+        assert_eq!(threads.len(), 2, "two conversations in the inbox");
+        assert_eq!(threads[0].uid, 3, "newest message heads the conversation");
+        assert_eq!(threads[0].thread_count, 3, "sent reply counts");
+        assert!(threads[0].unread);
+        assert_eq!(threads[1].thread_count, 1);
+
+        let convo = db.conversation(threads[0].id).unwrap();
+        let uids: Vec<u32> = convo.iter().map(|m| m.uid).collect();
+        assert_eq!(uids, [1, 2, 3], "oldest first, sent reply included");
+        assert_eq!(db.unified_threads(10).unwrap().len(), 2);
     }
 
     #[test]
