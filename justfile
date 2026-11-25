@@ -7,6 +7,7 @@ bin-dst := base-dir / 'bin' / name
 desktop-dst := base-dir / 'share' / 'applications' / appid + '.desktop'
 metainfo-dst := base-dir / 'share' / 'metainfo' / appid + '.metainfo.xml'
 icon-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / appid + '.svg'
+symbolic-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'symbolic' / 'apps' / appid + '-symbolic.svg'
 
 default: build-release
 
@@ -29,6 +30,7 @@ install:
     install -Dm0644 res/{{appid}}.desktop {{desktop-dst}}
     install -Dm0644 res/{{appid}}.metainfo.xml {{metainfo-dst}}
     install -Dm0644 res/icons/hicolor/scalable/apps/{{appid}}.svg {{icon-dst}}
+    install -Dm0644 res/icons/hicolor/symbolic/apps/{{appid}}-symbolic.svg {{symbolic-dst}}
 
 uninstall:
-    rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}}
+    rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}}
