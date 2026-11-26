@@ -8,7 +8,7 @@ use cosmic::app::context_drawer::{self, ContextDrawer};
 use cosmic::app::{Core, Task};
 use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
-use cosmic::widget::{self, icon, nav_bar};
+use cosmic::widget::{self, icon};
 use mail_core::MailService;
 use mail_core::events::Event;
 use mail_core::models::*;
@@ -17,6 +17,7 @@ use mail_core::service::Destination;
 use crate::fl;
 use crate::pages::add_account::{self, Form};
 use crate::pages::composer::{self, Composer};
+use crate::pages::sidebar::{self, Mailbox};
 use crate::pages::{message_list, reader};
 use crate::settings::Settings;
 use mail_core::compose::ReplyKind;
@@ -29,15 +30,6 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const SEARCH_LIMIT: usize = 300;
 /// Bodies loaded when a conversation opens (newest first).
 const CONVERSATION_PRELOAD: usize = 25;
-
-/// What a sidebar entry opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mailbox {
-    Unified,
-    /// The account row; shows that account's inbox.
-    Account(AccountId),
-    Folder(FolderId),
-}
 
 pub enum BodyState {
     Loading,
@@ -103,29 +95,18 @@ pub enum Message {
     Search(String),
     /// Debounce finished for search generation `u64`.
     RunSearch(u64),
-}
-
-/// Right-click menu on an account in the sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavAction {
-    Sync(AccountId),
-    Remove(AccountId),
-}
-
-impl widget::menu::Action for NavAction {
-    type Message = cosmic::Action<Message>;
-
-    fn message(&self) -> Self::Message {
-        cosmic::Action::App(match self {
-            NavAction::Sync(id) => Message::SyncAccount(*id),
-            NavAction::Remove(id) => Message::AskRemoveAccount(*id),
-        })
-    }
+    SelectMailbox(Mailbox),
+    ToggleAccount(AccountId),
+    ToggleAccountMenu(AccountId),
+    FolderFilter(String),
+    ToggleSidebar,
+    /// Open the previous (-1) or next (+1) conversation in the list.
+    Step(i32),
+    CloseReader,
 }
 
 pub struct App {
     core: Core,
-    nav: nav_bar::Model,
     service: Result<MailService, String>,
     accounts: Vec<Account>,
     messages: Vec<MessageSummary>,
@@ -140,8 +121,6 @@ pub struct App {
     notice: Option<String>,
     /// Folder roles, to offer the right actions (e.g. "Not junk").
     roles: HashMap<FolderId, FolderRole>,
-    /// Sidebar entry that was right-clicked.
-    nav_context: Option<nav_bar::Id>,
     confirm_remove: Option<AccountId>,
     composer: Option<Composer>,
     settings: Settings,
@@ -149,6 +128,14 @@ pub struct App {
     toasts: widget::toaster::Toasts<Message>,
     search: String,
     search_gen: u64,
+    /// What the message list shows.
+    active: Mailbox,
+    folders: HashMap<AccountId, Vec<Folder>>,
+    starred: u32,
+    collapsed: HashSet<AccountId>,
+    folder_filter: String,
+    account_menu: Option<AccountId>,
+    show_sidebar: bool,
 }
 
 impl cosmic::Application for App {
@@ -173,7 +160,6 @@ impl cosmic::Application for App {
         }
         let mut app = App {
             core,
-            nav: nav_bar::Model::default(),
             service,
             accounts: Vec::new(),
             messages: Vec::new(),
@@ -185,7 +171,6 @@ impl cosmic::Application for App {
             form: None,
             notice: None,
             roles: HashMap::new(),
-            nav_context: None,
             confirm_remove: None,
             composer: None,
             settings: Settings::load(),
@@ -193,6 +178,13 @@ impl cosmic::Application for App {
             toasts: widget::toaster::Toasts::new(Message::CloseToast),
             search: String::new(),
             search_gen: 0,
+            active: Mailbox::Combined(FolderRole::Inbox),
+            folders: HashMap::new(),
+            starred: 0,
+            collapsed: HashSet::new(),
+            folder_filter: String::new(),
+            account_menu: None,
+            show_sidebar: true,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -209,29 +201,6 @@ impl cosmic::Application for App {
             Err(_) => Task::none(),
         };
         (app, Task::batch([title, sync, watch]))
-    }
-
-    fn nav_model(&self) -> Option<&nav_bar::Model> {
-        (!self.accounts.is_empty()).then_some(&self.nav)
-    }
-
-    fn on_nav_context(&mut self, id: nav_bar::Id) -> Task<Message> {
-        self.nav_context = Some(id);
-        Task::none()
-    }
-
-    fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Message>>>> {
-        let id = self.nav_context?;
-        let Some(Mailbox::Account(account)) = self.nav.data::<Mailbox>(id).copied() else {
-            return None;
-        };
-        Some(widget::menu::nav_context(
-            &HashMap::new(),
-            vec![vec![
-                widget::menu::Item::Button(fl!("refresh"), None, NavAction::Sync(account)),
-                widget::menu::Item::Button(fl!("remove-account"), None, NavAction::Remove(account)),
-            ]],
-        ))
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -255,15 +224,6 @@ impl cosmic::Application for App {
                 )
                 .into(),
         )
-    }
-
-    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
-        self.nav.activate(id);
-        self.search.clear();
-        self.selected = None;
-        self.clear_reader();
-        self.reload_messages();
-        Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -367,6 +327,50 @@ impl cosmic::Application for App {
                 }
             },
             Message::CloseToast(id) => self.toasts.remove(id),
+            Message::SelectMailbox(mailbox) => {
+                self.active = mailbox;
+                self.search.clear();
+                self.selected = None;
+                self.composer = None;
+                self.clear_reader();
+                self.reload_messages();
+                if self.core.is_condensed() {
+                    self.show_sidebar = false;
+                }
+            }
+            Message::ToggleAccount(id) => {
+                if !self.collapsed.remove(&id) {
+                    self.collapsed.insert(id);
+                }
+            }
+            Message::ToggleAccountMenu(id) => {
+                self.account_menu = if self.account_menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            }
+            Message::FolderFilter(text) => self.folder_filter = text,
+            Message::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Message::CloseReader => {
+                self.selected = None;
+                self.clear_reader();
+            }
+            Message::Step(delta) => {
+                let index = self
+                    .selected
+                    .and_then(|id| self.messages.iter().position(|m| m.id == id));
+                let next = match index {
+                    Some(i) => i as i64 + i64::from(delta),
+                    None => 0,
+                };
+                if let Some(m) = usize::try_from(next)
+                    .ok()
+                    .and_then(|i| self.messages.get(i))
+                {
+                    return self.update(Message::Open(m.id));
+                }
+            }
             Message::Search(query) => {
                 self.search = query;
                 self.search_gen += 1;
@@ -686,14 +690,11 @@ impl cosmic::Application for App {
             Message::NotificationClicked(account, message) => {
                 tracing::debug!(account, ?message, "notification clicked");
                 // Show the account's inbox, then the message.
-                let target = Mailbox::Account(account);
-                let entry = self
-                    .nav
-                    .iter()
-                    .find(|id| self.nav.data::<Mailbox>(*id) == Some(&target));
-                if let Some(id) = entry {
-                    self.nav.activate(id);
-                }
+                self.search.clear();
+                self.active = match self.inbox_of(account) {
+                    Some(inbox) if self.accounts.len() == 1 => Mailbox::Folder(inbox),
+                    _ => Mailbox::Combined(FolderRole::Inbox),
+                };
                 self.reload_messages();
                 let focus = match self.core.main_window_id() {
                     Some(id) => cosmic::iced::window::gain_focus(id),
@@ -707,51 +708,6 @@ impl cosmic::Application for App {
             }
         }
         Task::none()
-    }
-
-    fn header_end(&self) -> Vec<Element<'_, Message>> {
-        if self.service.is_err() {
-            return vec![];
-        }
-        let refresh = widget::button::icon(icon::from_name("view-refresh-symbolic"))
-            .tooltip(if self.syncing.is_empty() {
-                fl!("refresh")
-            } else {
-                fl!("syncing")
-            })
-            .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh));
-        let add = widget::button::icon(icon::from_name("list-add-symbolic"))
-            .tooltip(fl!("add-account"))
-            .on_press(Message::OpenAddAccount);
-        let settings = widget::button::icon(icon::from_name("preferences-system-symbolic"))
-            .tooltip(fl!("settings"))
-            .on_press(Message::OpenSettings);
-        vec![refresh.into(), add.into(), settings.into()]
-    }
-
-    fn header_center(&self) -> Vec<Element<'_, Message>> {
-        if self.accounts.is_empty() {
-            return vec![];
-        }
-        vec![
-            widget::text_input::search_input(fl!("search-placeholder"), &self.search)
-                .on_input(Message::Search)
-                .on_clear(Message::Search(String::new()))
-                .width(Length::Fixed(360.0))
-                .into(),
-        ]
-    }
-
-    fn header_start(&self) -> Vec<Element<'_, Message>> {
-        if self.accounts.is_empty() {
-            return vec![];
-        }
-        vec![
-            widget::button::suggested(fl!("new-message"))
-                .leading_icon(icon::from_name("mail-message-new-symbolic"))
-                .on_press(Message::Compose(ComposeKind::New))
-                .into(),
-        ]
     }
 
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
@@ -818,9 +774,41 @@ impl cosmic::Application for App {
             return widget::container(welcome).center(Length::Fill).into();
         }
 
-        let show_account =
-            matches!(self.active_mailbox(), Some(Mailbox::Unified)) && self.accounts.len() > 1;
-        let mut list = widget::column::with_capacity(2);
+        let show_account = !matches!(self.active, Mailbox::Folder(_)) && self.accounts.len() > 1;
+        let toolbar = widget::row::with_capacity(3)
+            .spacing(spacing.space_xxs)
+            .align_y(Alignment::Center)
+            .padding([
+                spacing.space_s,
+                spacing.space_s,
+                spacing.space_xxs,
+                spacing.space_s,
+            ])
+            .push(
+                widget::button::icon(icon::from_name("sidebar-show-symbolic"))
+                    .tooltip(if self.show_sidebar {
+                        fl!("hide-sidebar")
+                    } else {
+                        fl!("show-sidebar")
+                    })
+                    .on_press(Message::ToggleSidebar),
+            )
+            .push(
+                widget::text_input::search_input(fl!("search-placeholder"), &self.search)
+                    .on_input(Message::Search)
+                    .on_clear(Message::Search(String::new()))
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::button::icon(icon::from_name("view-refresh-symbolic"))
+                    .tooltip(if self.syncing.is_empty() {
+                        fl!("refresh")
+                    } else {
+                        fl!("syncing")
+                    })
+                    .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh)),
+            );
+        let mut list = widget::column::with_capacity(3).push(toolbar);
         if let Some(notice) = &self.notice {
             list = list.push(
                 widget::container(
@@ -854,8 +842,22 @@ impl cosmic::Application for App {
             None => reader,
         };
 
+        let sidebar = || {
+            sidebar::view(sidebar::SidebarData {
+                accounts: &self.accounts,
+                folders: &self.folders,
+                starred: self.starred,
+                active: self.active,
+                collapsed: &self.collapsed,
+                filter: &self.folder_filter,
+                account_menu: self.account_menu,
+            })
+        };
+
         if self.core.is_condensed() {
-            let page = if selected.is_some() || self.composer.is_some() {
+            let page = if self.show_sidebar {
+                sidebar()
+            } else if selected.is_some() || self.composer.is_some() {
                 reader
             } else {
                 list.into()
@@ -863,10 +865,20 @@ impl cosmic::Application for App {
             return widget::toaster::toaster(&self.toasts, page);
         }
 
-        let row = widget::row::with_capacity(3)
+        let mut row = widget::row::with_capacity(5);
+        if self.show_sidebar {
+            row = row
+                .push(
+                    widget::container(sidebar())
+                        .width(Length::Fixed(270.0))
+                        .height(Length::Fill),
+                )
+                .push(widget::divider::vertical::default());
+        }
+        let row = row
             .push(
                 widget::container(list)
-                    .width(Length::Fixed(380.0))
+                    .width(Length::Fixed(400.0))
                     .height(Length::Fill),
             )
             .push(widget::divider::vertical::default())
@@ -904,7 +916,7 @@ impl Hash for Events {
 
 impl App {
     fn active_mailbox(&self) -> Option<Mailbox> {
-        self.nav.active_data::<Mailbox>().copied()
+        Some(self.active)
     }
 
     fn sync_all(&self) -> Task<Message> {
@@ -973,24 +985,8 @@ impl App {
                 id
             }
         };
-        let current_account = match self.active_mailbox() {
-            Some(Mailbox::Account(a)) => Some(a),
-            Some(Mailbox::Folder(f)) => self.messages.first().map(|m| m.account_id).or_else(|| {
-                self.service
-                    .as_ref()
-                    .ok()?
-                    .accounts()
-                    .ok()?
-                    .into_iter()
-                    .find(|a| {
-                        self.service
-                            .as_ref()
-                            .ok()
-                            .and_then(|s| s.folders(a.id).ok())
-                            .is_some_and(|fs| fs.iter().any(|x| x.id == f))
-                    })
-                    .map(|a| a.id)
-            }),
+        let current_account = match self.active {
+            Mailbox::Folder(f) => self.account_of_folder(f),
             _ => None,
         };
         let (title, from, draft) = match kind {
@@ -1124,63 +1120,45 @@ impl App {
 
     fn rebuild_nav(&mut self) {
         let Ok(service) = &self.service else { return };
-        let active = self.active_mailbox();
-        let folders: HashMap<AccountId, Vec<Folder>> = self
+        self.folders = self
             .accounts
             .iter()
             .map(|a| (a.id, service.folders(a.id).unwrap_or_default()))
             .collect();
-        self.roles = folders
+        self.roles = self
+            .folders
             .values()
             .flatten()
             .filter_map(|f| Some((f.id, f.role?)))
             .collect();
+        self.starred = service.starred_count().unwrap_or(0);
+        // Keep the current view if it still exists, else show the inbox.
+        let valid = match self.active {
+            Mailbox::Folder(id) => self.folders.values().flatten().any(|f| f.id == id),
+            Mailbox::Combined(_) => self.accounts.len() > 1,
+            Mailbox::Starred => true,
+        };
+        if !valid {
+            self.active = match self.accounts.first().and_then(|a| self.inbox_of(a.id)) {
+                Some(inbox) if self.accounts.len() == 1 => Mailbox::Folder(inbox),
+                _ => Mailbox::Combined(FolderRole::Inbox),
+            };
+        }
+    }
 
-        self.nav.clear();
-        if self.accounts.len() > 1 {
-            let unread: u32 = folders
-                .values()
-                .flatten()
-                .filter(|f| f.role == Some(FolderRole::Inbox))
-                .map(|f| f.unread)
-                .sum();
-            self.nav
-                .insert()
-                .text(with_count(fl!("all-inboxes"), unread))
-                .icon(icon::from_name("mail-inbox-symbolic"))
-                .data(Mailbox::Unified);
-        }
-        for account in &self.accounts {
-            self.nav
-                .insert()
-                .text(account.config.email.clone())
-                .icon(icon::from_name("avatar-default-symbolic"))
-                .divider_above(self.accounts.len() > 1 || account.id != self.accounts[0].id)
-                .data(Mailbox::Account(account.id));
-            for folder in folders.get(&account.id).into_iter().flatten() {
-                self.nav
-                    .insert()
-                    .text(with_count(folder_label(folder), folder.unread))
-                    .icon(icon::from_name(folder_icon(folder.role)))
-                    .indent(1)
-                    .data(Mailbox::Folder(folder.id));
-            }
-        }
+    fn inbox_of(&self, account: AccountId) -> Option<FolderId> {
+        self.folders
+            .get(&account)?
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Inbox))
+            .map(|f| f.id)
+    }
 
-        let target = active.or_else(|| {
-            self.nav
-                .iter()
-                .next()
-                .and_then(|id| self.nav.data::<Mailbox>(id).copied())
-        });
-        let found = target.and_then(|t| {
-            self.nav
-                .iter()
-                .find(|id| self.nav.data::<Mailbox>(*id) == Some(&t))
-        });
-        if let Some(id) = found.or_else(|| self.nav.iter().next()) {
-            self.nav.activate(id)
-        }
+    fn account_of_folder(&self, folder: FolderId) -> Option<AccountId> {
+        self.folders
+            .iter()
+            .find(|(_, fs)| fs.iter().any(|f| f.id == folder))
+            .map(|(a, _)| *a)
     }
 
     fn reload_messages(&mut self) {
@@ -1189,18 +1167,9 @@ impl App {
         let result = match self.active_mailbox() {
             _ if searching => service.search(&self.search, SEARCH_LIMIT),
             Some(Mailbox::Folder(id)) => service.threads(id, LIST_LIMIT),
-            Some(Mailbox::Account(account)) => {
-                let inbox = service
-                    .folders(account)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|f| f.role == Some(FolderRole::Inbox));
-                match inbox {
-                    Some(f) => service.threads(f.id, LIST_LIMIT),
-                    None => Ok(vec![]),
-                }
-            }
-            Some(Mailbox::Unified) | None => service.unified_threads(LIST_LIMIT),
+            Some(Mailbox::Combined(role)) => service.role_threads(role, LIST_LIMIT),
+            Some(Mailbox::Starred) => service.starred_threads(LIST_LIMIT),
+            None => service.unified_threads(LIST_LIMIT),
         };
         let selected_thread = self
             .selected
@@ -1233,37 +1202,5 @@ impl App {
                 self.clear_reader();
             }
         }
-    }
-}
-
-fn with_count(label: String, count: u32) -> String {
-    if count == 0 {
-        label
-    } else {
-        format!("{label}  {count}")
-    }
-}
-
-fn folder_label(folder: &Folder) -> String {
-    match folder.role {
-        Some(FolderRole::Inbox) => fl!("folder-inbox"),
-        Some(FolderRole::Drafts) => fl!("folder-drafts"),
-        Some(FolderRole::Sent) => fl!("folder-sent"),
-        Some(FolderRole::Archive) => fl!("folder-archive"),
-        Some(FolderRole::Junk) => fl!("folder-junk"),
-        Some(FolderRole::Trash) => fl!("folder-trash"),
-        None => folder.name.clone(),
-    }
-}
-
-fn folder_icon(role: Option<FolderRole>) -> &'static str {
-    match role {
-        Some(FolderRole::Inbox) => "mail-inbox-symbolic",
-        Some(FolderRole::Drafts) => "document-edit-symbolic",
-        Some(FolderRole::Sent) => "mail-send-symbolic",
-        Some(FolderRole::Archive) => "mail-archive-symbolic",
-        Some(FolderRole::Junk) => "mail-mark-junk-symbolic",
-        Some(FolderRole::Trash) => "user-trash-symbolic",
-        None => "folder-symbolic",
     }
 }

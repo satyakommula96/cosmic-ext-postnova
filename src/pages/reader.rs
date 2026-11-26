@@ -63,9 +63,21 @@ fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a
             .on_press(msg)
     };
 
-    let mut row = widget::row::with_capacity(10)
+    let mut row = widget::row::with_capacity(14)
         .spacing(spacing.space_xxs)
         .align_y(Alignment::Center)
+        .push(tool(
+            "window-close-symbolic",
+            fl!("close"),
+            Message::CloseReader,
+        ))
+        .push(tool(
+            "go-previous-symbolic",
+            fl!("previous"),
+            Message::Step(-1),
+        ))
+        .push(tool("go-next-symbolic", fl!("next"), Message::Step(1)))
+        .push(widget::space::horizontal().width(Length::Fixed(12.0)))
         .push(
             widget::button::standard(fl!("reply"))
                 .leading_icon(icon::from_name("mail-reply-sender-symbolic"))
@@ -85,7 +97,7 @@ fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a
 
     if role == Some(FolderRole::Trash) || role == Some(FolderRole::Junk) {
         row = row.push(tool(
-            "mail-inbox-symbolic",
+            "mail-folder-inbox-symbolic",
             if role == Some(FolderRole::Junk) {
                 fl!("not-junk")
             } else {

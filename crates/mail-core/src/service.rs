@@ -129,6 +129,20 @@ impl MailService {
         self.db.lock().unwrap().unified_threads(limit)
     }
 
+    /// Conversations in the folders with `role`, across all accounts.
+    pub fn role_threads(&self, role: FolderRole, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().role_threads(role, limit)
+    }
+
+    /// Flagged conversations across all accounts.
+    pub fn starred_threads(&self, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().starred_threads(limit)
+    }
+
+    pub fn starred_count(&self) -> Result<u32> {
+        self.db.lock().unwrap().starred_count()
+    }
+
     /// Local search across all accounts (see [`Db::search`]).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
         self.db.lock().unwrap().search(query, limit)

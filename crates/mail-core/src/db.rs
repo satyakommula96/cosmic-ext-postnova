@@ -475,21 +475,47 @@ impl Db {
 
     /// Conversations in every inbox.
     pub fn unified_threads(&self, limit: usize) -> Result<Vec<MessageSummary>> {
-        self.query_threads("f.role = 'inbox' AND ?1 = ?1", 0, limit)
+        self.role_threads(FolderRole::Inbox, limit)
+    }
+
+    /// Conversations in the folders with `role`, across all accounts.
+    pub fn role_threads(&self, role: FolderRole, limit: usize) -> Result<Vec<MessageSummary>> {
+        let filter = format!("f.role = '{}' AND ?1 = ?1", role.as_str());
+        self.query_threads(&filter, 0, limit)
+    }
+
+    /// Flagged conversations across all accounts (not in Trash or Junk).
+    pub fn starred_threads(&self, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.query_threads(
+            "m.flagged AND COALESCE(f.role, '') NOT IN ('trash', 'junk') AND ?1 = ?1",
+            0,
+            limit,
+        )
+    }
+
+    /// How many distinct flagged messages there are (not in Trash or Junk).
+    pub fn starred_count(&self) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(DISTINCT f.account_id || ':' || COALESCE(lower(m.message_id), m.id))
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.flagged AND COALESCE(f.role, '') NOT IN ('trash', 'junk')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     fn query_threads(&self, filter: &str, arg: i64, limit: usize) -> Result<Vec<MessageSummary>> {
         let sql = format!(
             "WITH scoped AS (
-                 SELECT m.id, m.folder_id, m.date, m.unread,
+                 SELECT m.id, f.account_id, m.date, m.unread,
                         COALESCE(m.thread_key, 'id:' || m.id) AS tk
                  FROM messages m JOIN folders f ON f.id = m.folder_id
                  WHERE {filter}
              ),
              heads AS (
                  SELECT id, tk,
-                        ROW_NUMBER() OVER (PARTITION BY folder_id, tk ORDER BY date DESC) AS rn,
-                        MAX(unread) OVER (PARTITION BY folder_id, tk) AS any_unread
+                        ROW_NUMBER() OVER (PARTITION BY account_id, tk ORDER BY date DESC) AS rn,
+                        MAX(unread) OVER (PARTITION BY account_id, tk) AS any_unread
                  FROM scoped
              )
              SELECT {SUMMARY_COLUMNS},

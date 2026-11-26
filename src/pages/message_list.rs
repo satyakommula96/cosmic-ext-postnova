@@ -11,7 +11,7 @@ use mail_core::models::{Account, MessageId, MessageSummary};
 use crate::app::Message;
 use crate::fl;
 
-const AVATAR: f32 = 32.0;
+const AVATAR: f32 = 40.0;
 const PREVIEW_CHARS: usize = 60;
 const SUBJECT_CHARS: usize = 48;
 
@@ -35,11 +35,11 @@ pub fn view<'a>(
     }
 
     let cards = messages.iter().map(|m| {
-        let account_color = show_account
+        let account = show_account
             .then(|| accounts.iter().find(|a| a.id == m.account_id))
             .flatten()
-            .map(|a| a.color);
-        card(m, selected == Some(m.id), account_color)
+            .map(|a| a.config.name.as_str());
+        card(m, selected == Some(m.id), account)
     });
 
     widget::scrollable(
@@ -54,7 +54,7 @@ pub fn view<'a>(
 fn card<'a>(
     m: &'a MessageSummary,
     selected: bool,
-    account_color: Option<[u8; 3]>,
+    account: Option<&'a str>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
@@ -63,13 +63,14 @@ fn card<'a>(
     } else {
         widget::text::body(m.from.display())
     };
-    let mut top = widget::row::with_capacity(5)
+    let mut top = widget::row::with_capacity(6)
         .spacing(spacing.space_xxs)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .push(sender);
     if m.unread {
-        top = top.push(dot(None, 8.0));
+        top = top.push(dot(None, 7.0));
     }
-    top = top.push(sender.width(Length::Fill));
+    top = top.push(widget::space::horizontal());
     if m.flagged {
         top = top.push(icon::from_name("starred-symbolic").size(14));
     }
@@ -79,9 +80,6 @@ fn card<'a>(
                 .padding([0, 6])
                 .class(cosmic::theme::Container::Secondary),
         );
-    }
-    if let Some(rgb) = account_color {
-        top = top.push(dot(Some(rgb), 8.0));
     }
     top = top.push(widget::text::caption(short_date(m.date)));
 
@@ -96,25 +94,32 @@ fn card<'a>(
         widget::text::body(subject)
     };
 
-    let mut text = widget::column::with_capacity(3)
+    let mut bottom = widget::row::with_capacity(2)
+        .spacing(spacing.space_xs)
+        .align_y(Alignment::Center);
+    bottom =
+        bottom.push(widget::text::caption(truncate(&m.preview, PREVIEW_CHARS)).width(Length::Fill));
+    if let Some(name) = account {
+        bottom = bottom.push(widget::text::caption(name));
+    }
+
+    let text = widget::column::with_capacity(3)
         .spacing(spacing.space_xxxs)
         .width(Length::Fill)
         .push(top)
-        .push(subject);
-    if !m.preview.is_empty() {
-        text = text.push(widget::text::caption(truncate(&m.preview, PREVIEW_CHARS)));
-    }
+        .push(subject)
+        .push(bottom);
 
     let content = widget::row::with_capacity(2)
-        .spacing(spacing.space_xs)
-        .align_y(Alignment::Center)
+        .spacing(spacing.space_s)
+        .align_y(Alignment::Start)
         .push(avatar(m.from.display(), &m.from.email))
         .push(text);
 
     widget::button::custom(content)
         .on_press(Message::Open(m.id))
         .class(card_class(selected))
-        .padding([spacing.space_xs, spacing.space_s])
+        .padding([spacing.space_s, spacing.space_s])
         .width(Length::Fill)
         .into()
 }
@@ -134,13 +139,11 @@ fn card_class(selected: bool) -> cosmic::theme::Button {
             component.base.into()
         };
         if selected {
-            let mut tint: Color = cosmic.accent.base.into();
-            tint.a = 0.14;
-            s.background = Some(blend(base, tint).into());
-            s.border_width = 1.5;
-            s.border_color = cosmic.accent.base.into();
-        } else {
+            s.background = Some(Color::from(component.pressed).into());
+        } else if hovered {
             s.background = Some(base.into());
+        } else {
+            s.background = None;
         }
         s
     };
@@ -150,16 +153,6 @@ fn card_class(selected: bool) -> cosmic::theme::Button {
         hovered: Box::new(move |_, t| style(true, t)),
         pressed: Box::new(move |_, t| style(true, t)),
     }
-}
-
-fn blend(under: Color, over: Color) -> Color {
-    let a = over.a;
-    Color::from_rgba(
-        under.r * (1.0 - a) + over.r * a,
-        under.g * (1.0 - a) + over.g * a,
-        under.b * (1.0 - a) + over.b * a,
-        under.a,
-    )
 }
 
 /// A coloured circle with the sender's initials.
