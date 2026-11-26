@@ -12,8 +12,9 @@ use cosmic::widget::{self, icon};
 use mail_core::models::{Address, FolderRole, MessageId, MessageSummary};
 use mail_core::service::Destination;
 
-use crate::app::{BodyState, Message};
+use crate::app::{BodyState, ComposeKind, Message};
 use crate::fl;
+use mail_core::compose::ReplyKind;
 
 pub fn view<'a>(
     selected: Option<&'a MessageSummary>,
@@ -84,11 +85,21 @@ fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a
         fl!("delete")
     };
 
-    let mut row = widget::row::with_capacity(7)
+    let mut row = widget::row::with_capacity(9)
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
-        // Reply is wired up with the composer in Phase 4.
-        .push(widget::button::standard(fl!("reply")));
+        .push(
+            widget::button::standard(fl!("reply"))
+                .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::Sender))),
+        )
+        .push(
+            widget::button::standard(fl!("reply-all"))
+                .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::All))),
+        )
+        .push(
+            widget::button::standard(fl!("forward"))
+                .on_press(Message::Compose(ComposeKind::Forward(id))),
+        );
     if role != Some(FolderRole::Archive) {
         row = row.push(
             widget::button::standard(fl!("archive"))

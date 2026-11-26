@@ -28,8 +28,18 @@ pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
     for a in &out.bcc {
         builder = builder.bcc(mailbox(a)?);
     }
+    let bracket = |id: &str| format!("<{}>", id.trim().trim_matches(['<', '>']));
     if let Some(id) = &out.in_reply_to {
-        builder = builder.in_reply_to(id.clone()).references(id.clone());
+        builder = builder.in_reply_to(bracket(id));
+    }
+    let mut chain: Vec<String> = out.references.iter().map(|r| bracket(r)).collect();
+    if let Some(id) = &out.in_reply_to
+        && !chain.contains(&bracket(id))
+    {
+        chain.push(bracket(id));
+    }
+    if !chain.is_empty() {
+        builder = builder.references(chain.join(" "));
     }
     builder
         .header(ContentType::TEXT_PLAIN)
@@ -104,13 +114,15 @@ mod tests {
             }],
             subject: "Re: notes".into(),
             text: "Thanks!".into(),
-            in_reply_to: Some("<abc@example.org>".into()),
+            in_reply_to: Some("abc@example.org".into()),
+            references: vec!["root@example.org".into()],
             ..Default::default()
         };
         let raw = String::from_utf8(build(&account, &out).unwrap().formatted()).unwrap();
         assert!(raw.contains("From: Me <me@example.org>"));
         assert!(raw.contains("To: Ada <ada@example.org>"));
         assert!(raw.contains("In-Reply-To: <abc@example.org>"));
+        assert!(raw.contains("References: <root@example.org> <abc@example.org>"));
         assert!(raw.contains("Thanks!"));
     }
 

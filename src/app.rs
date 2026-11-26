@@ -16,7 +16,10 @@ use mail_core::service::Destination;
 
 use crate::fl;
 use crate::pages::add_account::{self, Form};
+use crate::pages::composer::{self, Composer};
 use crate::pages::{message_list, reader};
+use crate::settings::Settings;
+use mail_core::compose::ReplyKind;
 
 pub const APP_ID: &str = "io.github.satyakommula96.CosmicMail";
 const LIST_LIMIT: usize = 500;
@@ -49,6 +52,14 @@ impl BodyState {
     }
 }
 
+/// What the composer starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeKind {
+    New,
+    Reply(MessageId, ReplyKind),
+    Forward(MessageId),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Core(Event),
@@ -77,6 +88,13 @@ pub enum Message {
     RemoveAccount(AccountId),
     CancelDialog,
     OpenLink(String),
+    Compose(ComposeKind),
+    Composer(composer::Msg),
+    Sent(Result<AccountId, String>),
+    CloseToast(widget::ToastId),
+    OpenSettings,
+    SetNotifications(bool),
+    SetNotificationSound(bool),
 }
 
 /// Right-click menu on an account in the sidebar.
@@ -117,6 +135,10 @@ pub struct App {
     /// Sidebar entry that was right-clicked.
     nav_context: Option<nav_bar::Id>,
     confirm_remove: Option<AccountId>,
+    composer: Option<Composer>,
+    settings: Settings,
+    settings_open: bool,
+    toasts: widget::toaster::Toasts<Message>,
 }
 
 impl cosmic::Application for App {
@@ -155,6 +177,10 @@ impl cosmic::Application for App {
             roles: HashMap::new(),
             nav_context: None,
             confirm_remove: None,
+            composer: None,
+            settings: Settings::load(),
+            settings_open: false,
+            toasts: widget::toaster::Toasts::new(Message::CloseToast),
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -274,11 +300,76 @@ impl cosmic::Application for App {
                         let Some(account) = self.accounts.iter().find(|a| a.id == account) else {
                             return Task::none();
                         };
+                        if self.settings.notification_sound {
+                            crate::sound::play_new_mail();
+                        }
+                        if !self.settings.notifications {
+                            return Task::none();
+                        }
                         return Task::batch(crate::notifications::new_mail(account, &messages));
                     }
                 }
             }
             Message::Refresh => return self.sync_all(),
+            Message::Compose(kind) => self.open_composer(kind),
+            Message::Composer(composer::Msg::Discard) => self.composer = None,
+            Message::Composer(composer::Msg::Send) => {
+                let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone())
+                else {
+                    return Task::none();
+                };
+                match composer.outgoing() {
+                    Err(e) => composer.error = Some(e),
+                    Ok((account, outgoing)) => {
+                        composer.sending = true;
+                        return cosmic::task::future(async move {
+                            let result = service.send(account, outgoing).await.map(|()| account);
+                            Message::Sent(result.map_err(|e| e.to_string()))
+                        });
+                    }
+                }
+            }
+            Message::Composer(msg) => {
+                if let Some(composer) = &mut self.composer {
+                    composer.update(msg);
+                }
+            }
+            Message::Sent(result) => match result {
+                Ok(account) => {
+                    tracing::info!(account, "message sent");
+                    self.composer = None;
+                    let toast = self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("message-sent")))
+                        .map(cosmic::Action::App);
+                    // Picks up the copy in Sent so the conversation shows it.
+                    return Task::batch([toast, self.update(Message::SyncAccount(account))]);
+                }
+                Err(e) => {
+                    tracing::warn!("sending failed: {e}");
+                    if let Some(composer) = &mut self.composer {
+                        composer.sending = false;
+                        composer.error = Some(e);
+                    }
+                }
+            },
+            Message::CloseToast(id) => self.toasts.remove(id),
+            Message::OpenSettings => {
+                self.form = None;
+                self.settings_open = true;
+                self.core.window.show_context = true;
+            }
+            Message::SetNotifications(on) => {
+                self.settings.notifications = on;
+                self.settings.save();
+            }
+            Message::SetNotificationSound(on) => {
+                self.settings.notification_sound = on;
+                self.settings.save();
+                if on {
+                    crate::sound::play_new_mail();
+                }
+            }
             Message::Done(result) => {
                 if let Err(e) = result {
                     tracing::warn!("action failed: {e}");
@@ -369,6 +460,7 @@ impl cosmic::Application for App {
             }
             Message::CloseDrawer => {
                 self.form = None;
+                self.settings_open = false;
                 self.core.window.show_context = false;
             }
             Message::Form(msg) => {
@@ -580,12 +672,45 @@ impl cosmic::Application for App {
         let add = widget::button::icon(icon::from_name("list-add-symbolic"))
             .tooltip(fl!("add-account"))
             .on_press(Message::OpenAddAccount);
-        vec![refresh.into(), add.into()]
+        let settings = widget::button::icon(icon::from_name("preferences-system-symbolic"))
+            .tooltip(fl!("settings"))
+            .on_press(Message::OpenSettings);
+        vec![refresh.into(), add.into(), settings.into()]
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Message>> {
+        if self.accounts.is_empty() {
+            return vec![];
+        }
+        vec![
+            widget::button::suggested(fl!("new-message"))
+                .leading_icon(icon::from_name("mail-message-new-symbolic"))
+                .on_press(Message::Compose(ComposeKind::New))
+                .into(),
+        ]
     }
 
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
         if !self.core.window.show_context {
             return None;
+        }
+        if self.settings_open && self.form.is_none() {
+            let section = widget::settings::section()
+                .title(fl!("notifications"))
+                .add(widget::settings::item(
+                    fl!("show-notifications"),
+                    widget::toggler(self.settings.notifications)
+                        .on_toggle(Message::SetNotifications),
+                ))
+                .add(widget::settings::item(
+                    fl!("notification-sound"),
+                    widget::toggler(self.settings.notification_sound)
+                        .on_toggle(Message::SetNotificationSound),
+                ));
+            return Some(
+                context_drawer::context_drawer(section, Message::CloseDrawer)
+                    .title(fl!("settings")),
+            );
         }
         let form = self.form.as_ref()?;
         let connect = if form.busy && form.uses_browser() {
@@ -659,15 +784,21 @@ impl cosmic::Application for App {
             &self.expanded,
         );
 
+        let reader = match &self.composer {
+            Some(composer) => composer.view().map(Message::Composer),
+            None => reader,
+        };
+
         if self.core.is_condensed() {
-            return if selected.is_some() {
+            let page = if selected.is_some() || self.composer.is_some() {
                 reader
             } else {
                 list.into()
             };
+            return widget::toaster::toaster(&self.toasts, page);
         }
 
-        widget::row::with_capacity(3)
+        let row = widget::row::with_capacity(3)
             .push(
                 widget::container(list)
                     .width(Length::Fixed(380.0))
@@ -678,14 +809,17 @@ impl cosmic::Application for App {
                 widget::container(reader)
                     .width(Length::Fill)
                     .height(Length::Fill),
-            )
-            .into()
+            );
+        widget::toaster::toaster(&self.toasts, row)
     }
 
     fn on_escape(&mut self) -> Task<Message> {
         if self.core.window.show_context {
             self.form = None;
+            self.settings_open = false;
             self.core.window.show_context = false;
+        } else if self.composer.as_ref().is_some_and(Composer::is_blank) {
+            self.composer = None;
         } else {
             self.selected = None;
             self.clear_reader();
@@ -743,6 +877,96 @@ impl App {
             Some(next) => cosmic::Application::update(self, Message::Open(next)),
             None => Task::none(),
         }
+    }
+
+    /// Opens the composer, prefilled for a reply or forward.
+    fn open_composer(&mut self, kind: ComposeKind) {
+        let original = |id: MessageId| -> Option<(MessageSummary, String)> {
+            let m = self
+                .conversation
+                .iter()
+                .chain(&self.messages)
+                .find(|m| m.id == id)?
+                .clone();
+            let text = match self.bodies.get(&id) {
+                Some(BodyState::Loaded(body, _)) => body.text.clone(),
+                _ => self
+                    .service
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.cached_body(id).ok().flatten())
+                    .map(|b| b.text)
+                    .unwrap_or_else(|| m.preview.clone()),
+            };
+            Some((m, text))
+        };
+        // Reply to the newest message of the open conversation.
+        let latest = |id: MessageId| {
+            if self.selected == Some(id) {
+                self.conversation.last().map_or(id, |m| m.id)
+            } else {
+                id
+            }
+        };
+        let current_account = match self.active_mailbox() {
+            Some(Mailbox::Account(a)) => Some(a),
+            Some(Mailbox::Folder(f)) => self.messages.first().map(|m| m.account_id).or_else(|| {
+                self.service
+                    .as_ref()
+                    .ok()?
+                    .accounts()
+                    .ok()?
+                    .into_iter()
+                    .find(|a| {
+                        self.service
+                            .as_ref()
+                            .ok()
+                            .and_then(|s| s.folders(a.id).ok())
+                            .is_some_and(|fs| fs.iter().any(|x| x.id == f))
+                    })
+                    .map(|a| a.id)
+            }),
+            _ => None,
+        };
+        let (title, from, draft) = match kind {
+            ComposeKind::New => (
+                fl!("new-message"),
+                current_account,
+                mail_core::compose::Draft::default(),
+            ),
+            ComposeKind::Reply(id, how) => {
+                let Some((m, text)) = original(latest(id)) else {
+                    return;
+                };
+                let me = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == m.account_id)
+                    .map(|a| a.config.email.clone())
+                    .unwrap_or_default();
+                let title = if how == ReplyKind::All {
+                    fl!("reply-all")
+                } else {
+                    fl!("replying")
+                };
+                (
+                    title,
+                    Some(m.account_id),
+                    mail_core::compose::reply(&m, &text, &me, how),
+                )
+            }
+            ComposeKind::Forward(id) => {
+                let Some((m, text)) = original(latest(id)) else {
+                    return;
+                };
+                (
+                    fl!("forwarding"),
+                    Some(m.account_id),
+                    mail_core::compose::forward(&m, &text),
+                )
+            }
+        };
+        self.composer = Some(Composer::new(title, &self.accounts, from, draft));
     }
 
     fn clear_reader(&mut self) {

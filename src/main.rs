@@ -5,6 +5,8 @@ mod i18n;
 mod logging;
 mod notifications;
 mod pages;
+mod settings;
+mod sound;
 
 fn main() -> cosmic::iced::Result {
     if std::env::args().any(|a| a == "--test-notification") {

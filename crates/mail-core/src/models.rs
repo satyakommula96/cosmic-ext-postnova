@@ -136,5 +136,8 @@ pub struct Outgoing {
     pub bcc: Vec<Address>,
     pub subject: String,
     pub text: String,
+    /// Message-ID being replied to (angle brackets optional).
     pub in_reply_to: Option<String>,
+    /// Earlier Message-IDs of the conversation, oldest first.
+    pub references: Vec<String>,
 }
