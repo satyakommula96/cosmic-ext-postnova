@@ -57,66 +57,90 @@ pub fn view<'a>(
 fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let id = head.id;
+    let tool = |name: &'static str, tip: String, msg: Message| {
+        widget::button::icon(icon::from_name(name))
+            .tooltip(tip)
+            .on_press(msg)
+    };
 
-    let toggle_read = if head.unread {
-        widget::button::standard(fl!("mark-read")).on_press(Message::SetUnread(id, false))
-    } else {
-        widget::button::standard(fl!("mark-unread")).on_press(Message::SetUnread(id, true))
-    };
-    let flag = widget::button::icon(icon::from_name(if head.flagged {
-        "starred-symbolic"
-    } else {
-        "non-starred-symbolic"
-    }))
-    .tooltip(if head.flagged {
-        fl!("unflag")
-    } else {
-        fl!("flag")
-    })
-    .on_press(Message::SetFlagged(id, !head.flagged));
-    let junk = if role == Some(FolderRole::Junk) {
-        widget::button::standard(fl!("not-junk")).on_press(Message::Move(id, Destination::Inbox))
-    } else {
-        widget::button::standard(fl!("junk")).on_press(Message::Move(id, Destination::Junk))
-    };
-    let delete_label = if role == Some(FolderRole::Trash) {
+    let mut row = widget::row::with_capacity(10)
+        .spacing(spacing.space_xxs)
+        .align_y(Alignment::Center)
+        .push(
+            widget::button::standard(fl!("reply"))
+                .leading_icon(icon::from_name("mail-reply-sender-symbolic"))
+                .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::Sender))),
+        )
+        .push(tool(
+            "mail-reply-all-symbolic",
+            fl!("reply-all"),
+            Message::Compose(ComposeKind::Reply(id, ReplyKind::All)),
+        ))
+        .push(tool(
+            "mail-forward-symbolic",
+            fl!("forward"),
+            Message::Compose(ComposeKind::Forward(id)),
+        ))
+        .push(widget::space::horizontal());
+
+    if role == Some(FolderRole::Trash) || role == Some(FolderRole::Junk) {
+        row = row.push(tool(
+            "mail-inbox-symbolic",
+            if role == Some(FolderRole::Junk) {
+                fl!("not-junk")
+            } else {
+                fl!("move-to-inbox")
+            },
+            Message::Move(id, Destination::Inbox),
+        ));
+    }
+    if role != Some(FolderRole::Archive) {
+        row = row.push(tool(
+            "mail-archive-symbolic",
+            fl!("archive"),
+            Message::Move(id, Destination::Archive),
+        ));
+    }
+    if role != Some(FolderRole::Junk) {
+        row = row.push(tool(
+            "mail-mark-junk-symbolic",
+            fl!("junk"),
+            Message::Move(id, Destination::Junk),
+        ));
+    }
+    let delete_tip = if role == Some(FolderRole::Trash) {
         fl!("delete-forever")
     } else {
         fl!("delete")
     };
-
-    let mut row = widget::row::with_capacity(9)
-        .spacing(spacing.space_xs)
-        .align_y(Alignment::Center)
-        .push(
-            widget::button::standard(fl!("reply"))
-                .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::Sender))),
+    row = row.push(tool("user-trash-symbolic", delete_tip, Message::Delete(id)));
+    row = row.push(if head.unread {
+        tool(
+            "mail-read-symbolic",
+            fl!("mark-read"),
+            Message::SetUnread(id, false),
         )
-        .push(
-            widget::button::standard(fl!("reply-all"))
-                .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::All))),
+    } else {
+        tool(
+            "mail-unread-symbolic",
+            fl!("mark-unread"),
+            Message::SetUnread(id, true),
         )
-        .push(
-            widget::button::standard(fl!("forward"))
-                .on_press(Message::Compose(ComposeKind::Forward(id))),
-        );
-    if role != Some(FolderRole::Archive) {
-        row = row.push(
-            widget::button::standard(fl!("archive"))
-                .on_press(Message::Move(id, Destination::Archive)),
-        );
-    }
-    if role == Some(FolderRole::Trash) {
-        row = row.push(
-            widget::button::standard(fl!("move-to-inbox"))
-                .on_press(Message::Move(id, Destination::Inbox)),
-        );
-    }
-    row.push(junk)
-        .push(widget::button::destructive(delete_label).on_press(Message::Delete(id)))
-        .push(toggle_read)
-        .push(flag)
-        .into()
+    });
+    row = row.push(tool(
+        if head.flagged {
+            "starred-symbolic"
+        } else {
+            "non-starred-symbolic"
+        },
+        if head.flagged {
+            fl!("unflag")
+        } else {
+            fl!("flag")
+        },
+        Message::SetFlagged(id, !head.flagged),
+    ));
+    row.into()
 }
 
 fn subject_line<'a>(head: &'a MessageSummary, count: usize) -> Element<'a, Message> {
@@ -128,7 +152,7 @@ fn subject_line<'a>(head: &'a MessageSummary, count: usize) -> Element<'a, Messa
     let mut row = widget::row::with_capacity(2)
         .spacing(cosmic::theme::spacing().space_xs)
         .align_y(Alignment::Center)
-        .push(widget::text::title3(subject).width(Length::Fill));
+        .push(widget::text::title4(subject).width(Length::Fill));
     if count > 1 {
         row = row.push(widget::text::caption(fl!(
             "conversation-count",
@@ -174,12 +198,14 @@ fn message_panel<'a>(
             .push(widget::divider::horizontal::default());
         column = column.push(body_view(body));
     } else {
-        let preview = if m.preview.is_empty() {
-            String::new()
-        } else {
-            m.preview.clone()
+        let preview = match body {
+            Some(BodyState::Loaded(body, _)) => mail_core::parse::preview(&body.text),
+            _ => m.preview.clone(),
         };
-        column = column.push(header).push(widget::text::caption(preview));
+        column = column.push(header);
+        if !preview.is_empty() {
+            column = column.push(widget::text::caption(preview));
+        }
     }
 
     let panel = widget::container(column)

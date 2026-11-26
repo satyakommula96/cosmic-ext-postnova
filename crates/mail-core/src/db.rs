@@ -62,6 +62,18 @@ CREATE INDEX messages_by_thread ON messages (thread_key);
 DELETE FROM messages;
 UPDATE folders SET uid_validity = NULL, uid_next = NULL, modseq = NULL, message_count = NULL;
 "#,
+    r#"
+-- Every Message-ID a message references, so conversations can be joined
+-- whichever order their messages arrive in. Cache refilled once more.
+CREATE TABLE refs (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ref        TEXT NOT NULL
+);
+CREATE INDEX refs_by_ref ON refs (ref);
+CREATE INDEX messages_by_lower_id ON messages (lower(message_id));
+DELETE FROM messages;
+UPDATE folders SET uid_validity = NULL, uid_next = NULL, modseq = NULL, message_count = NULL;
+"#,
 ];
 
 const ACCOUNT_COLORS: &[[u8; 3]] = &[
@@ -80,6 +92,8 @@ pub struct NewMessage {
     pub message_id: Option<String>,
     /// Message-ID of the conversation's first message (see `parse::headers`).
     pub thread_key: Option<String>,
+    /// Normalized Message-IDs from References and In-Reply-To.
+    pub references: Vec<String>,
     pub subject: String,
     pub from: Address,
     pub to: Vec<Address>,
@@ -334,18 +348,36 @@ impl Db {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Adds new messages (existing ones only get their flags updated) and
+    /// files each into a conversation.
     pub fn insert_messages(&mut self, folder_id: FolderId, messages: &[NewMessage]) -> Result<()> {
+        let account_id: AccountId = self.conn.query_row(
+            "SELECT account_id FROM folders WHERE id = ?1",
+            [folder_id],
+            |r| r.get(0),
+        )?;
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
+        for m in messages {
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    params![folder_id, m.uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                tx.execute(
+                    "UPDATE messages SET unread = ?2, flagged = ?3 WHERE id = ?1",
+                    params![id, m.unread, m.flagged],
+                )?;
+                continue;
+            }
+            let thread_key = resolve_thread(&tx, account_id, m)?;
+            tx.execute(
                 "INSERT INTO messages
                    (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged, thread_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT (folder_id, uid) DO UPDATE SET
-                   unread = excluded.unread, flagged = excluded.flagged",
-            )?;
-            for m in messages {
-                stmt.execute(params![
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
                     folder_id,
                     m.uid,
                     m.message_id,
@@ -356,8 +388,15 @@ impl Db {
                     m.date.timestamp(),
                     m.unread,
                     m.flagged,
-                    m.thread_key,
-                ])?;
+                    thread_key,
+                ],
+            )?;
+            let row = tx.last_insert_rowid();
+            for r in &m.references {
+                tx.execute(
+                    "INSERT INTO refs (message_id, ref) VALUES (?1, ?2)",
+                    params![row, r],
+                )?;
             }
         }
         tx.commit()?;
@@ -643,6 +682,54 @@ fn folder_from_row(r: &Row<'_>) -> rusqlite::Result<Folder> {
     })
 }
 
+/// Picks the conversation for a new message: any conversation it references,
+/// that references it, or that shares a reference with it. When it links
+/// several, they are merged into one.
+fn resolve_thread(
+    tx: &rusqlite::Transaction<'_>,
+    account: AccountId,
+    m: &NewMessage,
+) -> Result<Option<String>> {
+    let own = m
+        .message_id
+        .as_deref()
+        .map(crate::parse::normalize_id)
+        .filter(|id| !id.is_empty());
+    let mut ids: Vec<String> = m.references.clone();
+    ids.extend(own.clone());
+    if ids.is_empty() {
+        return Ok(m.thread_key.clone());
+    }
+    let list = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT DISTINCT m.thread_key FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE f.account_id = ? AND m.thread_key IS NOT NULL AND (
+               lower(m.message_id) IN ({list})
+            OR m.thread_key IN ({list})
+            OR m.id IN (SELECT message_id FROM refs WHERE ref IN ({list})))"
+    );
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&account];
+    for _ in 0..3 {
+        args.extend(ids.iter().map(|i| i as &dyn rusqlite::ToSql));
+    }
+    let mut keys: Vec<String> = tx
+        .prepare(&sql)?
+        .query_map(args.as_slice(), |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    keys.sort();
+    let Some(chosen) = keys.first().cloned() else {
+        return Ok(m.thread_key.clone());
+    };
+    for other in &keys[1..] {
+        tx.execute(
+            "UPDATE messages SET thread_key = ?1 WHERE thread_key = ?2
+               AND folder_id IN (SELECT id FROM folders WHERE account_id = ?3)",
+            params![chosen, other, account],
+        )?;
+    }
+    Ok(Some(chosen))
+}
+
 const SUMMARY_COLUMNS: &str =
     "m.id, f.account_id, m.folder_id, m.uid, m.from_addr, m.to_addr, m.cc_addr,
      m.subject, m.preview, m.date, m.unread, m.flagged, m.message_id, m.thread_key";
@@ -700,6 +787,7 @@ mod tests {
             uid,
             message_id: Some(format!("{uid}@test")),
             thread_key: Some(format!("{uid}@test")),
+            references: vec![],
             subject: format!("Message {uid}"),
             from: Address {
                 name: Some("Ada".into()),
@@ -854,6 +942,41 @@ mod tests {
         let uids: Vec<u32> = convo.iter().map(|m| m.uid).collect();
         assert_eq!(uids, [1, 2, 3], "oldest first, sent reply included");
         assert_eq!(db.unified_threads(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn threads_join_by_references_in_any_order() {
+        let (mut db, account, inbox) = setup();
+        let sent = db
+            .folder_by_role(account.id, FolderRole::Sent)
+            .unwrap()
+            .unwrap()
+            .id;
+        let m = |uid, id: &str, refs: &[&str]| NewMessage {
+            message_id: Some(id.into()),
+            // What parse::headers would guess: first reference, else self.
+            thread_key: Some(refs.first().copied().unwrap_or(id).into()),
+            references: refs.iter().map(|r| r.to_string()).collect(),
+            ..msg(uid, 10 - uid as i64, false)
+        };
+        // A reply that only has In-Reply-To (parent "b"), arriving before
+        // anything else: its guessed key is "b".
+        db.insert_messages(inbox, &[m(3, "c", &["b"])]).unwrap();
+        // The original, with no references, is unrelated so far.
+        db.insert_messages(inbox, &[m(1, "a", &[])]).unwrap();
+        assert_eq!(db.threads(inbox, 10).unwrap().len(), 2);
+        // The middle message references "a" and is "b": it bridges both.
+        db.insert_messages(sent, &[m(2, "b", &["a"])]).unwrap();
+        let threads = db.threads(inbox, 10).unwrap();
+        assert_eq!(threads.len(), 1, "merged into one conversation");
+        assert_eq!(threads[0].thread_count, 3);
+        let ids: Vec<_> = db
+            .conversation(threads[0].id)
+            .unwrap()
+            .into_iter()
+            .map(|x| x.uid)
+            .collect();
+        assert_eq!(ids, [1, 2, 3]);
     }
 
     #[test]

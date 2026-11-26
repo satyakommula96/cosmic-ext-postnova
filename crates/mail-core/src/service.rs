@@ -709,6 +709,51 @@ impl MailService {
         self.store_body(id, &raw?)
     }
 
+    /// Bodies for several messages: cached ones at once, the rest in one
+    /// request per folder. Very large messages are skipped (open them to
+    /// load them); failures just leave a message out.
+    pub async fn load_bodies(&self, ids: &[MessageId]) -> Vec<MessageBody> {
+        let mut out = Vec::new();
+        let mut missing: Vec<MessageId> = Vec::new();
+        for id in ids {
+            match self.cached_body(*id) {
+                Ok(Some(body)) => out.push(body),
+                _ => missing.push(*id),
+            }
+        }
+        let Ok(groups) = self.group(&missing) else {
+            return out;
+        };
+        for ((account, folder), uids) in groups {
+            let Ok((account, folder)) = self.account_folder(account, folder) else {
+                continue;
+            };
+            let Ok(mut session) = self.session(&account).await else {
+                continue;
+            };
+            let result = imap::fetch_raw_many(&mut session, &folder.path, &uids).await;
+            self.release(account.id, session, &result);
+            let Ok(raws) = result else { continue };
+            let by_uid: HashMap<u32, MessageId> = {
+                let db = self.db.lock().unwrap();
+                missing
+                    .iter()
+                    .filter_map(|id| db.message(*id).ok())
+                    .filter(|m| m.folder_id == folder.id)
+                    .map(|m| (m.uid, m.id))
+                    .collect()
+            };
+            for (uid, raw) in raws {
+                if let Some(id) = by_uid.get(&uid)
+                    && let Ok(body) = self.store_body(*id, &raw)
+                {
+                    out.push(body);
+                }
+            }
+        }
+        out
+    }
+
     pub async fn set_unread(&self, id: MessageId, unread: bool) -> Result<()> {
         self.set_flag(id, "\\Seen", !unread, |db| db.set_unread(id, unread))
             .await

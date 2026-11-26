@@ -27,6 +27,8 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const SEARCH_LIMIT: usize = 300;
+/// Bodies loaded when a conversation opens (newest first).
+const CONVERSATION_PRELOAD: usize = 25;
 
 /// What a sidebar entry opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,7 @@ pub enum Message {
     /// Show or hide one message of the open conversation.
     ToggleExpand(MessageId),
     BodyLoaded(MessageId, Result<MessageBody, String>),
+    BodiesLoaded(Vec<MessageBody>),
     SetUnread(MessageId, bool),
     SetFlagged(MessageId, bool),
     OpenAddAccount,
@@ -426,12 +429,25 @@ impl cosmic::Application for App {
                 if let Some(last) = self.conversation.last() {
                     self.expanded.insert(last.id);
                 }
-                let mut tasks: Vec<Task<Message>> = self
-                    .expanded
-                    .clone()
-                    .into_iter()
-                    .map(|m| self.load_body(m))
+                // Expanded messages load one by one; the rest in one batch so
+                // collapsed ones get a preview.
+                let open: Vec<MessageId> = self.expanded.iter().copied().collect();
+                let mut tasks: Vec<Task<Message>> =
+                    open.into_iter().map(|m| self.load_body(m)).collect();
+                let rest: Vec<MessageId> = self
+                    .conversation
+                    .iter()
+                    .rev()
+                    .filter(|m| !self.expanded.contains(&m.id))
+                    .take(CONVERSATION_PRELOAD)
+                    .map(|m| m.id)
                     .collect();
+                if !rest.is_empty() {
+                    let service = service.clone();
+                    tasks.push(cosmic::task::future(async move {
+                        Message::BodiesLoaded(service.load_bodies(&rest).await)
+                    }));
+                }
                 let unread: Vec<MessageId> = self
                     .conversation
                     .iter()
@@ -450,6 +466,15 @@ impl cosmic::Application for App {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                     return self.load_body(id);
+                }
+            }
+            Message::BodiesLoaded(bodies) => {
+                for body in bodies {
+                    if self.conversation.iter().any(|m| m.id == body.id)
+                        && !self.bodies.contains_key(&body.id)
+                    {
+                        self.bodies.insert(body.id, BodyState::loaded(body));
+                    }
                 }
             }
             Message::BodyLoaded(id, result) => {

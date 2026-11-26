@@ -23,6 +23,28 @@ pub fn headers(
         a.map(|a| a.iter().filter_map(to_address).collect())
             .unwrap_or_default()
     };
+    // Every Message-ID this message points at: its References and the one
+    // it replies to, normalized.
+    let references: Vec<String> = parsed
+        .as_ref()
+        .map(|m| {
+            let mut ids: Vec<String> = Vec::new();
+            for value in [m.references(), m.in_reply_to()] {
+                let list: Vec<String> = match (value.as_text_list(), value.as_text()) {
+                    (Some(l), _) => l.iter().map(|s| s.to_string()).collect(),
+                    (None, Some(t)) => vec![t.to_owned()],
+                    _ => vec![],
+                };
+                for id in list {
+                    let id = normalize_id(&id);
+                    if !id.is_empty() && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
     let thread_key = parsed.as_ref().and_then(|m| {
         let first = |v: &mail_parser::HeaderValue<'_>| -> Option<String> {
             v.as_text_list()
@@ -34,7 +56,7 @@ pub fn headers(
         first(m.references())
             .or_else(|| first(m.in_reply_to()))
             .or_else(|| m.message_id().map(str::to_owned))
-            .map(|id| id.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+            .map(|id| normalize_id(&id))
             .filter(|id| !id.is_empty())
     });
     let (subject, from, to, cc, date, message_id) = match &parsed {
@@ -53,6 +75,7 @@ pub fn headers(
         uid,
         message_id,
         thread_key,
+        references,
         subject,
         from: from.unwrap_or(Address {
             name: None,
@@ -100,6 +123,11 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             .flatten(),
         attachments,
     }
+}
+
+/// Message-IDs compare without angle brackets and case-insensitively.
+pub fn normalize_id(id: &str) -> String {
+    id.trim().trim_matches(['<', '>']).to_ascii_lowercase()
 }
 
 /// A one-line summary of a message's text, skipping quoted replies.
