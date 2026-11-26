@@ -468,6 +468,69 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Messages matching every word of `query`, newest first, one copy
+    /// each. Words match sender, recipients, subject or preview; `from:`,
+    /// `to:` and `subject:` narrow a word to one field.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
+        let mut conditions = Vec::new();
+        let mut args: Vec<String> = Vec::new();
+        for word in query.split_whitespace() {
+            let (columns, term): (&[&str], &str) = match word.split_once(':') {
+                Some(("from", t)) => (&["m.from_addr"], t),
+                Some(("to", t)) => (&["m.to_addr", "m.cc_addr"], t),
+                Some(("subject", t)) => (&["m.subject"], t),
+                _ => (
+                    &[
+                        "m.subject",
+                        "m.from_addr",
+                        "m.to_addr",
+                        "m.cc_addr",
+                        "m.preview",
+                    ],
+                    word,
+                ),
+            };
+            if term.is_empty() {
+                continue;
+            }
+            args.push(format!(
+                "%{}%",
+                term.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            ));
+            let n = args.len();
+            let any: Vec<String> = columns
+                .iter()
+                .map(|c| format!("{c} LIKE ?{n} ESCAPE '\\'"))
+                .collect();
+            conditions.push(format!("({})", any.join(" OR ")));
+        }
+        if conditions.is_empty() {
+            return Ok(vec![]);
+        }
+        let sql = format!(
+            "WITH hits AS (
+                 SELECT m.id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY f.account_id, COALESCE(m.message_id, 'id:' || m.id)
+                            ORDER BY (f.role = 'inbox') DESC, m.id
+                        ) AS rn
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE {}
+             )
+             SELECT {SUMMARY_COLUMNS}, 1, m.unread
+             FROM hits h JOIN messages m ON m.id = h.id JOIN folders f ON f.id = m.folder_id
+             WHERE h.rn = 1
+             ORDER BY m.date DESC LIMIT {}",
+            conditions.join(" AND "),
+            limit
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), summary_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every message of the conversation `id` belongs to, oldest first, one
     /// copy each (Gmail shows a message in several folders). Trash and Junk
     /// are left out unless the message itself is there.
@@ -791,6 +854,52 @@ mod tests {
         let uids: Vec<u32> = convo.iter().map(|m| m.uid).collect();
         assert_eq!(uids, [1, 2, 3], "oldest first, sent reply included");
         assert_eq!(db.unified_threads(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn search_matches_all_words_and_fields() {
+        let (mut db, account, inbox) = setup();
+        let sent = db
+            .folder_by_role(account.id, FolderRole::Sent)
+            .unwrap()
+            .unwrap()
+            .id;
+        let with = |uid, subject: &str| NewMessage {
+            subject: subject.into(),
+            ..msg(uid, uid as i64, false)
+        };
+        db.insert_messages(
+            inbox,
+            &[
+                with(1, "Quarterly report"),
+                with(2, "Lunch plans"),
+                with(3, "100% off_sale"),
+            ],
+        )
+        .unwrap();
+        // The same message in another folder appears once.
+        db.insert_messages(sent, &[with(1, "Quarterly report")])
+            .unwrap();
+
+        let subjects = |q: &str| -> Vec<String> {
+            db.search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.subject)
+                .collect()
+        };
+        assert_eq!(subjects("quarterly"), ["Quarterly report"]);
+        assert_eq!(
+            subjects("report ada"),
+            ["Quarterly report"],
+            "sender matches too"
+        );
+        assert!(subjects("report nobody").is_empty(), "all words must match");
+        assert_eq!(subjects("from:ada").len(), 3);
+        assert_eq!(subjects("subject:lunch"), ["Lunch plans"]);
+        assert_eq!(subjects("100%"), ["100% off_sale"]);
+        assert!(subjects("off%sale").is_empty(), "wildcards are literal");
+        assert!(subjects("   ").is_empty());
     }
 
     #[test]

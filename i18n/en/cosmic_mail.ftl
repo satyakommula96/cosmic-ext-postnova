@@ -101,3 +101,5 @@ settings = Settings
 notifications = Notifications
 show-notifications = Show notifications for new mail
 notification-sound = Play a sound for new mail
+search-placeholder = Search mail
+no-results = No messages match your search

@@ -20,13 +20,18 @@ pub fn view<'a>(
     selected: Option<MessageId>,
     accounts: &'a [Account],
     show_account: bool,
+    searching: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
     if messages.is_empty() {
-        return widget::container(widget::text::body(fl!("no-messages")))
-            .center(Length::Fill)
-            .into();
+        return widget::container(widget::text::body(if searching {
+            fl!("no-results")
+        } else {
+            fl!("no-messages")
+        }))
+        .center(Length::Fill)
+        .into();
     }
 
     let cards = messages.iter().map(|m| {

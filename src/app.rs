@@ -25,6 +25,8 @@ pub const APP_ID: &str = "io.github.satyakommula96.CosmicMail";
 const LIST_LIMIT: usize = 500;
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+const SEARCH_LIMIT: usize = 300;
 
 /// What a sidebar entry opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,9 @@ pub enum Message {
     OpenSettings,
     SetNotifications(bool),
     SetNotificationSound(bool),
+    Search(String),
+    /// Debounce finished for search generation `u64`.
+    RunSearch(u64),
 }
 
 /// Right-click menu on an account in the sidebar.
@@ -139,6 +144,8 @@ pub struct App {
     settings: Settings,
     settings_open: bool,
     toasts: widget::toaster::Toasts<Message>,
+    search: String,
+    search_gen: u64,
 }
 
 impl cosmic::Application for App {
@@ -181,6 +188,8 @@ impl cosmic::Application for App {
             settings: Settings::load(),
             settings_open: false,
             toasts: widget::toaster::Toasts::new(Message::CloseToast),
+            search: String::new(),
+            search_gen: 0,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -247,6 +256,7 @@ impl cosmic::Application for App {
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
+        self.search.clear();
         self.selected = None;
         self.clear_reader();
         self.reload_messages();
@@ -354,6 +364,22 @@ impl cosmic::Application for App {
                 }
             },
             Message::CloseToast(id) => self.toasts.remove(id),
+            Message::Search(query) => {
+                self.search = query;
+                self.search_gen += 1;
+                let generation = self.search_gen;
+                return cosmic::task::future(async move {
+                    tokio::time::sleep(SEARCH_DEBOUNCE).await;
+                    Message::RunSearch(generation)
+                });
+            }
+            Message::RunSearch(generation) => {
+                if generation == self.search_gen {
+                    self.selected = None;
+                    self.clear_reader();
+                    self.reload_messages();
+                }
+            }
             Message::OpenSettings => {
                 self.form = None;
                 self.settings_open = true;
@@ -678,6 +704,19 @@ impl cosmic::Application for App {
         vec![refresh.into(), add.into(), settings.into()]
     }
 
+    fn header_center(&self) -> Vec<Element<'_, Message>> {
+        if self.accounts.is_empty() {
+            return vec![];
+        }
+        vec![
+            widget::text_input::search_input(fl!("search-placeholder"), &self.search)
+                .on_input(Message::Search)
+                .on_clear(Message::Search(String::new()))
+                .width(Length::Fixed(360.0))
+                .into(),
+        ]
+    }
+
     fn header_start(&self) -> Vec<Element<'_, Message>> {
         if self.accounts.is_empty() {
             return vec![];
@@ -770,6 +809,7 @@ impl cosmic::Application for App {
             self.selected,
             &self.accounts,
             show_account,
+            !self.search.trim().is_empty(),
         ));
 
         let selected = self
@@ -1120,7 +1160,9 @@ impl App {
 
     fn reload_messages(&mut self) {
         let Ok(service) = &self.service else { return };
+        let searching = !self.search.trim().is_empty();
         let result = match self.active_mailbox() {
+            _ if searching => service.search(&self.search, SEARCH_LIMIT),
             Some(Mailbox::Folder(id)) => service.threads(id, LIST_LIMIT),
             Some(Mailbox::Account(account)) => {
                 let inbox = service

@@ -129,6 +129,11 @@ impl MailService {
         self.db.lock().unwrap().unified_threads(limit)
     }
 
+    /// Local search across all accounts (see [`Db::search`]).
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
+        self.db.lock().unwrap().search(query, limit)
+    }
+
     /// All messages of a conversation, oldest first.
     pub fn conversation(&self, id: MessageId) -> Result<Vec<MessageSummary>> {
         self.db.lock().unwrap().conversation(id)
