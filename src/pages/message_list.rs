@@ -21,6 +21,7 @@ pub fn view<'a>(
     accounts: &'a [Account],
     show_account: bool,
     searching: bool,
+    compact: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
@@ -39,7 +40,11 @@ pub fn view<'a>(
             .then(|| accounts.iter().find(|a| a.id == m.account_id))
             .flatten()
             .map(|a| a.config.name.as_str());
-        card(m, selected == Some(m.id), account)
+        if compact {
+            compact_row(m, selected == Some(m.id), account)
+        } else {
+            card(m, selected == Some(m.id), account)
+        }
     });
 
     widget::scrollable(
@@ -97,6 +102,9 @@ fn card<'a>(
     let mut bottom = widget::row::with_capacity(2)
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center);
+    if let Some(chip) = code_chip(m) {
+        bottom = bottom.push(chip);
+    }
     bottom =
         bottom.push(widget::text::caption(truncate(&m.preview, PREVIEW_CHARS)).width(Length::Fill));
     if let Some(name) = account {
@@ -121,6 +129,99 @@ fn card<'a>(
         .class(card_class(selected))
         .padding([spacing.space_s, spacing.space_s])
         .width(Length::Fill)
+        .into()
+}
+
+/// A single-line row for the compact, full-width list.
+fn compact_row<'a>(
+    m: &'a MessageSummary,
+    selected: bool,
+    account: Option<&'a str>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let strong = |t: String| {
+        if m.unread {
+            widget::text::heading(t)
+        } else {
+            widget::text::body(t)
+        }
+    };
+
+    let mut sender = widget::row::with_capacity(2)
+        .spacing(spacing.space_xxs)
+        .align_y(Alignment::Center)
+        .push(strong(truncate(m.from.display(), 26)));
+    if m.unread {
+        sender = sender.push(dot(None, 7.0));
+    }
+    let subject = if m.subject.is_empty() {
+        fl!("no-subject")
+    } else {
+        truncate(&m.subject, 70)
+    };
+
+    let mut row = widget::row::with_capacity(9)
+        .spacing(spacing.space_s)
+        .align_y(Alignment::Center)
+        .push(small_avatar(m.from.display(), &m.from.email))
+        .push(widget::container(sender).width(Length::Fixed(200.0)))
+        .push(widget::container(strong(subject)).width(Length::FillPortion(2)));
+    if let Some(chip) = code_chip(m) {
+        row = row.push(chip);
+    }
+    row = row.push(
+        widget::container(widget::text::caption(truncate(&m.preview, 90)))
+            .width(Length::FillPortion(3)),
+    );
+    if m.thread_count > 1 {
+        row = row.push(
+            widget::container(widget::text::caption(m.thread_count.to_string()))
+                .padding([0, 6])
+                .class(cosmic::theme::Container::Secondary),
+        );
+    }
+    if m.flagged {
+        row = row.push(icon::from_name("starred-symbolic").size(14));
+    }
+    if let Some(name) = account {
+        row = row.push(widget::text::caption(name));
+    }
+    row = row.push(
+        widget::container(widget::text::caption(short_date(m.date)))
+            .width(Length::Fixed(56.0))
+            .align_x(Alignment::End),
+    );
+
+    widget::button::custom(row)
+        .on_press(Message::Open(m.id))
+        .class(card_class(selected))
+        .padding([spacing.space_xs, spacing.space_s])
+        .width(Length::Fill)
+        .into()
+}
+
+/// A verification code found in the message, shown as a chip that copies it.
+fn code_chip<'a>(m: &MessageSummary) -> Option<Element<'a, Message>> {
+    let code = mail_core::parse::verification_code(&m.subject, &m.preview)?;
+    Some(
+        widget::button::custom(
+            widget::row::with_capacity(2)
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .push(icon::from_name("dialog-password-symbolic").size(14))
+                .push(widget::text::caption_heading(code.clone())),
+        )
+        .class(cosmic::theme::Button::Standard)
+        .padding([2, 8])
+        .on_press(Message::CopyCode(code))
+        .into(),
+    )
+}
+
+fn small_avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
+    widget::container(avatar(name, email))
+        .width(Length::Fixed(AVATAR))
+        .height(Length::Fixed(AVATAR))
         .into()
 }
 

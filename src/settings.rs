@@ -13,6 +13,9 @@ pub struct Settings {
     pub notifications: bool,
     /// Play a sound with new-mail notifications.
     pub notification_sound: bool,
+    /// One line per message, using the full width; the reader replaces
+    /// the list while a message is open.
+    pub compact_list: bool,
 }
 
 impl Default for Settings {
@@ -20,6 +23,7 @@ impl Default for Settings {
         Self {
             notifications: true,
             notification_sound: true,
+            compact_list: false,
         }
     }
 }

@@ -103,6 +103,8 @@ pub enum Message {
     /// Open the previous (-1) or next (+1) conversation in the list.
     Step(i32),
     CloseReader,
+    CopyCode(String),
+    SetCompactList(bool),
 }
 
 pub struct App {
@@ -352,6 +354,17 @@ impl cosmic::Application for App {
             }
             Message::FolderFilter(text) => self.folder_filter = text,
             Message::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Message::CopyCode(code) => {
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!("code-copied")))
+                    .map(cosmic::Action::App);
+                return Task::batch([cosmic::iced::clipboard::write(code), toast]);
+            }
+            Message::SetCompactList(on) => {
+                self.settings.compact_list = on;
+                self.settings.save();
+            }
             Message::CloseReader => {
                 self.selected = None;
                 self.clear_reader();
@@ -728,8 +741,22 @@ impl cosmic::Application for App {
                         .on_toggle(Message::SetNotificationSound),
                 ));
             return Some(
-                context_drawer::context_drawer(section, Message::CloseDrawer)
-                    .title(fl!("settings")),
+                context_drawer::context_drawer(
+                    widget::column::with_capacity(2)
+                        .spacing(cosmic::theme::spacing().space_m)
+                        .push(section)
+                        .push(
+                            widget::settings::section().title(fl!("appearance")).add(
+                                widget::settings::item(
+                                    fl!("compact-list"),
+                                    widget::toggler(self.settings.compact_list)
+                                        .on_toggle(Message::SetCompactList),
+                                ),
+                            ),
+                        ),
+                    Message::CloseDrawer,
+                )
+                .title(fl!("settings")),
             );
         }
         let form = self.form.as_ref()?;
@@ -823,6 +850,7 @@ impl cosmic::Application for App {
             &self.accounts,
             show_account,
             !self.search.trim().is_empty(),
+            self.settings.compact_list,
         ));
 
         let selected = self
@@ -866,6 +894,29 @@ impl cosmic::Application for App {
         }
 
         let mut row = widget::row::with_capacity(5);
+        if self.settings.compact_list {
+            // Full width: the list, or the open message in its place.
+            if self.show_sidebar {
+                row = row
+                    .push(
+                        widget::container(sidebar())
+                            .width(Length::Fixed(270.0))
+                            .height(Length::Fill),
+                    )
+                    .push(widget::divider::vertical::default());
+            }
+            let main: Element<'_, Message> = if selected.is_some() || self.composer.is_some() {
+                reader
+            } else {
+                list.into()
+            };
+            let row = row.push(
+                widget::container(main)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+            return widget::toaster::toaster(&self.toasts, row);
+        }
         if self.show_sidebar {
             row = row
                 .push(

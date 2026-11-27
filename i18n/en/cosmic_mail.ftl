@@ -112,3 +112,6 @@ previous = Previous
 next = Next
 show-sidebar = Show folders
 hide-sidebar = Hide folders
+code-copied = Code copied
+appearance = Appearance
+compact-list = Compact full-width list

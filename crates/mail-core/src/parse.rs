@@ -212,3 +212,71 @@ see you soon.\r\n";
         assert_eq!(preview(&b.text), "Hello there, see you soon.");
     }
 }
+
+/// A one-time sign-in or verification code in a message, e.g. `482913`.
+/// Only looks when the text talks about a code, and skips years and long
+/// numbers such as order or phone numbers.
+pub fn verification_code(subject: &str, preview: &str) -> Option<String> {
+    const HINTS: &[&str] = &[
+        "code",
+        "verification",
+        "verify",
+        "otp",
+        "passcode",
+        "one-time",
+        "one time",
+        "2fa",
+        "two-factor",
+        "sign-in",
+        "login",
+    ];
+    let text = format!("{subject} {preview}");
+    let lower = text.to_lowercase();
+    if !HINTS.iter().any(|h| lower.contains(h)) {
+        return None;
+    }
+    let looks_like_year = |s: &str| s.len() == 4 && (s.starts_with("19") || s.starts_with("20"));
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(|t| t.trim_matches('-'))
+        .map(|t| t.replace('-', ""))
+        .find(|t| {
+            (4..=8).contains(&t.len())
+                && t.chars().all(|c| c.is_ascii_digit())
+                && !looks_like_year(t)
+        })
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::verification_code;
+
+    #[test]
+    fn finds_codes_only_when_the_text_is_about_one() {
+        assert_eq!(
+            verification_code(
+                "Please verify your device",
+                "Verification code: 482913. A sign-in"
+            ),
+            Some("482913".into())
+        );
+        assert_eq!(
+            verification_code("Your code is 123-456", ""),
+            Some("123456".into())
+        );
+        assert_eq!(
+            verification_code("Invoice 48291", "Payment received"),
+            None,
+            "no hint words"
+        );
+        assert_eq!(
+            verification_code("Login alert", "New sign-in on 12 Dec 2026"),
+            None,
+            "years and days are not codes"
+        );
+        assert_eq!(
+            verification_code("Your OTP", "call 0123456789 for help"),
+            None,
+            "too long"
+        );
+    }
+}
