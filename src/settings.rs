@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Show a desktop notification for new mail.
@@ -16,6 +16,9 @@ pub struct Settings {
     /// One line per message, using the full width; the reader replaces
     /// the list while a message is open.
     pub compact_list: bool,
+    /// Column widths in logical pixels, set by dragging the dividers.
+    pub sidebar_width: f32,
+    pub list_width: f32,
 }
 
 impl Default for Settings {
@@ -24,6 +27,8 @@ impl Default for Settings {
             notifications: true,
             notification_sound: true,
             compact_list: false,
+            sidebar_width: 270.0,
+            list_width: 400.0,
         }
     }
 }

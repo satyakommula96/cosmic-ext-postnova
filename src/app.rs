@@ -49,6 +49,22 @@ impl BodyState {
     }
 }
 
+/// A draggable column divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Splitter {
+    /// Between the sidebar and the message list.
+    Sidebar,
+    /// Between the message list and the reader.
+    List,
+}
+
+/// Width of a draggable divider, in logical pixels.
+const SPLITTER: f32 = 7.0;
+const SIDEBAR_RANGE: (f32, f32) = (200.0, 440.0);
+const LIST_MIN: f32 = 300.0;
+/// Room always left for the reader while resizing.
+const READER_MIN: f32 = 360.0;
+
 /// What the composer starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeKind {
@@ -111,6 +127,9 @@ pub enum Message {
     PageClick(MessageId),
     PageRendered(MessageId, Result<mail_render::Page, String>),
     WindowResized(f32),
+    StartResize(Splitter),
+    PointerMoved(f32),
+    EndResize,
     SetCompactList(bool),
 }
 
@@ -155,6 +174,7 @@ pub struct App {
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
+    resizing: Option<Splitter>,
 }
 
 impl cosmic::Application for App {
@@ -210,6 +230,7 @@ impl cosmic::Application for App {
             simple_view: HashSet::new(),
             hover: None,
             window_width: 1280.0,
+            resizing: None,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -264,6 +285,19 @@ impl cosmic::Application for App {
                 _ => None,
             }),
         ];
+        if self.resizing.is_some() {
+            subs.push(cosmic::iced::event::listen_with(
+                |event, _, _| match event {
+                    cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::CursorMoved {
+                        position,
+                    }) => Some(Message::PointerMoved(position.x)),
+                    cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(
+                        cosmic::iced::mouse::Button::Left,
+                    )) => Some(Message::EndResize),
+                    _ => None,
+                },
+            ));
+        }
         if let Ok(service) = &self.service {
             subs.push(Subscription::run_with(Events(service.clone()), |events| {
                 futures::stream::unfold(events.0.subscribe(), |mut rx| async move {
@@ -469,10 +503,10 @@ impl cosmic::Application for App {
                 row = row
                     .push(
                         widget::container(sidebar())
-                            .width(Length::Fixed(270.0))
+                            .width(Length::Fixed(self.settings.sidebar_width))
                             .height(Length::Fill),
                     )
-                    .push(widget::divider::vertical::default());
+                    .push(splitter(Splitter::Sidebar, self.resizing));
             }
             let main: Element<'_, Message> = if selected.is_some() || self.composer.is_some() {
                 reader
@@ -490,18 +524,18 @@ impl cosmic::Application for App {
             row = row
                 .push(
                     widget::container(sidebar())
-                        .width(Length::Fixed(270.0))
+                        .width(Length::Fixed(self.settings.sidebar_width))
                         .height(Length::Fill),
                 )
-                .push(widget::divider::vertical::default());
+                .push(splitter(Splitter::Sidebar, self.resizing));
         }
         let row = row
             .push(
                 widget::container(list)
-                    .width(Length::Fixed(400.0))
+                    .width(Length::Fixed(self.settings.list_width))
                     .height(Length::Fill),
             )
-            .push(widget::divider::vertical::default())
+            .push(splitter(Splitter::List, self.resizing))
             .push(
                 widget::container(reader)
                     .width(Length::Fill)
@@ -689,6 +723,30 @@ impl App {
                 }
             }
             Message::WindowResized(width) => self.window_width = width,
+            Message::StartResize(which) => self.resizing = Some(which),
+            Message::PointerMoved(x) => {
+                let sidebar = if self.show_sidebar {
+                    self.settings.sidebar_width + SPLITTER
+                } else {
+                    0.0
+                };
+                match self.resizing {
+                    Some(Splitter::Sidebar) => {
+                        self.settings.sidebar_width = x.clamp(SIDEBAR_RANGE.0, SIDEBAR_RANGE.1);
+                    }
+                    Some(Splitter::List) => {
+                        let max =
+                            (self.window_width - sidebar - SPLITTER - READER_MIN).max(LIST_MIN);
+                        self.settings.list_width = (x - sidebar).clamp(LIST_MIN, max);
+                    }
+                    None => {}
+                }
+            }
+            Message::EndResize => {
+                if self.resizing.take().is_some() {
+                    self.settings.save();
+                }
+            }
             Message::CopyCode(code) => {
                 let toast = self
                     .toasts
@@ -1179,10 +1237,10 @@ impl App {
         let mut width = self.window_width;
         if !self.core.is_condensed() {
             if self.show_sidebar {
-                width -= 271.0;
+                width -= self.settings.sidebar_width + SPLITTER;
             }
             if !self.settings.compact_list {
-                width -= 401.0;
+                width -= self.settings.list_width + SPLITTER;
             }
         }
         width -= f32::from(spacing.space_l) * 2.0 + f32::from(spacing.space_s) * 2.0 + 16.0;
@@ -1405,4 +1463,36 @@ impl App {
             }
         }
     }
+}
+
+/// A divider that can be dragged to resize the columns on either side.
+fn splitter<'a>(which: Splitter, active: Option<Splitter>) -> Element<'a, Message> {
+    let dragging = active == Some(which);
+    let line = widget::container(
+        widget::Space::new()
+            .width(Length::Fixed(if dragging { 3.0 } else { 1.0 }))
+            .height(Length::Fill),
+    )
+    .class(cosmic::theme::Container::custom(
+        move |theme: &cosmic::Theme| {
+            let cosmic = theme.cosmic();
+            let color: cosmic::iced::Color = if dragging {
+                cosmic.accent.base.into()
+            } else {
+                cosmic.background(theme.transparent).divider.into()
+            };
+            cosmic::iced::widget::container::Style {
+                background: Some(color.into()),
+                ..Default::default()
+            }
+        },
+    ));
+    let handle = widget::container(line)
+        .width(Length::Fixed(SPLITTER))
+        .height(Length::Fill)
+        .align_x(Alignment::Center);
+    cosmic::iced::widget::mouse_area(handle)
+        .interaction(cosmic::iced::mouse::Interaction::ResizingHorizontally)
+        .on_press(Message::StartResize(which))
+        .into()
 }
