@@ -115,3 +115,13 @@ hide-sidebar = Hide folders
 code-copied = Code copied
 appearance = Appearance
 compact-list = Compact full-width list
+rendering = Rendering…
+render-failed = This message could not be rendered ({ $error }). Showing the simple view.
+remote-blocked = { $count ->
+    [one] 1 remote image was blocked to protect your privacy.
+   *[other] { $count } remote images were blocked to protect your privacy.
+}
+load-images = Load images
+simple-view = Simple view
+original-view = Original view
+page-truncated = This message is very long and was cut off. Use the simple view to read all of it.

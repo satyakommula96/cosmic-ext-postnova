@@ -1,0 +1,59 @@
+//! Developer tool: renders cached HTML emails and prints timings and sizes
+//! (no content). Optionally writes the N-th page as raw RGBA for inspection.
+//! `cargo run --release -p mail-render --example render_cached [index out.rgba]`
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let dump = args
+        .get(1)
+        .and_then(|i| i.parse::<usize>().ok())
+        .zip(args.get(2).cloned());
+    let conn = rusqlite::Connection::open(mail_core::service::default_db_path()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 40")
+        .unwrap();
+    let rows: Vec<(i64, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let renderer = mail_render::Renderer::new();
+    let (mut ok, mut failed, mut total_ms) = (0u128, 0, 0u128);
+    let mut index = 0;
+    for (id, raw) in rows {
+        let body = mail_core::parse::body(id, &raw);
+        let Some(html) = body.html else { continue };
+        let started = std::time::Instant::now();
+        let options = mail_render::Options {
+            width: 700,
+            scale: 1.0,
+            allow_remote: false,
+        };
+        match renderer.render(id as u64, html, options).await {
+            Ok(page) => {
+                let ms = started.elapsed().as_millis();
+                total_ms += ms;
+                ok += 1;
+                println!(
+                    "#{index:2} id={id:5} {}x{} blocked={} truncated={} {ms} ms",
+                    page.width, page.height, page.blocked, page.truncated
+                );
+                if let Some((n, path)) = &dump
+                    && *n == index
+                {
+                    std::fs::write(path, page.pixels.as_slice()).unwrap();
+                    println!("wrote {path} ({}x{})", page.width, page.height);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("#{index:2} id={id:5} FAILED: {e}");
+            }
+        }
+        index += 1;
+    }
+    println!(
+        "rendered {ok}, failed {failed}, average {} ms",
+        total_ms.checked_div(ok).unwrap_or(0)
+    );
+}

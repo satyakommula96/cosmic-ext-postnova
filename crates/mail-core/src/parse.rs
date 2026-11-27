@@ -97,6 +97,7 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             text: String::from_utf8_lossy(raw).into_owned(),
             html: None,
             attachments: vec![],
+            inline_images: vec![],
         };
     };
     let attachments = m
@@ -113,6 +114,25 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             size: part.contents().len(),
         })
         .collect();
+    // Images the HTML embeds by content id; capped so a hostile message
+    // cannot balloon memory.
+    let mut inline_bytes = 0usize;
+    let inline_images: Vec<(String, String, Vec<u8>)> = m
+        .parts
+        .iter()
+        .filter_map(|part| {
+            let id = part.content_id()?.to_owned();
+            let ctype = part.content_type()?;
+            if !ctype.ctype().eq_ignore_ascii_case("image") {
+                return None;
+            }
+            let mime = format!("image/{}", ctype.subtype().unwrap_or("png"));
+            let data = part.contents().to_vec();
+            inline_bytes += data.len();
+            (data.len() <= 5 * 1024 * 1024 && inline_bytes <= 20 * 1024 * 1024)
+                .then_some((id, mime, data))
+        })
+        .collect();
     MessageBody {
         id,
         text: m.body_text(0).map(|t| t.into_owned()).unwrap_or_default(),
@@ -122,6 +142,7 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             .then(|| m.body_html(0).map(|h| h.into_owned()))
             .flatten(),
         attachments,
+        inline_images,
     }
 }
 

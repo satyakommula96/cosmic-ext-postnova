@@ -10,7 +10,7 @@ pub mod db;
 pub mod document;
 pub mod error;
 pub mod events;
-mod http;
+pub mod http;
 pub mod imap;
 pub mod models;
 pub mod oauth;

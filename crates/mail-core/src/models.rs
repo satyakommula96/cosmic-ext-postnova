@@ -126,6 +126,9 @@ pub struct MessageBody {
     pub text: String,
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// Images referenced from the HTML as `cid:` (content id, MIME type, bytes).
+    #[serde(default)]
+    pub inline_images: Vec<(String, String, Vec<u8>)>,
 }
 
 /// A message to send.

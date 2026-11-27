@@ -14,6 +14,15 @@ use mail_core::service::Destination;
 
 use crate::app::{BodyState, ComposeKind, Message};
 use crate::fl;
+use crate::pages::html_view::{self, PageState};
+
+/// Rendering state of HTML messages, passed through to each message.
+#[derive(Clone, Copy)]
+pub struct Html<'a> {
+    pub pages: &'a HashMap<MessageId, PageState>,
+    pub remote_allowed: &'a HashSet<MessageId>,
+    pub simple: &'a HashSet<MessageId>,
+}
 use mail_core::compose::ReplyKind;
 
 pub fn view<'a>(
@@ -22,6 +31,7 @@ pub fn view<'a>(
     conversation: &'a [MessageSummary],
     bodies: &'a HashMap<MessageId, BodyState>,
     expanded: &'a HashSet<MessageId>,
+    html: Html<'a>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
@@ -45,10 +55,11 @@ pub fn view<'a>(
             open,
             Some(message.id) == latest,
             bodies.get(&message.id),
+            html,
         ));
     }
     if conversation.is_empty() {
-        page = page.push(message_panel(head, true, true, bodies.get(&head.id)));
+        page = page.push(message_panel(head, true, true, bodies.get(&head.id), html));
     }
 
     widget::scrollable(page).height(Length::Fill).into()
@@ -179,6 +190,7 @@ fn message_panel<'a>(
     open: bool,
     latest: bool,
     body: Option<&'a BodyState>,
+    html: Html<'a>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let date = m
@@ -208,7 +220,7 @@ fn message_panel<'a>(
         column = column
             .push(widget::text::caption(who))
             .push(widget::divider::horizontal::default());
-        column = column.push(body_view(body));
+        column = column.push(body_view(m.id, body, html));
     } else {
         let preview = match body {
             Some(BodyState::Loaded(body, _)) => mail_core::parse::preview(&body.text),
@@ -238,15 +250,52 @@ fn message_panel<'a>(
     }
 }
 
-fn body_view<'a>(body: Option<&'a BodyState>) -> Element<'a, Message> {
+fn body_view<'a>(
+    id: MessageId,
+    body: Option<&'a BodyState>,
+    html: Html<'a>,
+) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match body {
         None | Some(BodyState::Loading) => widget::text::body(fl!("loading")).into(),
         Some(BodyState::Failed(e)) => widget::warning(e.as_str()).into(),
         Some(BodyState::Loaded(body, blocks)) => {
+            let rendered = match (&body.html, html.simple.contains(&id), html.pages.get(&id)) {
+                (Some(_), false, Some(PageState::Failed(e))) => Some(
+                    widget::column::with_capacity(2)
+                        .spacing(spacing.space_s)
+                        .push(widget::warning(fl!("render-failed", error = e.as_str())))
+                        .push(super::document_view::view(blocks))
+                        .into(),
+                ),
+                (Some(_), false, Some(state)) => Some(html_view::view(
+                    id,
+                    state,
+                    html.remote_allowed.contains(&id),
+                )),
+                (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
+                _ => None,
+            };
+            let content: Element<'a, Message> = match rendered {
+                Some(element) => element,
+                None => {
+                    let mut simple = widget::column::with_capacity(2).spacing(spacing.space_s);
+                    if body.html.is_some() {
+                        simple = simple.push(
+                            widget::row::with_capacity(2)
+                                .push(widget::space::horizontal())
+                                .push(
+                                    widget::button::text(fl!("original-view"))
+                                        .on_press(Message::ToggleSimpleView(id)),
+                                ),
+                        );
+                    }
+                    simple.push(super::document_view::view(blocks)).into()
+                }
+            };
             let mut col = widget::column::with_capacity(3)
                 .spacing(spacing.space_m)
-                .push(super::document_view::view(blocks));
+                .push(content);
             if !body.attachments.is_empty() {
                 col = col.push(widget::text::heading(fl!("attachments")));
                 for a in &body.attachments {

@@ -20,9 +20,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 pub fn init() -> Option<PathBuf> {
     let default = if std::env::var_os("COSMIC_MAIL_DEBUG").is_some_and(|v| v != "0") {
-        "warn,cosmic_mail=debug,mail_core=debug"
+        "warn,cosmic_mail=debug,mail_core=debug,mail_render=debug"
     } else {
-        "warn,cosmic_mail=info,mail_core=info"
+        "warn,cosmic_mail=info,mail_core=info,mail_render=info"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
 

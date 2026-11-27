@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Renders email HTML and CSS to pixels with Blitz, a Rust HTML/CSS engine:
+//! no WebView, no JavaScript.
+//!
+//! Networking is off unless asked for: the document's loader serves `data:`
+//! URLs (inline images) and refuses everything else, so remote images,
+//! style sheets and fonts — and the tracking pixels among them — are never
+//! requested. With `allow_remote`, `http(s)` images are fetched with limits
+//! on count, size and time.
+//!
+//! Blitz documents cannot move between threads, so one renderer thread owns
+//! them; [`Renderer`] talks to it over a channel.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::{BaseDocument, DocumentConfig};
+use blitz_html::HtmlDocument;
+use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
+use blitz_traits::shell::{ColorScheme, Viewport};
+use tokio::sync::oneshot;
+
+/// Pages taller than this (in CSS pixels) are cut off.
+const MAX_HEIGHT: f32 = 16_000.0;
+/// Documents kept for link lookups.
+const KEEP_DOCUMENTS: usize = 6;
+/// Remote image limits.
+const MAX_REMOTE: usize = 60;
+const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
+const REMOTE_WAIT: Duration = Duration::from_secs(10);
+
+/// Light background and safe defaults under the email's own styles.
+const BASE_STYLE: &str = "<style>html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:anywhere}</style>";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// Layout width in CSS pixels.
+    pub width: u32,
+    /// Display scale (physical pixels per CSS pixel).
+    pub scale: f32,
+    pub allow_remote: bool,
+}
+
+/// A rendered email as RGBA pixels.
+#[derive(Clone)]
+pub struct Page {
+    pub key: u64,
+    pub options: Options,
+    /// Physical size of `pixels`.
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Vec<u8>>,
+    /// Remote resources that were not loaded.
+    pub blocked: usize,
+    /// The page was taller than the limit and was cut off.
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("key", &self.key)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("blocked", &self.blocked)
+            .finish()
+    }
+}
+
+enum Job {
+    Render {
+        key: u64,
+        html: String,
+        options: Options,
+        reply: oneshot::Sender<Result<Page, String>>,
+    },
+    LinkAt {
+        key: u64,
+        x: f32,
+        y: f32,
+        reply: oneshot::Sender<Option<String>>,
+    },
+}
+
+/// Handle to the renderer thread. Cheap to clone.
+#[derive(Clone)]
+pub struct Renderer {
+    jobs: std::sync::mpsc::Sender<Job>,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        let (jobs, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("mail-render".into())
+            .spawn(move || run(rx))
+            .expect("renderer thread starts");
+        Self { jobs }
+    }
+
+    /// Lays out and paints `html`. `key` identifies the message for later
+    /// [`Self::link_at`] calls.
+    pub async fn render(&self, key: u64, html: String, options: Options) -> Result<Page, String> {
+        let (reply, rx) = oneshot::channel();
+        self.jobs
+            .send(Job::Render {
+                key,
+                html,
+                options,
+                reply,
+            })
+            .map_err(|_| "renderer stopped".to_string())?;
+        rx.await.map_err(|_| "renderer stopped".to_string())?
+    }
+
+    /// The link under CSS-pixel position (x, y) of a rendered page.
+    pub async fn link_at(&self, key: u64, x: f32, y: f32) -> Option<String> {
+        let (reply, rx) = oneshot::channel();
+        self.jobs.send(Job::LinkAt { key, x, y, reply }).ok()?;
+        rx.await.ok()?
+    }
+}
+
+fn run(rx: std::sync::mpsc::Receiver<Job>) {
+    // Remote fetches run here; documents stay on this thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("fetch runtime");
+    let mut documents: VecDeque<(u64, BaseDocument)> = VecDeque::new();
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Render {
+                key,
+                html,
+                options,
+                reply,
+            } => {
+                let started = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    render(&html, options, runtime.handle())
+                }))
+                .map_err(|_| "the renderer crashed on this message".to_string());
+                let result = match result {
+                    Ok((doc, mut page)) => {
+                        page.key = key;
+                        documents.retain(|(k, _)| *k != key);
+                        documents.push_back((key, doc));
+                        while documents.len() > KEEP_DOCUMENTS {
+                            documents.pop_front();
+                        }
+                        tracing::debug!(
+                            width = page.width,
+                            height = page.height,
+                            blocked = page.blocked,
+                            ms = started.elapsed().as_millis() as u64,
+                            "rendered email"
+                        );
+                        Ok(page)
+                    }
+                    Err(e) => {
+                        tracing::warn!("render failed: {e}");
+                        Err(e)
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            Job::LinkAt { key, x, y, reply } => {
+                let link = documents
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, doc)| link_at(doc, x, y));
+                let _ = reply.send(link);
+            }
+        }
+    }
+}
+
+fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (BaseDocument, Page) {
+    let scale = options.scale.max(0.5);
+    let width = options.width.max(200);
+    let physical_width = (width as f32 * scale).round() as u32;
+
+    let loader = Arc::new(Loader {
+        allow_remote: options.allow_remote,
+        runtime: runtime.clone(),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        started: AtomicUsize::new(0),
+        blocked: AtomicUsize::new(0),
+    });
+    let config = DocumentConfig {
+        viewport: Some(Viewport::new(
+            physical_width,
+            (800.0 * scale) as u32,
+            scale,
+            ColorScheme::Light,
+        )),
+        net_provider: Some(loader.clone()),
+        ..Default::default()
+    };
+    let source = format!("{BASE_STYLE}{html}");
+    let mut doc = HtmlDocument::from_html(&source, config).into_inner();
+    doc.resolve(0.0);
+
+    // Let allowed downloads arrive before painting.
+    if options.allow_remote {
+        let deadline = Instant::now() + REMOTE_WAIT;
+        while loader.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+            doc.handle_messages();
+        }
+    }
+    doc.handle_messages();
+    doc.resolve(0.0);
+
+    // Size the viewport to the content so the whole message is painted.
+    let layout = doc.root_element().final_layout();
+    let content = layout.size.height.max(layout.scroll_height());
+    let truncated = content > MAX_HEIGHT;
+    let css_height = content.clamp(50.0, MAX_HEIGHT);
+    let physical_height = (css_height * scale).ceil() as u32;
+    doc.set_viewport(Viewport::new(
+        physical_width,
+        physical_height,
+        scale,
+        ColorScheme::Light,
+    ));
+    doc.resolve(0.0);
+
+    let pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+        |scene| {
+            blitz_paint::paint_scene(
+                scene,
+                &mut doc,
+                scale as f64,
+                physical_width,
+                physical_height,
+                0,
+                0,
+            )
+        },
+        physical_width,
+        physical_height,
+    );
+    let page = Page {
+        key: 0,
+        options,
+        width: physical_width,
+        height: physical_height,
+        pixels: Arc::new(pixels),
+        blocked: loader.blocked.load(Ordering::SeqCst),
+        truncated,
+    };
+    (doc, page)
+}
+
+/// The `href` of the link at CSS position (x, y), if any.
+fn link_at(doc: &BaseDocument, x: f32, y: f32) -> Option<String> {
+    let hit = doc.hit(x, y)?;
+    let mut node = doc.get_node(hit.node_id);
+    while let Some(n) = node {
+        if let Some(el) = n.element_data()
+            && AsRef::<str>::as_ref(&el.name.local) == "a"
+            && let Some(href) = el.attr(blitz_dom::local_name!("href"))
+        {
+            let href = href.trim();
+            let lower = href.to_ascii_lowercase();
+            if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("mailto:")
+            {
+                return Some(href.to_owned());
+            }
+            return None;
+        }
+        node = n.parent.and_then(|p| doc.get_node(p));
+    }
+    None
+}
+
+/// The document's only way to the outside world.
+struct Loader {
+    allow_remote: bool,
+    runtime: tokio::runtime::Handle,
+    in_flight: Arc<AtomicUsize>,
+    started: AtomicUsize,
+    blocked: AtomicUsize,
+}
+
+impl NetProvider for Loader {
+    fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+        let url = request.url.clone();
+        match url.scheme() {
+            "data" => match data_url::DataUrl::process(url.as_str())
+                .ok()
+                .and_then(|d| d.decode_to_vec().ok())
+            {
+                Some((bytes, _)) => handler.bytes(url.to_string(), Bytes::from(bytes)),
+                None => handler.error(url.to_string(), "bad data URL".into()),
+            },
+            "http" | "https"
+                if self.allow_remote
+                    && self.started.fetch_add(1, Ordering::SeqCst) < MAX_REMOTE =>
+            {
+                let Some(client) = mail_core::http::client() else {
+                    handler.error(url.to_string(), "no HTTPS client".into());
+                    return;
+                };
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                let in_flight = self.in_flight.clone();
+                self.runtime.spawn(async move {
+                    match fetch_limited(&client, url.as_str()).await {
+                        Ok(bytes) => handler.bytes(url.to_string(), bytes),
+                        Err(e) => handler.error(url.to_string(), e),
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            _ => {
+                self.blocked.fetch_add(1, Ordering::SeqCst);
+                handler.error(url.to_string(), "blocked".into());
+            }
+        }
+    }
+}
+
+async fn fetch_limited(client: &reqwest::Client, url: &str) -> Result<Bytes, String> {
+    let mut response = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(response.status().to_string());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_REMOTE_BYTES {
+            return Err("too large".into());
+        }
+    }
+    Ok(Bytes::from(body))
+}
+
+/// Replaces `cid:` references with `data:` URLs for the message's inline
+/// images, so they show without any network access.
+pub fn inline_cid_images(html: &str, images: &[(String, String, Vec<u8>)]) -> String {
+    use base64::Engine;
+    let mut out = html.to_owned();
+    for (content_id, mime, data) in images {
+        let id = content_id.trim().trim_matches(['<', '>']);
+        if id.is_empty() {
+            continue;
+        }
+        let url = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(data)
+        );
+        out = out.replace(&format!("cid:{id}"), &url);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(allow_remote: bool) -> Options {
+        Options {
+            width: 400,
+            scale: 1.0,
+            allow_remote,
+        }
+    }
+
+    fn pixel(page: &Page, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * page.width + x) * 4) as usize;
+        page.pixels[i..i + 4].try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn renders_css_and_finds_links() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0">
+            <div style="background:#ff0000;height:100px">x</div>
+            <a href="https://example.org/a" style="display:block;height:50px;background:#0000ff">link</a>
+            <div style="height:500px"></div></body>"#;
+        let page = renderer.render(7, html.into(), opts(false)).await.unwrap();
+        assert_eq!(page.width, 400);
+        assert!(
+            page.height >= 650,
+            "whole page is painted, got {}",
+            page.height
+        );
+        let red = pixel(&page, 200, 50);
+        assert!(
+            red[0] > 200 && red[1] < 50 && red[2] < 50,
+            "CSS background applied: {red:?}"
+        );
+        assert_eq!(
+            renderer.link_at(7, 200.0, 120.0).await.as_deref(),
+            Some("https://example.org/a")
+        );
+        assert_eq!(renderer.link_at(7, 200.0, 50.0).await, None);
+    }
+
+    #[tokio::test]
+    async fn remote_images_are_blocked_by_default() {
+        let renderer = Renderer::new();
+        let html = r#"<img src="https://tracker.invalid/pixel.gif" width="1" height="1">
+                      <img src="https://cdn.invalid/logo.png">"#;
+        let page = renderer.render(1, html.into(), opts(false)).await.unwrap();
+        assert_eq!(page.blocked, 2);
+    }
+
+    #[test]
+    fn inlines_cid_images() {
+        let html = r#"<img src="cid:logo@x">"#;
+        let out = inline_cid_images(
+            html,
+            &[("<logo@x>".into(), "image/png".into(), vec![1, 2, 3])],
+        );
+        assert_eq!(out, r#"<img src="data:image/png;base64,AQID">"#);
+    }
+}
