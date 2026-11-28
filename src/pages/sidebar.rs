@@ -32,6 +32,8 @@ pub struct SidebarData<'a> {
     pub collapsed: &'a HashSet<AccountId>,
     pub filter: &'a str,
     pub account_menu: Option<AccountId>,
+    /// Current sidebar width, to shorten long names to fit.
+    pub width: f32,
 }
 
 const COMBINED: [FolderRole; 6] = [
@@ -116,6 +118,7 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
             account,
             collapsed,
             d.account_menu == Some(account.id),
+            d.width,
         ));
         if d.account_menu == Some(account.id) {
             list = list
@@ -208,7 +211,15 @@ fn section_title<'a>(title: String, action: Option<Element<'a, Message>>) -> Ele
     row.into()
 }
 
-fn account_row<'a>(account: &'a Account, collapsed: bool, menu_open: bool) -> Element<'a, Message> {
+fn account_row<'a>(
+    account: &'a Account,
+    collapsed: bool,
+    menu_open: bool,
+    width: f32,
+) -> Element<'a, Message> {
+    // Room left for the text beside the chevron, avatar and menu button,
+    // in characters of caption text (about 6.5 px each).
+    let fits = ((width - 120.0) / 6.5).max(10.0) as usize;
     let spacing = cosmic::theme::spacing();
     let [r, g, b] = account.color;
     let initials: String = account
@@ -240,15 +251,20 @@ fn account_row<'a>(account: &'a Account, collapsed: bool, menu_open: bool) -> El
     }));
     let names = widget::column::with_capacity(2)
         .push(
-            widget::text::heading(ellipsize(&account.config.name, 20))
+            widget::text::heading(ellipsize(&account.config.name, fits * 5 / 6))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .push(
-            widget::text::caption(ellipsize(&account.config.email, 24))
+            widget::text::caption(shorten_email(&account.config.email, fits))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .width(Length::Fill)
         .clip(true);
+    let names = widget::tooltip(
+        names,
+        widget::text::body(account.config.email.as_str()),
+        widget::tooltip::Position::Bottom,
+    );
     let chevron = icon::from_name(if collapsed {
         "pan-end-symbolic"
     } else {
@@ -440,4 +456,51 @@ fn ellipsize(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// Shortens an address in the middle of its local part, keeping the
+/// domain readable: `grace.ho…@example-co.org`.
+fn shorten_email(email: &str, max: usize) -> String {
+    if email.chars().count() <= max {
+        return email.to_owned();
+    }
+    let Some((local, domain)) = email.rsplit_once('@') else {
+        return ellipsize(email, max);
+    };
+    let domain_len = domain.chars().count() + 1;
+    if domain_len + 4 > max {
+        return ellipsize(email, max);
+    }
+    let keep = max - domain_len - 1;
+    let start: String = local.chars().take(keep).collect();
+    format!("{start}…@{domain}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_email;
+
+    #[test]
+    fn shortens_addresses_keeping_the_domain() {
+        assert_eq!(
+            shorten_email("grace.hopper1@example-co.org", 40),
+            "grace.hopper1@example-co.org"
+        );
+        assert_eq!(
+            shorten_email("grace.hopper1@example-co.org", 24),
+            "grace.ho…@example-co.org"
+        );
+        assert_eq!(
+            shorten_email("grace.hopper1@example-co.org", 24)
+                .chars()
+                .count(),
+            24
+        );
+        assert_eq!(
+            shorten_email("a@very-long-domain-name.example.org", 12)
+                .chars()
+                .count(),
+            12
+        );
+    }
 }

@@ -579,6 +579,7 @@ impl cosmic::Application for App {
                 collapsed: &self.collapsed,
                 filter: &self.folder_filter,
                 account_menu: self.account_menu,
+                width: self.settings.sidebar_width,
             })
         };
 
