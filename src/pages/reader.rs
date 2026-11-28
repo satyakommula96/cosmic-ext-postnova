@@ -456,14 +456,22 @@ fn chat_bubble<'a>(
             } else {
                 fresh
             };
-            if fresh.chars().count() > 1500 {
-                fresh.chars().take(1500).collect::<String>() + "…"
+            // Long messages (build reports) are cut; "Show original" has all.
+            if fresh.chars().count() > 600 {
+                fresh.chars().take(600).collect::<String>() + "…"
             } else {
                 fresh
             }
         }
         Some(BodyState::Loading) | None => m.preview.clone(),
         Some(BodyState::Failed(_)) => m.preview.clone(),
+    };
+    let text = if !text.trim().is_empty() {
+        text
+    } else if matches!(body, Some(BodyState::Loading) | None) {
+        fl!("loading")
+    } else {
+        String::new()
     };
     let time = m
         .date
@@ -479,14 +487,15 @@ fn chat_bubble<'a>(
         widget::row::with_capacity(2)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
-            .push(widget::text::caption(time))
+            .push(widget::text::caption(time).wrapping(cosmic::iced::widget::text::Wrapping::None))
             .push(widget::space::horizontal())
             .push(widget::button::link(fl!("show-original")).on_press(Message::ToggleExpand(m.id))),
     );
 
     let bubble = widget::container(inner)
         .padding([spacing.space_xs, spacing.space_s])
-        .max_width(560.0)
+        .width(Length::FillPortion(5))
+        .max_width(640.0)
         .class(cosmic::theme::Container::custom(
             move |theme: &cosmic::Theme| {
                 let cosmic = theme.cosmic();
@@ -513,13 +522,15 @@ fn chat_bubble<'a>(
     let mut row = widget::row::with_capacity(3)
         .spacing(spacing.space_xs)
         .align_y(Alignment::End);
+    // The bubble takes most of the row; the gap shows whose message it is.
+    let gap = widget::Space::new().width(Length::FillPortion(1));
     if mine {
-        row = row.push(widget::space::horizontal()).push(bubble);
+        row = row.push(gap).push(bubble);
     } else {
         row = row
             .push(super::message_list::avatar(m.from.display(), &m.from.email))
             .push(bubble)
-            .push(widget::space::horizontal());
+            .push(gap);
     }
     row.width(Length::Fill).into()
 }

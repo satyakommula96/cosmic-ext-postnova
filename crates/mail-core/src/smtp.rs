@@ -13,6 +13,33 @@ use crate::models::{Address, Outgoing};
 
 /// Builds the RFC 5322 message for `out`, sent from `account`.
 pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
+    headers(account, out)?
+        .header(ContentType::TEXT_PLAIN)
+        .body(out.text.clone())
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
+/// A draft: like [`build`], but recipients are optional and the
+/// Message-ID is `draft_id`, so a later save can find and replace it.
+pub fn build_draft(account: &AccountConfig, out: &Outgoing, draft_id: &str) -> Result<Message> {
+    let me: lettre::Address = account
+        .email
+        .parse()
+        .map_err(|e| Error::Message(format!("{}: {e}", account.email)))?;
+    let envelope = lettre::address::Envelope::new(Some(me.clone()), vec![me])
+        .map_err(|e| Error::Message(e.to_string()))?;
+    headers(account, out)?
+        .message_id(Some(format!(
+            "<{}>",
+            draft_id.trim().trim_matches(['<', '>'])
+        )))
+        .envelope(envelope)
+        .header(ContentType::TEXT_PLAIN)
+        .body(out.text.clone())
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
+fn headers(account: &AccountConfig, out: &Outgoing) -> Result<lettre::message::MessageBuilder> {
     let mut builder = Message::builder()
         .from(mailbox(&Address {
             name: Some(account.name.clone()),
@@ -41,10 +68,7 @@ pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
     if !chain.is_empty() {
         builder = builder.references(chain.join(" "));
     }
-    builder
-        .header(ContentType::TEXT_PLAIN)
-        .body(out.text.clone())
-        .map_err(|e| Error::Message(e.to_string()))
+    Ok(builder)
 }
 
 pub async fn send(
@@ -124,6 +148,28 @@ mod tests {
         assert!(raw.contains("In-Reply-To: <abc@example.org>"));
         assert!(raw.contains("References: <root@example.org> <abc@example.org>"));
         assert!(raw.contains("Thanks!"));
+    }
+
+    #[test]
+    fn drafts_need_no_recipients_and_keep_their_id() {
+        let account = guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            subject: "Unfinished".into(),
+            text: "Half a thought".into(),
+            ..Default::default()
+        };
+        assert!(
+            build(&account, &out).is_err(),
+            "a real message needs a recipient"
+        );
+        let raw = String::from_utf8(
+            build_draft(&account, &out, "d1@example.org")
+                .unwrap()
+                .formatted(),
+        )
+        .unwrap();
+        assert!(raw.contains("Message-ID: <d1@example.org>"));
+        assert!(raw.contains("Half a thought"));
     }
 
     #[test]

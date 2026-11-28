@@ -23,6 +23,7 @@ pub enum Msg {
     Edit(text_editor::Action),
     Send,
     Discard,
+    SaveDraft,
 }
 
 /// One header line of the composer: label, borderless input, extras.
@@ -72,6 +73,13 @@ pub struct Composer {
     references: Vec<String>,
     pub sending: bool,
     pub error: Option<String>,
+    /// Message-ID of this message's draft; stable so saving replaces it.
+    pub draft_id: String,
+    /// When the draft was last saved to the server.
+    pub saved_at: Option<chrono::DateTime<chrono::Local>>,
+    /// Edited since the last save.
+    pub dirty: bool,
+    pub saving: bool,
 }
 
 impl Composer {
@@ -98,11 +106,71 @@ impl Composer {
             references: draft.references,
             sending: false,
             error: None,
+            draft_id: new_draft_id(
+                accounts
+                    .get(account)
+                    .map(|a| a.config.email.as_str())
+                    .unwrap_or("localhost"),
+            ),
+            saved_at: None,
+            dirty: false,
+            saving: false,
         }
+    }
+
+    /// Reopens a saved draft: saving again replaces it.
+    pub fn from_saved(
+        accounts: &[Account],
+        from: AccountId,
+        draft: Draft,
+        draft_id: String,
+    ) -> Self {
+        let mut composer = Self::new(fl!("edit-draft"), accounts, Some(from), draft);
+        composer.draft_id = draft_id;
+        composer.saved_at = Some(chrono::Local::now());
+        composer
+    }
+
+    /// The draft as it stands, for saving (recipients may be missing).
+    pub fn draft(&self) -> Result<(AccountId, Outgoing), String> {
+        let field = |label: String, value: &str| {
+            compose::parse_addresses(value)
+                .map_err(|bad| fl!("error-address", field = label, value = bad))
+        };
+        let account = *self
+            .account_ids
+            .get(self.account)
+            .ok_or_else(|| fl!("error-no-account"))?;
+        Ok((
+            account,
+            Outgoing {
+                to: field(fl!("to"), &self.to)?,
+                cc: field(fl!("cc"), &self.cc)?,
+                bcc: field(fl!("bcc"), &self.bcc)?,
+                subject: self.subject.trim().to_owned(),
+                text: self.body.text(),
+                in_reply_to: self.in_reply_to.clone(),
+                references: self.references.clone(),
+                draft_id: None,
+            },
+        ))
+    }
+
+    /// The account the message goes out from.
+    pub fn account_id(&self) -> Option<AccountId> {
+        self.account_ids.get(self.account).copied()
     }
 
     pub fn update(&mut self, msg: Msg) {
         self.error = None;
+        let edits = match &msg {
+            Msg::Edit(action) => action.is_edit(),
+            Msg::Account(_) | Msg::To(_) | Msg::Cc(_) | Msg::Bcc(_) | Msg::Subject(_) => true,
+            _ => false,
+        };
+        if edits {
+            self.dirty = true;
+        }
         match msg {
             Msg::Account(i) => self.account = i,
             Msg::To(v) => self.to = v,
@@ -112,7 +180,7 @@ impl Composer {
             Msg::Subject(v) => self.subject = v,
             Msg::Edit(action) => self.body.perform(action),
             // Handled by the app.
-            Msg::Send | Msg::Discard => {}
+            Msg::Send | Msg::Discard | Msg::SaveDraft => {}
         }
     }
 
@@ -149,6 +217,7 @@ impl Composer {
                 text: self.body.text(),
                 in_reply_to: self.in_reply_to.clone(),
                 references: self.references.clone(),
+                draft_id: self.saved_at.is_some().then(|| self.draft_id.clone()),
             },
         ))
     }
@@ -235,6 +304,20 @@ impl Composer {
             .align_y(Alignment::Center)
             .padding([spacing.space_s, spacing.space_m])
             .push(send)
+            .push(
+                widget::button::standard(if self.saving {
+                    fl!("saving")
+                } else {
+                    fl!("save-draft")
+                })
+                .leading_icon(icon::from_name("document-save-symbolic"))
+                .on_press_maybe((!self.saving).then_some(Msg::SaveDraft)),
+            )
+            .push(widget::text::caption(match (self.saved_at, self.dirty) {
+                (Some(at), false) => fl!("draft-saved-at", time = at.format("%H:%M").to_string()),
+                (Some(_), true) => fl!("draft-unsaved"),
+                _ => String::new(),
+            }))
             .push(widget::space::horizontal())
             .push(
                 widget::button::icon(icon::from_name("user-trash-symbolic"))
@@ -253,4 +336,17 @@ impl Composer {
         .height(Length::Fill)
         .into()
     }
+}
+
+/// A Message-ID for a new draft, on the sender's domain.
+fn new_draft_id(email: &str) -> String {
+    let domain = email
+        .rsplit_once('@')
+        .map(|(_, d)| d)
+        .unwrap_or("localhost");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}.{:x}.draft@{domain}", std::process::id())
 }

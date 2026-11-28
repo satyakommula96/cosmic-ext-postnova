@@ -143,4 +143,6 @@ pub struct Outgoing {
     pub in_reply_to: Option<String>,
     /// Earlier Message-IDs of the conversation, oldest first.
     pub references: Vec<String>,
+    /// Message-ID of a saved draft of this message, removed once it is sent.
+    pub draft_id: Option<String>,
 }

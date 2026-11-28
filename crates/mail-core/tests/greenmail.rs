@@ -196,3 +196,48 @@ async fn idle_pushes_new_mail() {
     service.unwatch(account.id);
     assert!(arrived.is_ok(), "new mail was not pushed within 20 s");
 }
+
+#[tokio::test]
+#[ignore = "needs a GreenMail server"]
+async fn drafts_save_replace_and_delete() {
+    let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
+    let account = service
+        .add_account(config(), "secret".into())
+        .await
+        .unwrap();
+    service.sync_account(account.id).await.unwrap();
+    let Some(drafts) = service
+        .folders(account.id)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.role == Some(FolderRole::Drafts))
+    else {
+        eprintln!("server has no Drafts folder; skipping");
+        return;
+    };
+    let id = format!("draft-{}@localhost", std::process::id());
+    let mut out = Outgoing {
+        subject: "First".into(),
+        text: "one".into(),
+        ..Default::default()
+    };
+    service.save_draft(account.id, &out, &id).await.unwrap();
+    out.subject = "Second".into();
+    service.save_draft(account.id, &out, &id).await.unwrap();
+    let saved: Vec<_> = service
+        .messages(drafts.id, 50)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.message_id.as_deref() == Some(id.as_str()))
+        .collect();
+    assert_eq!(saved.len(), 1, "saving again replaces the draft");
+    assert_eq!(saved[0].subject, "Second");
+    service.delete_draft(account.id, &id).await.unwrap();
+    assert!(
+        service
+            .messages(drafts.id, 50)
+            .unwrap()
+            .iter()
+            .all(|m| m.message_id.as_deref() != Some(id.as_str()))
+    );
+}

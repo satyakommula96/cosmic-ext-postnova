@@ -146,3 +146,9 @@ trusted-senders = { $count ->
    *[other] { $count } senders and domains load images automatically
 }
 forget-all = Forget all
+save-draft = Save draft
+saving = Saving…
+draft-saved = Draft saved
+draft-saved-at = Saved { $time }
+draft-unsaved = Unsaved changes
+edit-draft = Edit draft

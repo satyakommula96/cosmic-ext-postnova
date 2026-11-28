@@ -921,6 +921,65 @@ impl MailService {
         Ok((account, folder, message.uid))
     }
 
+    /// Saves a draft to the account's Drafts folder, replacing the previous
+    /// save with the same `draft_id`.
+    pub async fn save_draft(
+        &self,
+        account: AccountId,
+        out: &Outgoing,
+        draft_id: &str,
+    ) -> Result<()> {
+        let account = self.db.lock().unwrap().account(account)?;
+        let drafts = self
+            .db
+            .lock()
+            .unwrap()
+            .folder_by_role(account.id, FolderRole::Drafts)?
+            .ok_or(Error::NotFound("Drafts folder"))?;
+        let message = smtp::build_draft(&account.config, out, draft_id)?;
+        let mut session = self.session(&account).await?;
+        let result = async {
+            imap::delete_by_message_id(&mut session, &drafts.path, draft_id).await?;
+            imap::append_flagged(
+                &mut session,
+                &drafts.path,
+                "(\\Draft \\Seen)",
+                &message.formatted(),
+            )
+            .await?;
+            imap::sync_folder(&mut session, &self.db, &drafts).await
+        }
+        .await;
+        self.release(account.id, session, &result);
+        result?;
+        tracing::debug!(account = account.id, "draft saved");
+        self.emit(Event::MailboxChanged(account.id));
+        Ok(())
+    }
+
+    /// Removes a saved draft.
+    pub async fn delete_draft(&self, account: AccountId, draft_id: &str) -> Result<()> {
+        let account = self.db.lock().unwrap().account(account)?;
+        let Some(drafts) = self
+            .db
+            .lock()
+            .unwrap()
+            .folder_by_role(account.id, FolderRole::Drafts)?
+        else {
+            return Ok(());
+        };
+        let mut session = self.session(&account).await?;
+        let result = async {
+            imap::delete_by_message_id(&mut session, &drafts.path, draft_id).await?;
+            imap::sync_folder(&mut session, &self.db, &drafts).await
+        }
+        .await;
+        self.release(account.id, session, &result);
+        result?;
+        self.emit(Event::MailboxChanged(account.id));
+        Ok(())
+    }
+
     /// Sends a message and files a copy in the Sent folder.
     pub async fn send(&self, account: AccountId, out: Outgoing) -> Result<()> {
         let account = self.db.lock().unwrap().account(account)?;
@@ -932,6 +991,11 @@ impl MailService {
             "sending message"
         );
         smtp::send(&account.config, &credential, &message).await?;
+        if let Some(draft) = &out.draft_id
+            && let Err(e) = self.delete_draft(account.id, draft).await
+        {
+            tracing::warn!("sent, but the draft was not removed: {e}");
+        }
 
         // Gmail files sent mail itself; elsewhere the client must.
         if account.config.smtp.host.ends_with("gmail.com") {

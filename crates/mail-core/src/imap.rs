@@ -509,9 +509,48 @@ pub async fn store_flag(
 
 /// Saves a sent message into a folder.
 pub async fn append(session: &mut Session, folder: &str, raw: &[u8]) -> Result<()> {
-    session.append(folder, Some("(\\Seen)"), None, raw).await?;
+    append_flagged(session, folder, "(\\Seen)", raw).await
+}
+
+/// Saves a message into a folder with the given flags, e.g. `(\Draft \Seen)`.
+pub async fn append_flagged(
+    session: &mut Session,
+    folder: &str,
+    flags: &str,
+    raw: &[u8],
+) -> Result<()> {
+    session.append(folder, Some(flags), None, raw).await?;
     drain(session);
     Ok(())
+}
+
+/// Permanently removes messages with this Message-ID from a folder.
+/// Returns how many were removed.
+pub async fn delete_by_message_id(
+    session: &mut Session,
+    folder: &str,
+    message_id: &str,
+) -> Result<usize> {
+    let id = message_id
+        .trim()
+        .trim_matches(['<', '>'])
+        .replace(['"', '\\'], "");
+    if id.is_empty() {
+        return Ok(0);
+    }
+    session.select(folder).await?;
+    let uids: Vec<u32> = session
+        .uid_search(format!("HEADER Message-ID \"{id}\""))
+        .await?
+        .into_iter()
+        .collect();
+    drain(session);
+    if uids.is_empty() {
+        return Ok(0);
+    }
+    expunge_uids(session, &uid_set(&uids)).await?;
+    drain(session);
+    Ok(uids.len())
 }
 
 fn header_from_fetch(f: &async_imap::types::Fetch) -> Option<NewMessage> {

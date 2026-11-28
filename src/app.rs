@@ -28,6 +28,8 @@ const LIST_LIMIT: usize = 500;
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Drafts save this long after typing stops.
+const AUTOSAVE_AFTER: Duration = Duration::from_secs(10);
 const SEARCH_LIMIT: usize = 300;
 /// Bodies loaded when a conversation opens (newest first).
 const CONVERSATION_PRELOAD: usize = 25;
@@ -144,6 +146,10 @@ pub enum Message {
     SettleWidth(u64),
     SetCompactList(bool),
     SetChatView(bool),
+    DraftSaved(Result<(), String>, bool),
+    /// Autosave timer for edit generation `u64`.
+    AutoSave(u64),
+    EditDraft(MessageSummary, Result<MessageBody, String>),
     ToggleFilters,
     /// Always load remote images from this sender (or domain when `true`).
     TrustImages(String, bool),
@@ -203,6 +209,8 @@ pub struct App {
     reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
     list_filter: ListFilter,
     show_filters: bool,
+    /// Bumped on each composer edit; autosave waits for a quiet moment.
+    compose_gen: u64,
 }
 
 impl cosmic::Application for App {
@@ -266,6 +274,7 @@ impl cosmic::Application for App {
             reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             list_filter: ListFilter::All,
             show_filters: false,
+            compose_gen: 0,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -710,7 +719,82 @@ impl App {
             }
             Message::Refresh => return self.sync_all(),
             Message::Compose(kind) => self.open_composer(kind),
-            Message::Composer(composer::Msg::Discard) => self.composer = None,
+            Message::Composer(composer::Msg::Discard) => {
+                // A discarded message's saved draft goes too.
+                let Some(composer) = self.composer.take() else {
+                    return Task::none();
+                };
+                if let (Some(_), Some(account), Ok(service)) = (
+                    composer.saved_at,
+                    composer.account_id(),
+                    self.service.clone(),
+                ) {
+                    let id = composer.draft_id.clone();
+                    return cosmic::task::future(async move {
+                        Message::Done(
+                            service
+                                .delete_draft(account, &id)
+                                .await
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Message::Composer(composer::Msg::SaveDraft) => return self.save_draft(true),
+            Message::AutoSave(generation) => {
+                if generation == self.compose_gen
+                    && self
+                        .composer
+                        .as_ref()
+                        .is_some_and(|c| c.dirty && !c.saving && !c.sending && !c.is_blank())
+                {
+                    return self.save_draft(false);
+                }
+            }
+            Message::DraftSaved(result, manual) => {
+                let Some(composer) = &mut self.composer else {
+                    return Task::none();
+                };
+                composer.saving = false;
+                match result {
+                    Ok(()) => {
+                        composer.saved_at = Some(chrono::Local::now());
+                        if manual {
+                            return self
+                                .toasts
+                                .push(widget::toaster::Toast::new(fl!("draft-saved")))
+                                .map(cosmic::Action::App);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("saving draft failed: {e}");
+                        composer.dirty = true;
+                        if manual {
+                            composer.error = Some(e);
+                        }
+                    }
+                }
+            }
+            Message::EditDraft(summary, result) => match result {
+                Ok(body) => {
+                    let draft = mail_core::compose::Draft {
+                        to: summary.to.clone(),
+                        cc: summary.cc.clone(),
+                        subject: summary.subject.clone(),
+                        body: body.text,
+                        in_reply_to: None,
+                        references: vec![],
+                    };
+                    let id = summary.message_id.clone().unwrap_or_default();
+                    self.composer = Some(Composer::from_saved(
+                        &self.accounts,
+                        summary.account_id,
+                        draft,
+                        id,
+                    ));
+                }
+                Err(e) => self.notice = Some(e),
+            },
             Message::Composer(composer::Msg::Send) => {
                 let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone())
                 else {
@@ -730,6 +814,15 @@ impl App {
             Message::Composer(msg) => {
                 if let Some(composer) = &mut self.composer {
                     composer.update(msg);
+                    if composer.dirty {
+                        // Save once typing pauses.
+                        self.compose_gen += 1;
+                        let generation = self.compose_gen;
+                        return cosmic::task::future(async move {
+                            tokio::time::sleep(AUTOSAVE_AFTER).await;
+                            Message::AutoSave(generation)
+                        });
+                    }
                 }
             }
             Message::Sent(result) => match result {
@@ -973,6 +1066,20 @@ impl App {
                 }
             }
             Message::Open(id) => {
+                // Drafts open in the composer.
+                let draft = self
+                    .messages
+                    .iter()
+                    .find(|m| {
+                        m.id == id && self.roles.get(&m.folder_id) == Some(&FolderRole::Drafts)
+                    })
+                    .cloned();
+                if let (Some(summary), Ok(service)) = (draft, self.service.clone()) {
+                    return cosmic::task::future(async move {
+                        let body = service.body(summary.id).await.map_err(|e| e.to_string());
+                        Message::EditDraft(summary, body)
+                    });
+                }
                 self.selected = Some(id);
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
@@ -1314,6 +1421,32 @@ impl App {
             Some(next) => cosmic::Application::update(self, Message::Open(next)),
             None => Task::none(),
         }
+    }
+
+    /// Saves the composer's draft to the server.
+    fn save_draft(&mut self, manual: bool) -> Task<Message> {
+        let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone()) else {
+            return Task::none();
+        };
+        let (account, outgoing) = match composer.draft() {
+            Ok(draft) => draft,
+            Err(e) => {
+                if manual {
+                    composer.error = Some(e);
+                }
+                return Task::none();
+            }
+        };
+        composer.saving = true;
+        composer.dirty = false;
+        let id = composer.draft_id.clone();
+        cosmic::task::future(async move {
+            let result = service
+                .save_draft(account, &outgoing, &id)
+                .await
+                .map_err(|e| e.to_string());
+            Message::DraftSaved(result, manual)
+        })
     }
 
     /// Opens the composer, prefilled for a reply or forward.
