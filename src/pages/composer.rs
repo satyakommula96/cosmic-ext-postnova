@@ -25,10 +25,13 @@ pub enum Msg {
     Discard,
 }
 
+/// One header line of the composer: label, borderless input, extras.
 fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, cosmic::Theme> {
+    let spacing = cosmic::theme::spacing();
     widget::row::with_capacity(3)
-        .spacing(cosmic::theme::spacing().space_s)
+        .spacing(spacing.space_s)
         .align_y(Alignment::Center)
+        .padding([spacing.space_xxs, spacing.space_m])
         .push(widget::text::body(name).width(Length::Fixed(64.0)))
         .push(input)
 }
@@ -36,8 +39,22 @@ fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, 
 fn input<'a>(placeholder: String, value: &'a str, msg: fn(String) -> Msg) -> Element<'a, Msg> {
     widget::text_input(placeholder, value)
         .on_input(msg)
+        .style(cosmic::theme::TextInput::Inline)
         .width(Length::Fill)
         .into()
+}
+
+/// The editor without a frame; the card around it is the frame.
+fn editor_style(theme: &cosmic::Theme, _status: text_editor::Status) -> text_editor::Style {
+    let cosmic = theme.cosmic();
+    let on: cosmic::iced::Color = cosmic.background(theme.transparent).component.on.into();
+    text_editor::Style {
+        background: cosmic::iced::Color::TRANSPARENT.into(),
+        border: cosmic::iced::Border::default(),
+        placeholder: cosmic::iced::Color { a: 0.55, ..on },
+        value: on,
+        selection: cosmic.accent.base.into(),
+    }
 }
 
 pub struct Composer {
@@ -138,6 +155,74 @@ impl Composer {
 
     pub fn view(&self) -> Element<'_, Msg> {
         let spacing = cosmic::theme::spacing();
+        let divider = || widget::divider::horizontal::light();
+
+        let header = widget::row::with_capacity(2)
+            .align_y(Alignment::Center)
+            .padding([
+                spacing.space_s,
+                spacing.space_s,
+                spacing.space_s,
+                spacing.space_m,
+            ])
+            .push(widget::text::heading(self.title.clone()).width(Length::Fill))
+            .push(
+                widget::button::icon(icon::from_name("window-close-symbolic"))
+                    .tooltip(fl!("discard"))
+                    .on_press(Msg::Discard),
+            );
+
+        let mut card = widget::column::with_capacity(12)
+            .push(header)
+            .push(divider());
+        if self.account_labels.len() > 1 {
+            card = card
+                .push(field_row(
+                    fl!("from"),
+                    widget::dropdown(&self.account_labels, Some(self.account), Msg::Account).into(),
+                ))
+                .push(divider());
+        }
+        let mut to_row = field_row(fl!("to"), input(fl!("recipients"), &self.to, Msg::To));
+        if !self.show_cc {
+            to_row = to_row.push(widget::button::text(fl!("cc-bcc")).on_press(Msg::ShowCc));
+        }
+        card = card.push(to_row).push(divider());
+        if self.show_cc {
+            card = card
+                .push(field_row(
+                    fl!("cc"),
+                    input(String::new(), &self.cc, Msg::Cc),
+                ))
+                .push(divider())
+                .push(field_row(
+                    fl!("bcc"),
+                    input(String::new(), &self.bcc, Msg::Bcc),
+                ))
+                .push(divider());
+        }
+        card = card
+            .push(field_row(
+                fl!("subject"),
+                input(String::new(), &self.subject, Msg::Subject),
+            ))
+            .push(divider())
+            .push(
+                text_editor(&self.body)
+                    .on_action(Msg::Edit)
+                    .placeholder(fl!("write-message"))
+                    .padding(spacing.space_m)
+                    .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
+                        editor_style,
+                    )))
+                    .height(Length::Fill),
+            );
+        if let Some(error) = &self.error {
+            card = card.push(
+                widget::container(widget::warning(error.as_str())).padding([0, spacing.space_m]),
+            );
+        }
+
         let send = if self.sending {
             widget::button::suggested(fl!("sending"))
         } else {
@@ -145,56 +230,27 @@ impl Composer {
                 .leading_icon(icon::from_name("mail-send-symbolic"))
                 .on_press(Msg::Send)
         };
-        let toolbar = widget::row::with_capacity(3)
+        let footer = widget::row::with_capacity(3)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
-            .push(widget::text::title4(self.title.clone()).width(Length::Fill))
-            .push(widget::button::standard(fl!("discard")).on_press(Msg::Discard))
-            .push(send);
+            .padding([spacing.space_s, spacing.space_m])
+            .push(send)
+            .push(widget::space::horizontal())
+            .push(
+                widget::button::icon(icon::from_name("user-trash-symbolic"))
+                    .tooltip(fl!("discard"))
+                    .on_press(Msg::Discard),
+            );
+        card = card.push(divider()).push(footer);
 
-        let mut fields = widget::column::with_capacity(6).spacing(spacing.space_xs);
-        if self.account_labels.len() > 1 {
-            fields = fields.push(field_row(
-                fl!("from"),
-                widget::dropdown(&self.account_labels, Some(self.account), Msg::Account).into(),
-            ));
-        }
-        let mut to_row = field_row(fl!("to"), input(fl!("recipients"), &self.to, Msg::To));
-        if !self.show_cc {
-            to_row = to_row.push(widget::button::text(fl!("cc-bcc")).on_press(Msg::ShowCc));
-        }
-        fields = fields.push(to_row);
-        if self.show_cc {
-            fields = fields
-                .push(field_row(
-                    fl!("cc"),
-                    input(String::new(), &self.cc, Msg::Cc),
-                ))
-                .push(field_row(
-                    fl!("bcc"),
-                    input(String::new(), &self.bcc, Msg::Bcc),
-                ));
-        }
-        fields = fields.push(field_row(
-            fl!("subject"),
-            input(String::new(), &self.subject, Msg::Subject),
-        ));
-
-        let editor = text_editor(&self.body)
-            .on_action(Msg::Edit)
-            .placeholder(fl!("write-message"))
-            .padding(spacing.space_s)
-            .height(Length::Fill);
-
-        let mut page = widget::column::with_capacity(5)
-            .spacing(spacing.space_s)
-            .padding(spacing.space_l)
-            .push(toolbar)
-            .push(fields)
-            .push(widget::divider::horizontal::default());
-        if let Some(error) = &self.error {
-            page = page.push(widget::warning(error.as_str()));
-        }
-        page.push(editor).height(Length::Fill).into()
+        widget::container(
+            widget::container(card.height(Length::Fill))
+                .class(cosmic::theme::Container::Card)
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .padding(spacing.space_m)
+        .height(Length::Fill)
+        .into()
     }
 }
