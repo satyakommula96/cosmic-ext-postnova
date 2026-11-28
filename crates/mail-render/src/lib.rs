@@ -26,6 +26,9 @@ use tokio::sync::oneshot;
 
 /// Pages taller than this (in CSS pixels) are cut off.
 const MAX_HEIGHT: f32 = 16_000.0;
+/// Emails wider than the pane are laid out at their own width, up to this,
+/// and shown scaled down.
+const MAX_WIDTH: f32 = 1_400.0;
 /// Documents kept for link lookups.
 const KEEP_DOCUMENTS: usize = 6;
 /// Remote image limits.
@@ -225,6 +228,22 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
     doc.handle_messages();
     doc.resolve(0.0);
 
+    // Fixed-width layouts (tables) wider than the pane: lay out at their
+    // natural width instead of clipping them.
+    let mut physical_width = physical_width;
+    let natural = natural_width(&doc);
+    if natural > width as f32 + 1.0 {
+        let wider = natural.min(MAX_WIDTH).ceil();
+        physical_width = (wider * scale).round() as u32;
+        doc.set_viewport(Viewport::new(
+            physical_width,
+            (800.0 * scale) as u32,
+            scale,
+            ColorScheme::Light,
+        ));
+        doc.resolve(0.0);
+    }
+
     // Size the viewport to the content so the whole message is painted.
     let layout = doc.root_element().final_layout();
     let content = layout.size.height.max(layout.scroll_height());
@@ -264,6 +283,16 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
         truncated,
     };
     (doc, page)
+}
+
+/// The right edge of the widest laid-out element, in CSS pixels.
+fn natural_width(doc: &BaseDocument) -> f32 {
+    doc.tree()
+        .iter()
+        .filter(|(_, node)| node.is_element())
+        .map(|(_, node)| node.absolute_position(0.0, 0.0).x + node.final_layout().size.width)
+        .filter(|w| w.is_finite())
+        .fold(0.0, f32::max)
 }
 
 /// The `href` of the link at CSS position (x, y), if any.
@@ -411,6 +440,16 @@ mod tests {
             Some("https://example.org/a")
         );
         assert_eq!(renderer.link_at(7, 200.0, 50.0).await, None);
+    }
+
+    #[tokio::test]
+    async fn wide_layouts_get_their_natural_width() {
+        let renderer = Renderer::new();
+        let html = r#"<table width="1000" style="width:1000px"><tr><td>wide</td></tr></table>"#;
+        let page = renderer.render(2, html.into(), opts(false)).await.unwrap();
+        assert!(page.width >= 1000, "laid out wider than the pane, got {}", page.width);
+        let narrow = renderer.render(3, "<p>short</p>".into(), opts(false)).await.unwrap();
+        assert_eq!(narrow.width, 400);
     }
 
     #[tokio::test]

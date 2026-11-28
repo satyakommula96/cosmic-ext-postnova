@@ -55,7 +55,19 @@ impl ReadyPage {
     }
 }
 
-pub fn view<'a>(id: MessageId, state: &'a PageState, remote_allowed: bool) -> Element<'a, Message> {
+impl ReadyPage {
+    /// Width the page is shown at: its own width, or narrower to fit.
+    pub fn display_width(&self, available: f32) -> f32 {
+        self.width.min(available.max(200.0))
+    }
+}
+
+pub fn view<'a>(
+    id: MessageId,
+    state: &'a PageState,
+    remote_allowed: bool,
+    available: f32,
+) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match state {
         PageState::Rendering(_) => widget::text::body(fl!("rendering")).into(),
@@ -84,12 +96,17 @@ pub fn view<'a>(id: MessageId, state: &'a PageState, remote_allowed: bool) -> El
             );
             column = column.push(bar);
 
-            let mut sheet = widget::column::with_capacity(page.tiles.len());
+            // Never wider than the pane: wide layouts are scaled down.
+            let shown = page.display_width(available);
+            let factor = shown / page.width;
+            let mut sheet =
+                widget::column::with_capacity(page.tiles.len()).width(Length::Fixed(shown));
             for (handle, height) in &page.tiles {
                 sheet = sheet.push(
                     widget::image(handle.clone())
-                        .width(Length::Fixed(page.width))
-                        .height(Length::Fixed(*height)),
+                        .width(Length::Fixed(shown))
+                        .height(Length::Fixed(height * factor))
+                        .content_fit(cosmic::iced::ContentFit::Fill),
                 );
             }
             let clickable = cosmic::iced::widget::mouse_area(sheet)

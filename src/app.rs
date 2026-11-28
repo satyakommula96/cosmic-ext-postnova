@@ -134,6 +134,7 @@ pub enum Message {
     /// The reader width stopped changing (debounce generation).
     SettleWidth(u64),
     SetCompactList(bool),
+    SetChatView(bool),
 }
 
 pub struct App {
@@ -184,6 +185,8 @@ pub struct App {
     render_width: u32,
     width_gen: u64,
     my_addresses: Vec<String>,
+    /// Real width of the reader pane, measured while drawing.
+    reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 impl cosmic::Application for App {
@@ -244,6 +247,7 @@ impl cosmic::Application for App {
             render_width: 0,
             width_gen: 0,
             my_addresses: Vec::new(),
+            reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -357,13 +361,18 @@ impl cosmic::Application for App {
                         .spacing(cosmic::theme::spacing().space_m)
                         .push(section)
                         .push(
-                            widget::settings::section().title(fl!("appearance")).add(
-                                widget::settings::item(
+                            widget::settings::section()
+                                .title(fl!("appearance"))
+                                .add(widget::settings::item(
                                     fl!("compact-list"),
                                     widget::toggler(self.settings.compact_list)
                                         .on_toggle(Message::SetCompactList),
-                                ),
-                            ),
+                                ))
+                                .add(widget::settings::item(
+                                    fl!("chat-view"),
+                                    widget::toggler(self.settings.chat_view)
+                                        .on_toggle(Message::SetChatView),
+                                )),
                         ),
                     Message::CloseDrawer,
                 )
@@ -468,25 +477,36 @@ impl cosmic::Application for App {
             .selected
             .and_then(|id| self.messages.iter().find(|m| m.id == id));
         let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
-        let reader = reader::view(
-            selected,
-            role,
-            &self.conversation,
-            &self.bodies,
-            &self.expanded,
-            reader::Html {
-                pages: &self.pages,
-                remote_allowed: &self.remote_allowed,
-                simple: &self.simple_view,
-                recipients_open: &self.recipients_open,
-                me: &self.my_addresses,
-            },
-        );
-
-        let reader = match &self.composer {
-            Some(composer) => composer.view().map(Message::Composer),
-            None => reader,
-        };
+        // Built inside `responsive` so the pane's real width is known; it is
+        // recorded for the next render and used to fit the email.
+        let measured = self.reader_measured.clone();
+        let reader: Element<'_, Message> = cosmic::iced::widget::responsive(move |size| {
+            measured.set(size.width);
+            let content = match &self.composer {
+                Some(composer) => composer.view().map(Message::Composer),
+                None => reader::view(
+                    selected,
+                    role,
+                    &self.conversation,
+                    &self.bodies,
+                    &self.expanded,
+                    reader::Html {
+                        pages: &self.pages,
+                        remote_allowed: &self.remote_allowed,
+                        simple: &self.simple_view,
+                        recipients_open: &self.recipients_open,
+                        me: &self.my_addresses,
+                        sheet_width: self.sheet_width_for(size.width),
+                    },
+                    self.settings.chat_view,
+                ),
+            };
+            widget::container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        })
+        .into();
 
         let sidebar = || {
             sidebar::view(sidebar::SidebarData {
@@ -715,9 +735,17 @@ impl App {
                 if hovered != id {
                     return Task::none();
                 }
+                // The page may be shown scaled down to fit the pane.
+                let factor = match self.pages.get(&id) {
+                    Some(PageState::Ready(page)) => {
+                        page.width / page.display_width(self.sheet_width())
+                    }
+                    _ => 1.0,
+                };
+                let (x, y) = (point.x * factor, point.y * factor);
                 let renderer = self.renderer.clone();
                 return cosmic::task::future(async move {
-                    match renderer.link_at(id as u64, point.x, point.y).await {
+                    match renderer.link_at(id as u64, x, y).await {
                         Some(url) => Message::OpenLink(url),
                         None => Message::Done(Ok(())),
                     }
@@ -785,6 +813,14 @@ impl App {
                     .push(widget::toaster::Toast::new(fl!("code-copied")))
                     .map(cosmic::Action::App);
                 return Task::batch([cosmic::iced::clipboard::write(code), toast]);
+            }
+            Message::SetChatView(on) => {
+                self.settings.chat_view = on;
+                self.settings.save();
+                // Reopen so the right messages start expanded.
+                if let Some(id) = self.selected {
+                    return cosmic::Application::update(self, Message::Open(id));
+                }
             }
             Message::SetCompactList(on) => {
                 self.settings.compact_list = on;
@@ -870,6 +906,10 @@ impl App {
                     .collect();
                 if let Some(last) = self.conversation.last() {
                     self.expanded.insert(last.id);
+                }
+                // Chat view shows bubbles; full messages only on request.
+                if self.settings.chat_view {
+                    self.expanded.clear();
                 }
                 // Expanded messages load one by one; the rest in one batch so
                 // collapsed ones get a preview.
@@ -1263,9 +1303,30 @@ impl App {
         self.composer = Some(Composer::new(title, &self.accounts, from, draft));
     }
 
-    /// Width available to a message in the reader, in logical pixels.
-    fn reader_width(&self) -> u32 {
+    /// Width a rendered email can use: the measured reader pane minus the
+    /// page padding, the message card padding and the scrollbar.
+    fn sheet_width(&self) -> f32 {
+        let pane = self.reader_measured.get();
+        self.sheet_width_for(if pane > 0.0 {
+            pane
+        } else {
+            self.estimated_reader_width()
+        })
+    }
+
+    fn sheet_width_for(&self, pane: f32) -> f32 {
         let spacing = cosmic::theme::spacing();
+        (pane - f32::from(spacing.space_l) * 2.0 - f32::from(spacing.space_s) * 2.0 - 16.0)
+            .max(240.0)
+    }
+
+    /// Render width: the sheet width in steps of 16 px.
+    fn reader_width(&self) -> u32 {
+        ((self.sheet_width() as u32) / 16) * 16
+    }
+
+    /// Before the first draw, a guess from the column widths.
+    fn estimated_reader_width(&self) -> f32 {
         let mut width = self.window_width;
         if !self.core.is_condensed() {
             if self.show_sidebar {
@@ -1275,9 +1336,7 @@ impl App {
                 width -= self.settings.list_width + SPLITTER;
             }
         }
-        width -= f32::from(spacing.space_l) * 2.0 + f32::from(spacing.space_s) * 2.0 + 16.0;
-        // Steps of 16 px so small resizes do not re-render.
-        ((width.max(320.0) as u32) / 16) * 16
+        width
     }
 
     /// Starts renders for expanded HTML messages that have none for the

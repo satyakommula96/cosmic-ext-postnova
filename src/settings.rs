@@ -17,6 +17,8 @@ pub struct Settings {
     /// the list while a message is open.
     pub compact_list: bool,
     /// Column widths in logical pixels, set by dragging the dividers.
+    /// Show conversations as chat bubbles instead of stacked messages.
+    pub chat_view: bool,
     pub sidebar_width: f32,
     pub list_width: f32,
 }
@@ -27,6 +29,7 @@ impl Default for Settings {
             notifications: true,
             notification_sound: true,
             compact_list: false,
+            chat_view: false,
             sidebar_width: 270.0,
             list_width: 400.0,
         }

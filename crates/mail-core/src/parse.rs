@@ -301,3 +301,62 @@ mod code_tests {
         );
     }
 }
+
+/// The new part of a reply: drops quoted lines and everything from the
+/// "On … wrote:" / "-----Original Message-----" / Outlook "From: … Sent:"
+/// header of the quoted original onwards.
+pub fn strip_quoted(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let lower = t.to_lowercase();
+        let next = lines
+            .get(i + 1)
+            .map(|l| l.trim().to_lowercase())
+            .unwrap_or_default();
+        let attribution = (lower.starts_with("on ")
+            && (lower.ends_with("wrote:") || next.ends_with("wrote:")))
+            || lower.ends_with(" wrote:") && lower.contains('@');
+        let original = lower.starts_with("-----original message")
+            || lower.starts_with("---------- forwarded message")
+            || (lower.starts_with("from:")
+                && lines.iter().skip(i + 1).take(4).any(|l| {
+                    let l = l.trim().to_lowercase();
+                    l.starts_with("sent:") || l.starts_with("date:")
+                }));
+        if attribution || original {
+            break;
+        }
+        if t.starts_with('>') {
+            continue;
+        }
+        kept.push(line.trim_end());
+    }
+    while kept.last().is_some_and(|l| l.is_empty()) {
+        kept.pop();
+    }
+    while kept.first().is_some_and(|l| l.is_empty()) {
+        kept.remove(0);
+    }
+    kept.join("\n")
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::strip_quoted;
+
+    #[test]
+    fn keeps_only_the_new_text() {
+        let reply = "Sounds good, see you then.\n\nOn Tue, Dec 1, 2026 at 10:00 AM Ada <ada@x.org> wrote:\n> Lunch at noon?\n";
+        assert_eq!(strip_quoted(reply), "Sounds good, see you then.");
+        let wrapped =
+            "Yes.\n\nOn Tue, Dec 1, 2026 at 10:00 AM Ada Lovelace\n<ada@x.org> wrote:\n> Lunch?";
+        assert_eq!(strip_quoted(wrapped), "Yes.");
+        let outlook = "Approved.\n\nFrom: Bob <bob@y.org>\nSent: Monday\nTo: Me\nSubject: Budget\n\nPlease approve.";
+        assert_eq!(strip_quoted(outlook), "Approved.");
+        let inline = "> question one\nanswer one\n> question two\nanswer two";
+        assert_eq!(strip_quoted(inline), "answer one\nanswer two");
+        assert_eq!(strip_quoted("Just text"), "Just text");
+    }
+}

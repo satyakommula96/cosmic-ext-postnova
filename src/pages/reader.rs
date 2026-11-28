@@ -26,6 +26,8 @@ pub struct Html<'a> {
     pub recipients_open: &'a HashSet<MessageId>,
     /// The user's own addresses, shown as "me".
     pub me: &'a [String],
+    /// Width available to a rendered email, in logical pixels.
+    pub sheet_width: f32,
 }
 use mail_core::compose::ReplyKind;
 
@@ -36,6 +38,7 @@ pub fn view<'a>(
     bodies: &'a HashMap<MessageId, BodyState>,
     expanded: &'a HashSet<MessageId>,
     html: Html<'a>,
+    chat: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
 
@@ -52,6 +55,21 @@ pub fn view<'a>(
         .push(subject_line(head, conversation.len()));
 
     let latest = conversation.last().map(|m| m.id);
+    if chat && !conversation.is_empty() {
+        for message in conversation {
+            page = page.push(chat_bubble(message, bodies.get(&message.id), html));
+            if expanded.contains(&message.id) {
+                page = page.push(message_panel(
+                    message,
+                    true,
+                    false,
+                    bodies.get(&message.id),
+                    html,
+                ));
+            }
+        }
+        return widget::scrollable(page).height(Length::Fill).into();
+    }
     for message in conversation {
         let open = expanded.contains(&message.id);
         page = page.push(message_panel(
@@ -368,6 +386,7 @@ fn body_view<'a>(
                     id,
                     state,
                     html.remote_allowed.contains(&id),
+                    html.sheet_width,
                 )),
                 (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
                 _ => None,
@@ -413,4 +432,92 @@ fn human_size(bytes: usize) -> String {
         b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
         b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
     }
+}
+
+/// A message as a chat bubble: mine on the right, others on the left, with
+/// quoted history left out.
+fn chat_bubble<'a>(
+    m: &'a MessageSummary,
+    body: Option<&'a BodyState>,
+    ctx: Html<'a>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let mine = ctx
+        .me
+        .iter()
+        .any(|me| me.eq_ignore_ascii_case(&m.from.email));
+    let text = match body {
+        Some(BodyState::Loaded(body, _)) => {
+            let fresh = mail_core::parse::strip_quoted(&body.text);
+            let fresh = if fresh.is_empty() {
+                body.text.trim().to_owned()
+            } else {
+                fresh
+            };
+            if fresh.chars().count() > 1500 {
+                fresh.chars().take(1500).collect::<String>() + "…"
+            } else {
+                fresh
+            }
+        }
+        Some(BodyState::Loading) | None => m.preview.clone(),
+        Some(BodyState::Failed(_)) => m.preview.clone(),
+    };
+    let time = m
+        .date
+        .with_timezone(&Local)
+        .format("%a %b %-d, %H:%M")
+        .to_string();
+
+    let mut inner = widget::column::with_capacity(4).spacing(spacing.space_xxs);
+    if !mine {
+        inner = inner.push(widget::text::caption_heading(m.from.display()));
+    }
+    inner = inner.push(widget::text::body(text)).push(
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(widget::text::caption(time))
+            .push(widget::space::horizontal())
+            .push(widget::button::link(fl!("show-original")).on_press(Message::ToggleExpand(m.id))),
+    );
+
+    let bubble = widget::container(inner)
+        .padding([spacing.space_xs, spacing.space_s])
+        .max_width(560.0)
+        .class(cosmic::theme::Container::custom(
+            move |theme: &cosmic::Theme| {
+                let cosmic = theme.cosmic();
+                let component = &cosmic.background(theme.transparent).component;
+                let background: cosmic::iced::Color = if mine {
+                    let mut c: cosmic::iced::Color = cosmic.accent.base.into();
+                    c.a = 0.18;
+                    c
+                } else {
+                    component.base.into()
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(background.into()),
+                    text_color: Some(component.on.into()),
+                    border: cosmic::iced::Border {
+                        radius: 14.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            },
+        ));
+
+    let mut row = widget::row::with_capacity(3)
+        .spacing(spacing.space_xs)
+        .align_y(Alignment::End);
+    if mine {
+        row = row.push(widget::space::horizontal()).push(bubble);
+    } else {
+        row = row
+            .push(super::message_list::avatar(m.from.display(), &m.from.email))
+            .push(bubble)
+            .push(widget::space::horizontal());
+    }
+    row.width(Length::Fill).into()
 }
