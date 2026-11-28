@@ -145,4 +145,6 @@ pub struct Outgoing {
     pub references: Vec<String>,
     /// Message-ID of a saved draft of this message, removed once it is sent.
     pub draft_id: Option<String>,
+    /// HTML version of `text`, sent alongside it when present.
+    pub html: Option<String>,
 }

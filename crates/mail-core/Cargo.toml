@@ -32,6 +32,7 @@ ego-tree = "0.11.1"
 ring = "0.17.14"
 base64 = "0.23.1"
 url = "2.5.9"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 rusqlite = "0.40.2"

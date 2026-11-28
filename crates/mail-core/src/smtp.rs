@@ -2,7 +2,7 @@
 
 //! Building and sending messages over SMTP.
 
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::{Mailbox, MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -13,10 +13,21 @@ use crate::models::{Address, Outgoing};
 
 /// Builds the RFC 5322 message for `out`, sent from `account`.
 pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
-    headers(account, out)?
-        .header(ContentType::TEXT_PLAIN)
-        .body(out.text.clone())
-        .map_err(|e| Error::Message(e.to_string()))
+    with_body(headers(account, out)?, out)
+}
+
+/// Plain text, or plain text plus HTML when the message is formatted.
+fn with_body(builder: lettre::message::MessageBuilder, out: &Outgoing) -> Result<Message> {
+    let built = match &out.html {
+        Some(html) => builder.multipart(MultiPart::alternative_plain_html(
+            out.text.clone(),
+            html.clone(),
+        )),
+        None => builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(out.text.clone()),
+    };
+    built.map_err(|e| Error::Message(e.to_string()))
 }
 
 /// A draft: like [`build`], but recipients are optional and the
@@ -28,15 +39,13 @@ pub fn build_draft(account: &AccountConfig, out: &Outgoing, draft_id: &str) -> R
         .map_err(|e| Error::Message(format!("{}: {e}", account.email)))?;
     let envelope = lettre::address::Envelope::new(Some(me.clone()), vec![me])
         .map_err(|e| Error::Message(e.to_string()))?;
-    headers(account, out)?
+    let builder = headers(account, out)?
         .message_id(Some(format!(
             "<{}>",
             draft_id.trim().trim_matches(['<', '>'])
         )))
-        .envelope(envelope)
-        .header(ContentType::TEXT_PLAIN)
-        .body(out.text.clone())
-        .map_err(|e| Error::Message(e.to_string()))
+        .envelope(envelope);
+    with_body(builder, out)
 }
 
 fn headers(account: &AccountConfig, out: &Outgoing) -> Result<lettre::message::MessageBuilder> {
@@ -170,6 +179,24 @@ mod tests {
         .unwrap();
         assert!(raw.contains("Message-ID: <d1@example.org>"));
         assert!(raw.contains("Half a thought"));
+    }
+
+    #[test]
+    fn formatted_messages_carry_html_and_plain_text() {
+        let account = guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "ada@example.org".into(),
+            }],
+            text: "**hi**".into(),
+            html: Some("<p><strong>hi</strong></p>".into()),
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build(&account, &out).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("text/plain") && raw.contains("text/html"));
+        assert!(raw.contains("<strong>hi</strong>"));
     }
 
     #[test]

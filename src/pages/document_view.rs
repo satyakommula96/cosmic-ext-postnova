@@ -9,9 +9,15 @@ use cosmic::prelude::*;
 use cosmic::widget;
 use mail_core::document::{Block, BlockKind, Span};
 
-use crate::app::Message;
+pub fn view<'a>(blocks: &'a [Block]) -> Element<'a, crate::app::Message> {
+    view_with(blocks, crate::app::Message::OpenLink)
+}
 
-pub fn view<'a>(blocks: &'a [Block]) -> Element<'a, Message> {
+/// Like [`view`], with `on_link` producing the message for a clicked link.
+pub fn view_with<'a, M: Clone + 'static>(
+    blocks: &'a [Block],
+    on_link: fn(String) -> M,
+) -> Element<'a, M> {
     let spacing = cosmic::theme::spacing();
     let theme = cosmic::theme::active();
     let link_color: Color = theme.cosmic().accent_text_color().into();
@@ -23,8 +29,10 @@ pub fn view<'a>(blocks: &'a [Block]) -> Element<'a, Message> {
 
     let mut column = widget::column::with_capacity(blocks.len()).spacing(spacing.space_s);
     for block in blocks {
-        let (element, quote): (Element<'a, Message>, u8) = match block {
-            Block::Text { kind, quote, spans } => (text_block(kind, spans, link_color), *quote),
+        let (element, quote): (Element<'a, M>, u8) = match block {
+            Block::Text { kind, quote, spans } => {
+                (text_block(kind, spans, link_color, on_link), *quote)
+            }
             Block::Rule => (widget::divider::horizontal::default().into(), 0),
             Block::Image { alt, quote } => (
                 widget::text::caption(format!("🖼  {alt}"))
@@ -38,7 +46,12 @@ pub fn view<'a>(blocks: &'a [Block]) -> Element<'a, Message> {
     column.width(Length::Fill).into()
 }
 
-fn text_block<'a>(kind: &BlockKind, spans: &'a [Span], link_color: Color) -> Element<'a, Message> {
+fn text_block<'a, M: Clone + 'static>(
+    kind: &BlockKind,
+    spans: &'a [Span],
+    link_color: Color,
+    on_link: fn(String) -> M,
+) -> Element<'a, M> {
     let size: f32 = match kind {
         BlockKind::Heading(1) => 24.0,
         BlockKind::Heading(2) => 20.0,
@@ -75,7 +88,7 @@ fn text_block<'a>(kind: &BlockKind, spans: &'a [Span], link_color: Color) -> Ele
         .collect();
     let text = rich_text(spans)
         .size(size)
-        .on_link_click(Message::OpenLink)
+        .on_link_click(on_link)
         .width(Length::Fill);
 
     match kind {
@@ -96,7 +109,7 @@ fn text_block<'a>(kind: &BlockKind, spans: &'a [Span], link_color: Color) -> Ele
 }
 
 /// Adds one bar per quote level on the left.
-fn quoted<'a>(element: Element<'a, Message>, depth: u8, color: Color) -> Element<'a, Message> {
+fn quoted<'a, M: 'a>(element: Element<'a, M>, depth: u8, color: Color) -> Element<'a, M> {
     if depth == 0 {
         return element;
     }

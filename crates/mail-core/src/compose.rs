@@ -148,6 +148,43 @@ pub fn format_addresses(list: &[Address]) -> String {
         .join(", ")
 }
 
+/// Whether text uses any Markdown formatting worth sending as HTML.
+pub fn has_formatting(text: &str) -> bool {
+    let inline = ["**", "__", "~~", "`", "](", "<u>"];
+    let line_starts = ["# ", "## ", "### ", "- ", "* ", "> ", "1. "];
+    inline.iter().any(|m| text.contains(m))
+        || text.lines().any(|l| {
+            let l = l.trim_start();
+            line_starts.iter().any(|p| l.starts_with(p))
+                || (l.starts_with('*') && l.ends_with('*') && l.len() > 2)
+        })
+}
+
+/// Renders the composer's Markdown to an HTML email. Raw HTML typed in the
+/// text is shown as text, except `<u>`/`</u>` for underline.
+pub fn markdown_to_html(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, html};
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+    let events = Parser::new_ext(text, options).map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => {
+            let tag = raw.trim().to_ascii_lowercase();
+            if tag == "<u>" || tag == "</u>" {
+                Event::InlineHtml(tag.into())
+            } else {
+                Event::Text(raw)
+            }
+        }
+        // Single line breaks are kept, as people expect in email.
+        Event::SoftBreak => Event::HardBreak,
+        other => other,
+    });
+    let mut body = String::new();
+    html::push_html(&mut body, events);
+    format!(
+        "<!doctype html><html><body style=\"font-family:sans-serif;font-size:14px;line-height:1.5\">{body}</body></html>"
+    )
+}
+
 /// Reads a comma-separated address field like `Ada <ada@x.org>, bob@y.org`.
 pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
     let input = input.trim().trim_end_matches([',', ';']);
@@ -243,6 +280,20 @@ mod tests {
         assert!(d.body.contains("From: Ada <ada@example.org>"));
         assert!(d.body.ends_with("\nBody"));
         assert!(d.to.is_empty() && d.in_reply_to.is_none());
+    }
+
+    #[test]
+    fn markdown_becomes_safe_html() {
+        let html = markdown_to_html(
+            "**bold** *it* <u>under</u> ~~gone~~\n- one\n- two\n\n<script>x</script>",
+        );
+        assert!(html.contains("<strong>bold</strong>") && html.contains("<em>it</em>"));
+        assert!(html.contains("<u>under</u>") && html.contains("<del>gone</del>"));
+        assert!(html.contains("<li>one</li>"));
+        assert!(!html.contains("<script>"), "raw HTML is escaped");
+        assert!(
+            has_formatting("**x**") && has_formatting("- item") && !has_formatting("Just a note.")
+        );
     }
 
     #[test]

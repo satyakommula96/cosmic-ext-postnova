@@ -24,7 +24,35 @@ pub enum Msg {
     Send,
     Discard,
     SaveDraft,
+    Format(Format),
+    /// Paragraph style: 0 normal, 1-3 heading levels.
+    Paragraph(usize),
+    TogglePreview,
+    ToggleEmoji,
+    Emoji(&'static str),
+    /// Links in the preview do nothing.
+    Ignore,
 }
+
+/// A formatting button. The editor holds Markdown; sent mail gets HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Code,
+    Bullets,
+    Numbers,
+    Quote,
+    Outdent,
+    Link,
+}
+
+const EMOJI: &[&str] = &[
+    "😀", "😂", "😊", "😍", "😎", "🤔", "😅", "😢", "😮", "🙏", "👍", "👎", "👏", "🙌", "💪", "🎉",
+    "🔥", "✅", "❌", "⚠️", "❤️", "💡", "📌", "📎", "📅", "⏰", "🚀", "☕", "🍕", "🎂",
+];
 
 /// One header line of the composer: label, borderless input, extras.
 fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, cosmic::Theme> {
@@ -80,6 +108,10 @@ pub struct Composer {
     /// Edited since the last save.
     pub dirty: bool,
     pub saving: bool,
+    /// Formatted preview of the Markdown, while previewing.
+    preview: Option<Vec<mail_core::document::Block>>,
+    show_emoji: bool,
+    paragraph_labels: Vec<String>,
 }
 
 impl Composer {
@@ -115,6 +147,14 @@ impl Composer {
             saved_at: None,
             dirty: false,
             saving: false,
+            preview: None,
+            show_emoji: false,
+            paragraph_labels: vec![
+                fl!("paragraph-normal"),
+                fl!("heading-1"),
+                fl!("heading-2"),
+                fl!("heading-3"),
+            ],
         }
     }
 
@@ -152,8 +192,86 @@ impl Composer {
                 in_reply_to: self.in_reply_to.clone(),
                 references: self.references.clone(),
                 draft_id: None,
+                html: self.html(),
             },
         ))
+    }
+
+    /// HTML for formatted messages; plain messages stay plain text.
+    fn html(&self) -> Option<String> {
+        let text = self.body.text();
+        compose::has_formatting(&text).then(|| compose::markdown_to_html(&text))
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.body
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(text.to_owned()),
+            )));
+    }
+
+    /// Wraps the selection in `before`/`after`, or inserts both and puts
+    /// the cursor between them.
+    fn wrap(&mut self, before: &str, after: &str) {
+        match self.body.selection() {
+            Some(selected) => self.paste(&format!("{before}{selected}{after}")),
+            None => {
+                self.paste(&format!("{before}{after}"));
+                for _ in 0..after.chars().count() {
+                    self.body
+                        .perform(text_editor::Action::Move(text_editor::Motion::Left));
+                }
+            }
+        }
+    }
+
+    /// Replaces the Markdown block marker at the start of the current line.
+    fn set_line_prefix(&mut self, prefix: &str) {
+        let line_no = self.body.cursor().position.line;
+        let line = self
+            .body
+            .line(line_no)
+            .map(|l| l.text.to_string())
+            .unwrap_or_default();
+        let trimmed = line.trim_start();
+        let marker_len = ["### ", "## ", "# ", "- ", "> "]
+            .iter()
+            .find(|m| trimmed.starts_with(*m))
+            .map(|m| m.len())
+            .or_else(|| {
+                let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+                (digits > 0 && trimmed[digits..].starts_with(". ")).then_some(digits + 2)
+            })
+            .unwrap_or(0);
+        self.body
+            .perform(text_editor::Action::Move(text_editor::Motion::Home));
+        for _ in 0..(line.len() - trimmed.len() + marker_len) {
+            self.body
+                .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+        }
+        if !prefix.is_empty() {
+            self.paste(&format!("{prefix} "));
+        }
+        self.body
+            .perform(text_editor::Action::Move(text_editor::Motion::End));
+    }
+
+    fn apply(&mut self, format: Format) {
+        match format {
+            Format::Bold => self.wrap("**", "**"),
+            Format::Italic => self.wrap("*", "*"),
+            Format::Underline => self.wrap("<u>", "</u>"),
+            Format::Strike => self.wrap("~~", "~~"),
+            Format::Code => self.wrap("`", "`"),
+            Format::Bullets => self.set_line_prefix("-"),
+            Format::Numbers => self.set_line_prefix("1."),
+            Format::Quote => self.set_line_prefix(">"),
+            Format::Outdent => self.set_line_prefix(""),
+            Format::Link => match self.body.selection() {
+                Some(text) => self.paste(&format!("[{text}](https://)")),
+                None => self.paste("[link](https://)"),
+            },
+        }
     }
 
     /// The account the message goes out from.
@@ -165,6 +283,7 @@ impl Composer {
         self.error = None;
         let edits = match &msg {
             Msg::Edit(action) => action.is_edit(),
+            Msg::Format(_) | Msg::Paragraph(_) | Msg::Emoji(_) => true,
             Msg::Account(_) | Msg::To(_) | Msg::Cc(_) | Msg::Bcc(_) | Msg::Subject(_) => true,
             _ => false,
         };
@@ -181,6 +300,28 @@ impl Composer {
             Msg::Edit(action) => self.body.perform(action),
             // Handled by the app.
             Msg::Send | Msg::Discard | Msg::SaveDraft => {}
+            Msg::Format(format) => {
+                self.apply(format);
+                self.dirty = true;
+            }
+            Msg::Paragraph(level) => {
+                self.set_line_prefix(&"#".repeat(level));
+                self.dirty = true;
+            }
+            Msg::TogglePreview => {
+                self.preview = match self.preview {
+                    Some(_) => None,
+                    None => Some(mail_core::document::from_html(
+                        &mail_core::compose::markdown_to_html(&self.body.text()),
+                    )),
+                };
+            }
+            Msg::ToggleEmoji => self.show_emoji = !self.show_emoji,
+            Msg::Ignore => {}
+            Msg::Emoji(e) => {
+                self.paste(e);
+                self.dirty = true;
+            }
         }
     }
 
@@ -218,8 +359,88 @@ impl Composer {
                 in_reply_to: self.in_reply_to.clone(),
                 references: self.references.clone(),
                 draft_id: self.saved_at.is_some().then(|| self.draft_id.clone()),
+                html: self.html(),
             },
         ))
+    }
+
+    fn toolbar(&self) -> Element<'_, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let tool = |name: &'static str, tip: String, format: Format| {
+            widget::button::icon(icon::from_name(name))
+                .tooltip(tip)
+                .on_press(Msg::Format(format))
+        };
+        let text_tool = |label: &'static str, tip: String, format: Format| {
+            widget::tooltip(
+                widget::button::text(label).on_press(Msg::Format(format)),
+                widget::text::body(tip),
+                widget::tooltip::Position::Top,
+            )
+        };
+        let sep = || widget::divider::vertical::light().height(Length::Fixed(20.0));
+        widget::row::with_capacity(16)
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .padding([spacing.space_xxs, spacing.space_s])
+            .push(
+                widget::dropdown(&self.paragraph_labels, Some(0), Msg::Paragraph)
+                    .width(Length::Fixed(130.0)),
+            )
+            .push(sep())
+            .push(tool("format-text-bold-symbolic", fl!("bold"), Format::Bold))
+            .push(tool(
+                "format-text-italic-symbolic",
+                fl!("italic"),
+                Format::Italic,
+            ))
+            .push(tool(
+                "format-text-underline-symbolic",
+                fl!("underline"),
+                Format::Underline,
+            ))
+            .push(tool(
+                "format-text-strikethrough-symbolic",
+                fl!("strikethrough"),
+                Format::Strike,
+            ))
+            .push(text_tool("</>", fl!("code"), Format::Code))
+            .push(sep())
+            .push(text_tool("•", fl!("bullet-list"), Format::Bullets))
+            .push(text_tool("1.", fl!("numbered-list"), Format::Numbers))
+            .push(tool(
+                "format-indent-more-symbolic",
+                fl!("quote"),
+                Format::Quote,
+            ))
+            .push(tool(
+                "format-indent-less-symbolic",
+                fl!("outdent"),
+                Format::Outdent,
+            ))
+            .push(sep())
+            .push(tool(
+                "insert-link-symbolic",
+                fl!("insert-link"),
+                Format::Link,
+            ))
+            .push(
+                widget::button::icon(icon::from_name("face-smile-symbolic"))
+                    .tooltip(fl!("emoji"))
+                    .selected(self.show_emoji)
+                    .on_press(Msg::ToggleEmoji),
+            )
+            .push(widget::space::horizontal())
+            .push(
+                widget::button::text(if self.preview.is_some() {
+                    fl!("edit")
+                } else {
+                    fl!("preview")
+                })
+                .leading_icon(icon::from_name("document-print-preview-symbolic"))
+                .on_press(Msg::TogglePreview),
+            )
+            .into()
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
@@ -276,7 +497,29 @@ impl Composer {
                 input(String::new(), &self.subject, Msg::Subject),
             ))
             .push(divider())
-            .push(
+            .push(self.toolbar())
+            .push(divider());
+        if self.show_emoji {
+            let mut grid = widget::row::with_capacity(EMOJI.len())
+                .spacing(2)
+                .padding([spacing.space_xxs, spacing.space_m]);
+            for e in EMOJI {
+                grid = grid.push(widget::button::text(*e).on_press(Msg::Emoji(e)));
+            }
+            card = card
+                .push(widget::scrollable::horizontal(grid))
+                .push(divider());
+        }
+        card = match &self.preview {
+            Some(blocks) => card.push(
+                widget::scrollable(
+                    widget::container(super::document_view::view_with(blocks, |_| Msg::Ignore))
+                        .padding(spacing.space_m)
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill),
+            ),
+            None => card.push(
                 text_editor(&self.body)
                     .on_action(Msg::Edit)
                     .placeholder(fl!("write-message"))
@@ -285,7 +528,8 @@ impl Composer {
                         editor_style,
                     )))
                     .height(Length::Fill),
-            );
+            ),
+        };
         if let Some(error) = &self.error {
             card = card.push(
                 widget::container(widget::warning(error.as_str())).padding([0, spacing.space_m]),

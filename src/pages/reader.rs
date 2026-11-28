@@ -115,7 +115,7 @@ fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a
         .push(widget::space::horizontal().width(Length::Fixed(12.0)))
         .push(
             widget::button::standard(fl!("reply"))
-                .leading_icon(icon::from_name("mail-reply-sender-symbolic"))
+                .leading_icon(icon::from_name("mail-reply-symbolic"))
                 .on_press(Message::Compose(ComposeKind::Reply(id, ReplyKind::Sender))),
         )
         .push(tool(
