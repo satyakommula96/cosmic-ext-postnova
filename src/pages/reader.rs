@@ -57,7 +57,7 @@ pub fn view<'a>(
     let latest = conversation.last().map(|m| m.id);
     if chat && !conversation.is_empty() {
         for message in conversation {
-            page = page.push(chat_bubble(message, bodies.get(&message.id), html));
+            // "Show original" swaps the bubble for the full message.
             if expanded.contains(&message.id) {
                 page = page.push(message_panel(
                     message,
@@ -66,6 +66,8 @@ pub fn view<'a>(
                     bodies.get(&message.id),
                     html,
                 ));
+            } else {
+                page = page.push(chat_bubble(message, bodies.get(&message.id), html));
             }
         }
         return widget::scrollable(page).height(Length::Fill).into();
@@ -234,8 +236,20 @@ fn message_panel<'a>(
 
     let mut column = widget::column::with_capacity(4).spacing(spacing.space_xs);
     if open {
+        let top = sender_header(m, &date, html);
+        let top: Element<'a, Message> = if latest {
+            top
+        } else {
+            // Clicking the header collapses the message again.
+            widget::button::custom(top)
+                .on_press(Message::ToggleExpand(m.id))
+                .class(cosmic::theme::Button::Transparent)
+                .padding(0)
+                .width(Length::Fill)
+                .into()
+        };
         column = column
-            .push(sender_header(m, &date, html))
+            .push(top)
             .push(widget::divider::horizontal::default())
             .push(body_view(m.id, &m.from.email, body, html));
     } else {
@@ -254,8 +268,9 @@ fn message_panel<'a>(
         .width(Length::Fill)
         .class(cosmic::theme::Container::Card);
 
-    // The newest message stays open; others toggle on click.
-    if latest && open {
+    // Only a collapsed message is clickable as a whole; an open one keeps
+    // its content (links, buttons, the rendered page) interactive.
+    if open {
         panel.into()
     } else {
         widget::button::custom(panel)
@@ -450,7 +465,7 @@ fn chat_bubble<'a>(
         .any(|me| me.eq_ignore_ascii_case(&m.from.email));
     let text = match body {
         Some(BodyState::Loaded(body, _)) => {
-            let fresh = mail_core::parse::strip_quoted(&body.text);
+            let fresh = chat_text(&mail_core::parse::strip_quoted(&body.text));
             let fresh = if fresh.is_empty() {
                 body.text.trim().to_owned()
             } else {
@@ -483,14 +498,22 @@ fn chat_bubble<'a>(
     if !mine {
         inner = inner.push(widget::text::caption_heading(m.from.display()));
     }
-    inner = inner.push(widget::text::body(text)).push(
-        widget::row::with_capacity(2)
-            .spacing(spacing.space_xs)
-            .align_y(Alignment::Center)
-            .push(widget::text::caption(time).wrapping(cosmic::iced::widget::text::Wrapping::None))
-            .push(widget::space::horizontal())
-            .push(widget::button::link(fl!("show-original")).on_press(Message::ToggleExpand(m.id))),
-    );
+    inner = inner
+        .push(widget::text::body(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph))
+        .push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xs)
+                .align_y(Alignment::Center)
+                .push(
+                    widget::text::caption(time)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .push(widget::space::horizontal())
+                .push(
+                    widget::button::link(fl!("show-original"))
+                        .on_press(Message::ToggleExpand(m.id)),
+                ),
+        );
 
     let bubble = widget::container(inner)
         .padding([spacing.space_xs, spacing.space_s])
@@ -533,4 +556,41 @@ fn chat_bubble<'a>(
             .push(gap);
     }
     row.width(Length::Fill).into()
+}
+
+/// Tidies a message's text for a chat bubble: drops `<https://…>` link
+/// annotations that HTML-to-text conversion leaves, and runs of blank lines.
+fn chat_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<http") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find('>') {
+            Some(end) => rest = &rest[start + end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut lines: Vec<&str> = Vec::new();
+    for line in out.lines().map(str::trim_end) {
+        if line.trim().is_empty() && lines.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    lines.join("\n").trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_text;
+
+    #[test]
+    fn chat_text_drops_link_annotations_and_gaps() {
+        let raw = "Let us know!\n\n\n\n<https://www.example.com/?utm=1>\n\nHi Ada,\nSee <https://x.example/a> here.";
+        assert_eq!(chat_text(raw), "Let us know!\n\nHi Ada,\nSee  here.");
+    }
 }
