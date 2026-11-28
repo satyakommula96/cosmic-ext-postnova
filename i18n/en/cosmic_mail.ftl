@@ -138,3 +138,11 @@ chat-view = Chat-style conversations
 filter = Filter
 filter-all = All
 filter-unread = Unread
+always-from = Always from { $who }
+remote-images = Remote images
+trusted-senders = { $count ->
+    [0] No senders are trusted to load images
+    [one] 1 sender or domain loads images automatically
+   *[other] { $count } senders and domains load images automatically
+}
+forget-all = Forget all

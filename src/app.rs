@@ -145,6 +145,9 @@ pub enum Message {
     SetCompactList(bool),
     SetChatView(bool),
     ToggleFilters,
+    /// Always load remote images from this sender (or domain when `true`).
+    TrustImages(String, bool),
+    ForgetTrustedImages,
     SetFilter(ListFilter),
 }
 
@@ -388,7 +391,19 @@ impl cosmic::Application for App {
                                     widget::toggler(self.settings.chat_view)
                                         .on_toggle(Message::SetChatView),
                                 )),
-                        ),
+                        )
+                        .push({
+                            let trusted = self.settings.trusted_image_senders.len()
+                                + self.settings.trusted_image_domains.len();
+                            widget::settings::section().title(fl!("remote-images")).add(
+                                widget::settings::item(
+                                    fl!("trusted-senders", count = trusted),
+                                    widget::button::standard(fl!("forget-all")).on_press_maybe(
+                                        (trusted > 0).then_some(Message::ForgetTrustedImages),
+                                    ),
+                                ),
+                            )
+                        }),
                     Message::CloseDrawer,
                 )
                 .title(fl!("settings")),
@@ -862,6 +877,23 @@ impl App {
                 return Task::batch([cosmic::iced::clipboard::write(code), toast]);
             }
             Message::ToggleFilters => self.show_filters = !self.show_filters,
+            Message::TrustImages(who, domain) => {
+                tracing::info!(domain, "remote images trusted for a sender");
+                let list = if domain {
+                    &mut self.settings.trusted_image_domains
+                } else {
+                    &mut self.settings.trusted_image_senders
+                };
+                if !list.contains(&who) {
+                    list.push(who);
+                }
+                self.settings.save();
+            }
+            Message::ForgetTrustedImages => {
+                self.settings.trusted_image_senders.clear();
+                self.settings.trusted_image_domains.clear();
+                self.settings.save();
+            }
             Message::SetFilter(filter) => {
                 self.list_filter = filter;
                 self.reload_messages();
@@ -1425,7 +1457,12 @@ impl App {
             };
             let Some(html) = &body.html else { continue };
             let options = mail_render::Options {
-                allow_remote: self.remote_allowed.contains(&id),
+                allow_remote: self.remote_allowed.contains(&id)
+                    || self
+                        .conversation
+                        .iter()
+                        .find(|m| m.id == id)
+                        .is_some_and(|m| self.settings.trusts_images_from(&m.from.email)),
                 ..base
             };
             let current = match self.pages.get(&id) {

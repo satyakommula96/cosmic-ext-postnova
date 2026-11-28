@@ -237,7 +237,7 @@ fn message_panel<'a>(
         column = column
             .push(sender_header(m, &date, html))
             .push(widget::divider::horizontal::default())
-            .push(body_view(m.id, body, html));
+            .push(body_view(m.id, &m.from.email, body, html));
     } else {
         let preview = match body {
             Some(BodyState::Loaded(body, _)) => mail_core::parse::preview(&body.text),
@@ -366,6 +366,7 @@ fn sender_header<'a>(m: &'a MessageSummary, date: &str, ctx: Html<'a>) -> Elemen
 
 fn body_view<'a>(
     id: MessageId,
+    sender: &'a str,
     body: Option<&'a BodyState>,
     html: Html<'a>,
 ) -> Element<'a, Message> {
@@ -387,6 +388,7 @@ fn body_view<'a>(
                     state,
                     html.remote_allowed.contains(&id),
                     html.sheet_width,
+                    sender,
                 )),
                 (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
                 _ => None,

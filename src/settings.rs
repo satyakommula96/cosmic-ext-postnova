@@ -19,6 +19,9 @@ pub struct Settings {
     /// Column widths in logical pixels, set by dragging the dividers.
     /// Show conversations as chat bubbles instead of stacked messages.
     pub chat_view: bool,
+    /// Senders and domains whose remote images load automatically.
+    pub trusted_image_senders: Vec<String>,
+    pub trusted_image_domains: Vec<String>,
     pub sidebar_width: f32,
     pub list_width: f32,
 }
@@ -30,6 +33,8 @@ impl Default for Settings {
             notification_sound: true,
             compact_list: false,
             chat_view: false,
+            trusted_image_senders: Vec::new(),
+            trusted_image_domains: Vec::new(),
             sidebar_width: 270.0,
             list_width: 400.0,
         }
@@ -37,6 +42,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether remote images from this address load without asking.
+    pub fn trusts_images_from(&self, email: &str) -> bool {
+        let email = email.trim().to_lowercase();
+        let domain = email
+            .rsplit_once('@')
+            .map(|(_, d)| d.to_owned())
+            .unwrap_or_default();
+        self.trusted_image_senders.contains(&email)
+            || (!domain.is_empty() && self.trusted_image_domains.contains(&domain))
+    }
+
     fn path() -> Option<PathBuf> {
         Some(
             dirs::config_dir()?
@@ -72,5 +88,22 @@ impl Settings {
         if let Err(e) = result {
             tracing::warn!("could not save settings: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn trusted_images_by_sender_or_domain() {
+        let mut s = Settings::default();
+        assert!(!s.trusts_images_from("news@shop.example"));
+        s.trusted_image_senders.push("ada@x.org".into());
+        s.trusted_image_domains.push("shop.example".into());
+        assert!(s.trusts_images_from("Ada@X.org"));
+        assert!(s.trusts_images_from("offers@shop.example"));
+        assert!(!s.trusts_images_from("bob@x.org"));
+        assert!(!s.trusts_images_from("x@evilshop.example"));
     }
 }

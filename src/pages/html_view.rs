@@ -67,6 +67,7 @@ pub fn view<'a>(
     state: &'a PageState,
     remote_allowed: bool,
     available: f32,
+    sender: &'a str,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match state {
@@ -78,16 +79,44 @@ pub fn view<'a>(
                 .spacing(spacing.space_xs)
                 .align_y(Alignment::Center);
             if page.blocked > 0 && !remote_allowed {
-                bar = bar
-                    .push(icon::from_name("security-high-symbolic").size(16))
-                    .push(
-                        widget::text::caption(fl!("remote-blocked", count = page.blocked))
-                            .width(Length::Fill),
-                    )
+                let sender = sender.trim().to_lowercase();
+                let domain = sender
+                    .rsplit_once('@')
+                    .map(|(_, d)| d.to_owned())
+                    .unwrap_or_default();
+                let mut choices = widget::row::with_capacity(3)
+                    .spacing(spacing.space_xxs)
                     .push(
                         widget::button::standard(fl!("load-images"))
                             .on_press(Message::LoadImages(id)),
                     );
+                if !sender.is_empty() {
+                    choices = choices.push(
+                        widget::button::text(fl!("always-from", who = sender.clone()))
+                            .on_press(Message::TrustImages(sender.clone(), false)),
+                    );
+                }
+                if !domain.is_empty() {
+                    choices = choices.push(
+                        widget::button::text(fl!("always-from", who = domain.clone()))
+                            .on_press(Message::TrustImages(domain, true)),
+                    );
+                }
+                let banner = widget::column::with_capacity(2)
+                    .spacing(spacing.space_xxs)
+                    .push(
+                        widget::row::with_capacity(2)
+                            .spacing(spacing.space_xs)
+                            .align_y(Alignment::Center)
+                            .push(icon::from_name("security-high-symbolic").size(16))
+                            .push(widget::text::caption(fl!(
+                                "remote-blocked",
+                                count = page.blocked
+                            ))),
+                    )
+                    .push(choices)
+                    .width(Length::Fill);
+                bar = bar.push(banner);
             } else {
                 bar = bar.push(widget::space::horizontal());
             }
