@@ -49,6 +49,15 @@ impl BodyState {
     }
 }
 
+/// Narrows the message list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Unread,
+    Starred,
+}
+
 /// A draggable column divider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Splitter {
@@ -135,6 +144,8 @@ pub enum Message {
     SettleWidth(u64),
     SetCompactList(bool),
     SetChatView(bool),
+    ToggleFilters,
+    SetFilter(ListFilter),
 }
 
 pub struct App {
@@ -187,6 +198,8 @@ pub struct App {
     my_addresses: Vec<String>,
     /// Real width of the reader pane, measured while drawing.
     reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
+    list_filter: ListFilter,
+    show_filters: bool,
 }
 
 impl cosmic::Application for App {
@@ -248,6 +261,8 @@ impl cosmic::Application for App {
             width_gen: 0,
             my_addresses: Vec::new(),
             reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            list_filter: ListFilter::All,
+            show_filters: false,
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -432,19 +447,33 @@ impl cosmic::Application for App {
                 spacing.space_s,
             ])
             .push(
-                widget::button::icon(icon::from_name("sidebar-show-symbolic"))
-                    .tooltip(if self.show_sidebar {
-                        fl!("hide-sidebar")
-                    } else {
-                        fl!("show-sidebar")
-                    })
-                    .on_press(Message::ToggleSidebar),
+                widget::button::icon(icon::from_name(if self.show_sidebar {
+                    "navbar-open-symbolic"
+                } else {
+                    "navbar-closed-symbolic"
+                }))
+                .tooltip(if self.show_sidebar {
+                    fl!("hide-sidebar")
+                } else {
+                    fl!("show-sidebar")
+                })
+                .on_press(Message::ToggleSidebar),
             )
+            .push({
+                let mut search =
+                    widget::text_input::search_input(fl!("search-placeholder"), &self.search)
+                        .on_input(Message::Search)
+                        .width(Length::Fill);
+                if !self.search.is_empty() {
+                    search = search.on_clear(Message::Search(String::new()));
+                }
+                search
+            })
             .push(
-                widget::text_input::search_input(fl!("search-placeholder"), &self.search)
-                    .on_input(Message::Search)
-                    .on_clear(Message::Search(String::new()))
-                    .width(Length::Fill),
+                widget::button::icon(icon::from_name("view-filter-symbolic"))
+                    .tooltip(fl!("filter"))
+                    .selected(self.show_filters || self.list_filter != ListFilter::All)
+                    .on_press(Message::ToggleFilters),
             )
             .push(
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
@@ -455,7 +484,25 @@ impl cosmic::Application for App {
                     })
                     .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh)),
             );
-        let mut list = widget::column::with_capacity(3).push(toolbar);
+        let mut list = widget::column::with_capacity(4).push(toolbar);
+        if self.show_filters || self.list_filter != ListFilter::All {
+            let chip = |label: String, filter: ListFilter| {
+                let button = if self.list_filter == filter {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                };
+                button.on_press(Message::SetFilter(filter))
+            };
+            list = list.push(
+                widget::row::with_capacity(3)
+                    .spacing(spacing.space_xxs)
+                    .padding([0, spacing.space_s, spacing.space_xxs, spacing.space_s])
+                    .push(chip(fl!("filter-all"), ListFilter::All))
+                    .push(chip(fl!("filter-unread"), ListFilter::Unread))
+                    .push(chip(fl!("starred"), ListFilter::Starred)),
+            );
+        }
         if let Some(notice) = &self.notice {
             list = list.push(
                 widget::container(
@@ -813,6 +860,11 @@ impl App {
                     .push(widget::toaster::Toast::new(fl!("code-copied")))
                     .map(cosmic::Action::App);
                 return Task::batch([cosmic::iced::clipboard::write(code), toast]);
+            }
+            Message::ToggleFilters => self.show_filters = !self.show_filters,
+            Message::SetFilter(filter) => {
+                self.list_filter = filter;
+                self.reload_messages();
             }
             Message::SetChatView(on) => {
                 self.settings.chat_view = on;
@@ -1543,6 +1595,22 @@ impl App {
             Some(Mailbox::Starred) => service.starred_threads(LIST_LIMIT),
             None => service.unified_threads(LIST_LIMIT),
         };
+        let filter = self.list_filter;
+        // The open conversation stays listed even once it no longer
+        // matches (e.g. it was just read under the Unread filter).
+        let keep = self.selected;
+        let result = result.map(|list| {
+            list.into_iter()
+                .filter(|m| {
+                    Some(m.id) == keep
+                        || match filter {
+                            ListFilter::All => true,
+                            ListFilter::Unread => m.unread,
+                            ListFilter::Starred => m.flagged,
+                        }
+                })
+                .collect::<Vec<_>>()
+        });
         let selected_thread = self
             .selected
             .and_then(|id| self.messages.iter().find(|m| m.id == id))

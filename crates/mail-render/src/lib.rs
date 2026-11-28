@@ -447,8 +447,15 @@ mod tests {
         let renderer = Renderer::new();
         let html = r#"<table width="1000" style="width:1000px"><tr><td>wide</td></tr></table>"#;
         let page = renderer.render(2, html.into(), opts(false)).await.unwrap();
-        assert!(page.width >= 1000, "laid out wider than the pane, got {}", page.width);
-        let narrow = renderer.render(3, "<p>short</p>".into(), opts(false)).await.unwrap();
+        assert!(
+            page.width >= 1000,
+            "laid out wider than the pane, got {}",
+            page.width
+        );
+        let narrow = renderer
+            .render(3, "<p>short</p>".into(), opts(false))
+            .await
+            .unwrap();
         assert_eq!(narrow.width, 400);
     }
 

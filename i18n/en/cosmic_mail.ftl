@@ -135,3 +135,6 @@ details = Details
 hide-details = Hide details
 show-original = Show original
 chat-view = Chat-style conversations
+filter = Filter
+filter-all = All
+filter-unread = Unread
