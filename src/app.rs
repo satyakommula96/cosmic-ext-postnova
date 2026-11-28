@@ -542,11 +542,13 @@ impl cosmic::Application for App {
         // Built inside `responsive` so the pane's real width is known; it is
         // recorded for the next render and used to fit the email.
         let measured = self.reader_measured.clone();
-        let reader: Element<'_, Message> = cosmic::iced::widget::responsive(move |size| {
-            measured.set(size.width);
-            let content = match &self.composer {
-                Some(composer) => composer.view().map(Message::Composer),
-                None => reader::view(
+        // The composer stays outside `responsive`, which rebuilds its content
+        // on layout and would reset the text fields' focus and cursor.
+        let reader: Element<'_, Message> = match &self.composer {
+            Some(composer) => composer.view().map(Message::Composer),
+            None => cosmic::iced::widget::responsive(move |size| {
+                measured.set(size.width);
+                let content = reader::view(
                     selected,
                     role,
                     &self.conversation,
@@ -561,14 +563,14 @@ impl cosmic::Application for App {
                         sheet_width: self.sheet_width_for(size.width),
                     },
                     self.settings.chat_view,
-                ),
-            };
-            widget::container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        })
-        .into();
+                );
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            })
+            .into(),
+        };
 
         let sidebar = || {
             sidebar::view(sidebar::SidebarData {

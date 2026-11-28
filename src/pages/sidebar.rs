@@ -255,16 +255,12 @@ fn account_row<'a>(
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .push(
-            widget::text::caption(shorten_email(&account.config.email, fits))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            // Full address; it may break after the "@" onto a second line.
+            widget::text::caption(account.config.email.replacen('@', "@\u{200B}", 1))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
         )
-        .width(Length::Fill)
-        .clip(true);
-    let names = widget::tooltip(
-        names,
-        widget::text::body(account.config.email.as_str()),
-        widget::tooltip::Position::Bottom,
-    );
+        .width(Length::Fill);
+
     let chevron = icon::from_name(if collapsed {
         "pan-end-symbolic"
     } else {
@@ -456,51 +452,4 @@ fn ellipsize(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-/// Shortens an address in the middle of its local part, keeping the
-/// domain readable: `grace.ho…@example-co.org`.
-fn shorten_email(email: &str, max: usize) -> String {
-    if email.chars().count() <= max {
-        return email.to_owned();
-    }
-    let Some((local, domain)) = email.rsplit_once('@') else {
-        return ellipsize(email, max);
-    };
-    let domain_len = domain.chars().count() + 1;
-    if domain_len + 4 > max {
-        return ellipsize(email, max);
-    }
-    let keep = max - domain_len - 1;
-    let start: String = local.chars().take(keep).collect();
-    format!("{start}…@{domain}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shorten_email;
-
-    #[test]
-    fn shortens_addresses_keeping_the_domain() {
-        assert_eq!(
-            shorten_email("grace.hopper1@example-co.org", 40),
-            "grace.hopper1@example-co.org"
-        );
-        assert_eq!(
-            shorten_email("grace.hopper1@example-co.org", 24),
-            "grace.ho…@example-co.org"
-        );
-        assert_eq!(
-            shorten_email("grace.hopper1@example-co.org", 24)
-                .chars()
-                .count(),
-            24
-        );
-        assert_eq!(
-            shorten_email("a@very-long-domain-name.example.org", 12)
-                .chars()
-                .count(),
-            12
-        );
-    }
 }
