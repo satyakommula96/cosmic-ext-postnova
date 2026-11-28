@@ -48,13 +48,22 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
     let filter = d.filter.trim().to_lowercase();
     let matches = |label: &str| filter.is_empty() || label.to_lowercase().contains(&filter);
 
-    let compose = widget::button::suggested(fl!("new-message"))
-        .leading_icon(icon::from_name("mail-message-new-symbolic"))
-        .on_press(Message::Compose(ComposeKind::New))
-        .width(Length::Fill);
-    let find = widget::text_input::search_input(fl!("find-folder"), d.filter)
-        .on_input(Message::FolderFilter)
-        .on_clear(Message::FolderFilter(String::new()));
+    let compose = widget::button::custom(
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(icon::from_name("mail-message-new-symbolic").size(18))
+            .push(widget::text::heading(fl!("new-message"))),
+    )
+    .class(cosmic::theme::Button::Suggested)
+    .padding([spacing.space_xs, spacing.space_s])
+    .width(Length::Fill)
+    .on_press(Message::Compose(ComposeKind::New));
+    let mut find = widget::text_input::search_input(fl!("find-folder"), d.filter)
+        .on_input(Message::FolderFilter);
+    if !d.filter.is_empty() {
+        find = find.on_clear(Message::FolderFilter(String::new()));
+    }
 
     let mut list = widget::column::with_capacity(32).spacing(2);
 
@@ -109,19 +118,17 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
             d.account_menu == Some(account.id),
         ));
         if d.account_menu == Some(account.id) {
-            list = list.push(
-                widget::row::with_capacity(2)
-                    .spacing(spacing.space_xxs)
-                    .padding([0, 0, 0, 40])
-                    .push(
-                        widget::button::text(fl!("refresh"))
-                            .on_press(Message::SyncAccount(account.id)),
-                    )
-                    .push(
-                        widget::button::text(fl!("remove-account"))
-                            .on_press(Message::AskRemoveAccount(account.id)),
-                    ),
-            );
+            list = list
+                .push(menu_row(
+                    "view-refresh-symbolic",
+                    fl!("refresh"),
+                    Message::SyncAccount(account.id),
+                ))
+                .push(menu_row(
+                    "user-trash-symbolic",
+                    fl!("remove-account"),
+                    Message::AskRemoveAccount(account.id),
+                ));
         }
         if collapsed {
             continue;
@@ -165,7 +172,7 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
         .padding([spacing.space_s, spacing.space_s])
         .push(compose)
         .push(find)
-        .push(widget::scrollable(list).height(Length::Fill))
+        .push(widget::scrollable(list.padding([0, spacing.space_s, 0, 0])).height(Length::Fill))
         .push(settings)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -232,9 +239,16 @@ fn account_row<'a>(account: &'a Account, collapsed: bool, menu_open: bool) -> El
         }
     }));
     let names = widget::column::with_capacity(2)
-        .push(widget::text::heading(account.config.name.as_str()))
-        .push(widget::text::caption(account.config.email.as_str()))
-        .width(Length::Fill);
+        .push(
+            widget::text::heading(ellipsize(&account.config.name, 20))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        )
+        .push(
+            widget::text::caption(ellipsize(&account.config.email, 24))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
     let chevron = icon::from_name(if collapsed {
         "pan-end-symbolic"
     } else {
@@ -314,13 +328,8 @@ fn pill<'a>(count: u32, selected: bool) -> Element<'a, Message> {
                 let (bg, fg): (Color, Color) = if selected {
                     (cosmic.accent.base.into(), cosmic.accent.on.into())
                 } else {
-                    let mut bg: Color = cosmic
-                        .background(theme.transparent)
-                        .component
-                        .divider
-                        .into();
-                    bg.a = 0.9;
-                    (bg, cosmic.background(theme.transparent).component.on.into())
+                    let on: Color = cosmic.background(theme.transparent).component.on.into();
+                    (Color { a: 0.10, ..on }, on)
                 };
                 cosmic::iced::widget::container::Style {
                     background: Some(bg.into()),
@@ -384,7 +393,7 @@ pub fn folder_label(folder: &Folder) -> String {
 fn role_icon(role: Option<FolderRole>) -> &'static str {
     match role {
         Some(FolderRole::Inbox) => "mail-folder-inbox-symbolic",
-        Some(FolderRole::Drafts) => "document-edit-symbolic",
+        Some(FolderRole::Drafts) => "pencil-symbolic",
         Some(FolderRole::Sent) => "mail-send-symbolic",
         Some(FolderRole::Archive) => "mail-archive-symbolic",
         Some(FolderRole::Junk) => "mail-mark-junk-symbolic",
@@ -404,4 +413,31 @@ fn role_color(role: Option<FolderRole>) -> Option<Color> {
         Some(FolderRole::Trash) => rgb(0xe0, 0x1b, 0x24),
         None => None,
     }
+}
+
+/// A compact menu entry under an account.
+fn menu_row<'a>(icon_name: &'static str, label: String, msg: Message) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    widget::button::custom(
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_s)
+            .align_y(Alignment::Center)
+            .push(icon::from_name(icon_name).size(16))
+            .push(widget::text::body(label)),
+    )
+    .class(row_class(false))
+    .padding([spacing.space_xxs, spacing.space_s, spacing.space_xxs, 44])
+    .width(Length::Fill)
+    .on_press(msg)
+    .into()
+}
+
+/// Shortens text to `max` characters with an ellipsis.
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
