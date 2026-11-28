@@ -22,6 +22,10 @@ pub struct Html<'a> {
     pub pages: &'a HashMap<MessageId, PageState>,
     pub remote_allowed: &'a HashSet<MessageId>,
     pub simple: &'a HashSet<MessageId>,
+    /// Messages whose full recipient list is shown.
+    pub recipients_open: &'a HashSet<MessageId>,
+    /// The user's own addresses, shown as "me".
+    pub me: &'a [String],
 }
 use mail_core::compose::ReplyKind;
 
@@ -208,19 +212,14 @@ fn message_panel<'a>(
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
         .push(sender.width(Length::Fill))
-        .push(widget::text::caption(date));
+        .push(widget::text::caption(date.clone()));
 
     let mut column = widget::column::with_capacity(4).spacing(spacing.space_xs);
     if open {
-        column = column.push(header);
-        let mut who = format!("{} <{}>", m.from.display(), m.from.email);
-        if !m.to.is_empty() {
-            who.push_str(&format!("  →  {}", join(&m.to)));
-        }
         column = column
-            .push(widget::text::caption(who))
-            .push(widget::divider::horizontal::default());
-        column = column.push(body_view(m.id, body, html));
+            .push(sender_header(m, &date, html))
+            .push(widget::divider::horizontal::default())
+            .push(body_view(m.id, body, html));
     } else {
         let preview = match body {
             Some(BodyState::Loaded(body, _)) => mail_core::parse::preview(&body.text),
@@ -248,6 +247,103 @@ fn message_panel<'a>(
             .width(Length::Fill)
             .into()
     }
+}
+
+/// Avatar, sender, address and a short "to me, Ada and 3 others" line that
+/// expands into the full To and Cc lists.
+fn sender_header<'a>(m: &'a MessageSummary, date: &str, ctx: Html<'a>) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let is_me = |a: &Address| ctx.me.iter().any(|me| me.eq_ignore_ascii_case(&a.email));
+    let name = |a: &Address| {
+        if is_me(a) {
+            fl!("me")
+        } else {
+            a.display().to_owned()
+        }
+    };
+
+    let top = widget::row::with_capacity(2)
+        .spacing(spacing.space_xs)
+        .align_y(Alignment::Center)
+        .push(widget::text::heading(m.from.display()).width(Length::Fill))
+        .push(widget::text::caption(date.to_owned()));
+
+    let everyone: Vec<&Address> = m.to.iter().chain(&m.cc).collect();
+    let open = ctx.recipients_open.contains(&m.id);
+    let mut details = widget::column::with_capacity(3).spacing(2).push(top);
+    if m.from.name.as_deref().is_some_and(|n| !n.is_empty()) {
+        details = details.push(widget::text::caption(m.from.email.as_str()));
+    }
+
+    if !everyone.is_empty() {
+        // Me first, then the others in order.
+        let mut names: Vec<String> = everyone
+            .iter()
+            .filter(|a| is_me(a))
+            .map(|a| name(a))
+            .take(1)
+            .collect();
+        names.extend(everyone.iter().filter(|a| !is_me(a)).map(|a| name(a)));
+        const SHOWN: usize = 3;
+        let summary = if names.len() <= SHOWN {
+            fl!("to-list", names = names.join(", "))
+        } else {
+            let more = (names.len() - SHOWN) as i64;
+            fl!(
+                "to-list-more",
+                names = names[..SHOWN].join(", "),
+                count = more
+            )
+        };
+        let toggle = widget::button::text(if open {
+            fl!("hide-details")
+        } else {
+            fl!("details")
+        })
+        .on_press(Message::ToggleRecipients(m.id));
+        details = details.push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xxs)
+                .align_y(Alignment::Center)
+                .push(widget::text::caption(summary))
+                .push(toggle),
+        );
+        if open {
+            let list = |label: String, people: &'a [Address]| -> Option<Element<'a, Message>> {
+                if people.is_empty() {
+                    return None;
+                }
+                let text = people
+                    .iter()
+                    .map(|a| match a.name.as_deref().filter(|n| !n.is_empty()) {
+                        Some(n) => format!("{n} <{}>", a.email),
+                        None => a.email.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(
+                    widget::row::with_capacity(2)
+                        .spacing(spacing.space_xs)
+                        .push(widget::text::caption_heading(label).width(Length::Fixed(28.0)))
+                        .push(widget::text::caption(text).width(Length::Fill))
+                        .into(),
+                )
+            };
+            if let Some(to) = list(fl!("to"), &m.to) {
+                details = details.push(to);
+            }
+            if let Some(cc) = list(fl!("cc"), &m.cc) {
+                details = details.push(cc);
+            }
+        }
+    }
+
+    widget::row::with_capacity(2)
+        .spacing(spacing.space_s)
+        .align_y(Alignment::Start)
+        .push(super::message_list::avatar(m.from.display(), &m.from.email))
+        .push(details.width(Length::Fill))
+        .into()
 }
 
 fn body_view<'a>(
@@ -309,14 +405,6 @@ fn body_view<'a>(
             col.into()
         }
     }
-}
-
-fn join(addresses: &[Address]) -> String {
-    addresses
-        .iter()
-        .map(Address::display)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn human_size(bytes: usize) -> String {

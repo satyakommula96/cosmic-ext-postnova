@@ -257,7 +257,7 @@ fn card_class(selected: bool) -> cosmic::theme::Button {
 }
 
 /// A coloured circle with the sender's initials.
-fn avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
+pub(crate) fn avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
     const PALETTE: [[u8; 3]; 8] = [
         [0x3d, 0x7e, 0xd9],
         [0x2a, 0x9d, 0x8f],

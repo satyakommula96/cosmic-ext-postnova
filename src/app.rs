@@ -130,6 +130,9 @@ pub enum Message {
     StartResize(Splitter),
     PointerMoved(f32),
     EndResize,
+    ToggleRecipients(MessageId),
+    /// The reader width stopped changing (debounce generation).
+    SettleWidth(u64),
     SetCompactList(bool),
 }
 
@@ -175,6 +178,12 @@ pub struct App {
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
     resizing: Option<Splitter>,
+    recipients_open: HashSet<MessageId>,
+    /// Reader width renders are made for; follows the real width once it
+    /// stops changing, so resizing does not re-render at every step.
+    render_width: u32,
+    width_gen: u64,
+    my_addresses: Vec<String>,
 }
 
 impl cosmic::Application for App {
@@ -231,6 +240,10 @@ impl cosmic::Application for App {
             hover: None,
             window_width: 1280.0,
             resizing: None,
+            recipients_open: HashSet::new(),
+            render_width: 0,
+            width_gen: 0,
+            my_addresses: Vec::new(),
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -465,6 +478,8 @@ impl cosmic::Application for App {
                 pages: &self.pages,
                 remote_allowed: &self.remote_allowed,
                 simple: &self.simple_view,
+                recipients_open: &self.recipients_open,
+                me: &self.my_addresses,
             },
         );
 
@@ -679,7 +694,10 @@ impl App {
                 };
             }
             Message::FolderFilter(text) => self.folder_filter = text,
-            Message::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+            Message::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                return self.settle_width_later();
+            }
             Message::LoadImages(id) => {
                 tracing::info!(message = id, "remote images allowed for this message");
                 self.remote_allowed.insert(id);
@@ -722,7 +740,20 @@ impl App {
                     }
                 }
             }
-            Message::WindowResized(width) => self.window_width = width,
+            Message::WindowResized(width) => {
+                self.window_width = width;
+                return self.settle_width_later();
+            }
+            Message::SettleWidth(generation) => {
+                if generation == self.width_gen && self.resizing.is_none() {
+                    self.render_width = self.reader_width();
+                }
+            }
+            Message::ToggleRecipients(id) => {
+                if !self.recipients_open.remove(&id) {
+                    self.recipients_open.insert(id);
+                }
+            }
             Message::StartResize(which) => self.resizing = Some(which),
             Message::PointerMoved(x) => {
                 let sidebar = if self.show_sidebar {
@@ -745,6 +776,7 @@ impl App {
             Message::EndResize => {
                 if self.resizing.take().is_some() {
                     self.settings.save();
+                    return self.settle_width_later();
                 }
             }
             Message::CopyCode(code) => {
@@ -1250,9 +1282,25 @@ impl App {
 
     /// Starts renders for expanded HTML messages that have none for the
     /// current width, scale and image setting.
+    /// Re-measures the reader width once it has been stable for a moment.
+    fn settle_width_later(&mut self) -> Task<Message> {
+        self.width_gen += 1;
+        let generation = self.width_gen;
+        cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Message::SettleWidth(generation)
+        })
+    }
+
     fn render_missing(&mut self) -> Task<Message> {
+        if self.resizing.is_some() {
+            return Task::none();
+        }
+        if self.render_width == 0 {
+            self.render_width = self.reader_width();
+        }
         let base = mail_render::Options {
-            width: self.reader_width(),
+            width: self.render_width,
             scale: self.core.scale_factor(),
             allow_remote: false,
         };
@@ -1374,6 +1422,11 @@ impl App {
     fn reload(&mut self) {
         let Ok(service) = &self.service else { return };
         self.accounts = service.accounts().unwrap_or_default();
+        self.my_addresses = self
+            .accounts
+            .iter()
+            .map(|a| a.config.email.clone())
+            .collect();
         self.rebuild_nav();
         self.reload_messages();
     }

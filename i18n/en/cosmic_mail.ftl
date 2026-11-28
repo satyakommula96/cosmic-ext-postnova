@@ -125,3 +125,11 @@ load-images = Load images
 simple-view = Simple view
 original-view = Original view
 page-truncated = This message is very long and was cut off. Use the simple view to read all of it.
+me = me
+to-list = to { $names }
+to-list-more = to { $names } and { $count ->
+    [one] 1 other
+   *[other] { $count } others
+}
+details = Details
+hide-details = Hide details
