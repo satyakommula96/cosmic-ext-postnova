@@ -134,6 +134,7 @@ pub enum Message {
     CopyCode(String),
     LoadImages(MessageId),
     ToggleSimpleView(MessageId),
+    ToggleActualSize(MessageId),
     PageHover(MessageId, cosmic::iced::Point),
     PageClick(MessageId),
     PageRendered(MessageId, Result<mail_render::Page, String>),
@@ -196,6 +197,8 @@ pub struct App {
     remote_allowed: HashSet<MessageId>,
     /// HTML messages shown in the simple (native text) view.
     simple_view: HashSet<MessageId>,
+    /// HTML messages shown at actual size (scrolling sideways).
+    actual_size: HashSet<MessageId>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
@@ -265,6 +268,7 @@ impl cosmic::Application for App {
             pages: HashMap::new(),
             remote_allowed: HashSet::new(),
             simple_view: HashSet::new(),
+            actual_size: HashSet::new(),
             hover: None,
             window_width: 1280.0,
             resizing: None,
@@ -571,6 +575,7 @@ impl cosmic::Application for App {
                         recipients_open: &self.recipients_open,
                         me: &self.my_addresses,
                         sheet_width: self.sheet_width_for(size.width),
+                        actual_size: &self.actual_size,
                     },
                     self.settings.chat_view,
                 );
@@ -894,6 +899,11 @@ impl App {
                 tracing::info!(message = id, "remote images allowed for this message");
                 self.remote_allowed.insert(id);
             }
+            Message::ToggleActualSize(id) => {
+                if !self.actual_size.remove(&id) {
+                    self.actual_size.insert(id);
+                }
+            }
             Message::ToggleSimpleView(id) => {
                 if !self.simple_view.remove(&id) {
                     self.simple_view.insert(id);
@@ -910,7 +920,8 @@ impl App {
                 // The page may be shown scaled down to fit the pane.
                 let factor = match self.pages.get(&id) {
                     Some(PageState::Ready(page)) => {
-                        page.width / page.display_width(self.sheet_width())
+                        page.width
+                            / page.display_width(self.sheet_width(), self.actual_size.contains(&id))
                     }
                     _ => 1.0,
                 };

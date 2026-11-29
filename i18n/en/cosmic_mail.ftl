@@ -173,3 +173,5 @@ attach-files = Attach files
 attachments-too-large = “{ $name }” was not attached: attachments are limited to 25 MB in total.
 file-picker-failed = The file picker could not be opened ({ $error }).
 file-read-failed = Could not read “{ $name }” ({ $error }).
+fit-width = Fit width
+actual-size = 100%

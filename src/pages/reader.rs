@@ -28,6 +28,8 @@ pub struct Html<'a> {
     pub me: &'a [String],
     /// Width available to a rendered email, in logical pixels.
     pub sheet_width: f32,
+    /// Messages shown at actual size instead of fitted to the pane.
+    pub actual_size: &'a HashSet<MessageId>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -404,6 +406,7 @@ fn body_view<'a>(
                     html.remote_allowed.contains(&id),
                     html.sheet_width,
                     sender,
+                    html.actual_size.contains(&id),
                 )),
                 (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
                 _ => None,

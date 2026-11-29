@@ -56,9 +56,19 @@ impl ReadyPage {
 }
 
 impl ReadyPage {
-    /// Width the page is shown at: its own width, or narrower to fit.
-    pub fn display_width(&self, available: f32) -> f32 {
-        self.width.min(available.max(200.0))
+    /// Width the page is shown at: its own width, or narrower to fit
+    /// unless shown at actual size.
+    pub fn display_width(&self, available: f32, actual_size: bool) -> f32 {
+        if actual_size {
+            self.width
+        } else {
+            self.width.min(available.max(200.0))
+        }
+    }
+
+    /// Wider than the pane, so fit/actual size matters.
+    pub fn is_wide(&self, available: f32) -> bool {
+        self.width > available.max(200.0) + 1.0
     }
 }
 
@@ -68,6 +78,7 @@ pub fn view<'a>(
     remote_allowed: bool,
     available: f32,
     sender: &'a str,
+    actual_size: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match state {
@@ -133,17 +144,25 @@ pub fn view<'a>(
                         .class(cosmic::theme::Container::Secondary),
                 );
             }
-            column = column.push(
-                widget::row::with_capacity(2)
-                    .push(widget::space::horizontal())
-                    .push(
-                        widget::button::text(fl!("simple-view"))
-                            .on_press(Message::ToggleSimpleView(id)),
-                    ),
-            );
+            let mut tools = widget::row::with_capacity(3)
+                .spacing(spacing.space_xxs)
+                .push(widget::space::horizontal());
+            if page.is_wide(available) {
+                tools = tools.push(
+                    widget::button::text(if actual_size {
+                        fl!("fit-width")
+                    } else {
+                        fl!("actual-size")
+                    })
+                    .on_press(Message::ToggleActualSize(id)),
+                );
+            }
+            column = column.push(tools.push(
+                widget::button::text(fl!("simple-view")).on_press(Message::ToggleSimpleView(id)),
+            ));
 
             // Never wider than the pane: wide layouts are scaled down.
-            let shown = page.display_width(available);
+            let shown = page.display_width(available, actual_size);
             let factor = shown / page.width;
             let mut sheet =
                 widget::column::with_capacity(page.tiles.len()).width(Length::Fixed(shown));
@@ -158,20 +177,25 @@ pub fn view<'a>(
             let clickable = cosmic::iced::widget::mouse_area(sheet)
                 .on_move(move |p| Message::PageHover(id, p))
                 .on_press(Message::PageClick(id));
-            column = column.push(
-                widget::container(clickable)
-                    .class(cosmic::theme::Container::custom(|_| {
-                        cosmic::iced::widget::container::Style {
-                            background: Some(cosmic::iced::Color::WHITE.into()),
-                            border: cosmic::iced::Border {
-                                radius: 8.0.into(),
-                                ..Default::default()
-                            },
+            let paper = widget::container(clickable)
+                .class(cosmic::theme::Container::custom(|_| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(cosmic::iced::Color::WHITE.into()),
+                        border: cosmic::iced::Border {
+                            radius: 8.0.into(),
                             ..Default::default()
-                        }
-                    }))
-                    .padding(0),
-            );
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .padding(0);
+            // At actual size a wide email scrolls sideways; the vertical
+            // wheel still scrolls the page.
+            column = if actual_size && page.is_wide(available) {
+                column.push(widget::scrollable::horizontal(paper).width(Length::Fill))
+            } else {
+                column.push(paper)
+            };
             if page.truncated {
                 column = column.push(widget::text::caption(fl!("page-truncated")));
             }
