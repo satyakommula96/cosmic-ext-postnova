@@ -11,7 +11,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 

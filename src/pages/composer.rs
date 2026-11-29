@@ -32,7 +32,13 @@ pub enum Msg {
     Emoji(&'static str),
     /// Links in the preview do nothing.
     Ignore,
+    /// Open the file picker (handled by the app).
+    Attach,
+    RemoveAttachment(usize),
 }
+
+/// Most providers refuse messages larger than this.
+pub const MAX_ATTACHMENTS_BYTES: usize = 25 * 1024 * 1024;
 
 /// A formatting button. The editor holds Markdown; sent mail gets HTML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +118,7 @@ pub struct Composer {
     preview: Option<Vec<mail_core::document::Block>>,
     show_emoji: bool,
     paragraph_labels: Vec<String>,
+    pub attachments: Vec<mail_core::models::OutgoingAttachment>,
 }
 
 impl Composer {
@@ -149,6 +156,7 @@ impl Composer {
             saving: false,
             preview: None,
             show_emoji: false,
+            attachments: Vec::new(),
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
                 fl!("heading-1"),
@@ -193,6 +201,7 @@ impl Composer {
                 references: self.references.clone(),
                 draft_id: None,
                 html: self.html(),
+                attachments: self.attachments.clone(),
             },
         ))
     }
@@ -274,6 +283,20 @@ impl Composer {
         }
     }
 
+    /// Adds files, refusing any that would push the total over the limit.
+    pub fn add_attachments(&mut self, files: Vec<mail_core::models::OutgoingAttachment>) {
+        let mut total: usize = self.attachments.iter().map(|a| a.data.len()).sum();
+        for file in files {
+            if total + file.data.len() > MAX_ATTACHMENTS_BYTES {
+                self.error = Some(fl!("attachments-too-large", name = file.name.clone()));
+                continue;
+            }
+            total += file.data.len();
+            self.attachments.push(file);
+            self.dirty = true;
+        }
+    }
+
     /// The account the message goes out from.
     pub fn account_id(&self) -> Option<AccountId> {
         self.account_ids.get(self.account).copied()
@@ -317,7 +340,13 @@ impl Composer {
                 };
             }
             Msg::ToggleEmoji => self.show_emoji = !self.show_emoji,
-            Msg::Ignore => {}
+            Msg::Ignore | Msg::Attach => {}
+            Msg::RemoveAttachment(i) => {
+                if i < self.attachments.len() {
+                    self.attachments.remove(i);
+                    self.dirty = true;
+                }
+            }
             Msg::Emoji(e) => {
                 self.paste(e);
                 self.dirty = true;
@@ -360,6 +389,7 @@ impl Composer {
                 references: self.references.clone(),
                 draft_id: self.saved_at.is_some().then(|| self.draft_id.clone()),
                 html: self.html(),
+                attachments: self.attachments.clone(),
             },
         ))
     }
@@ -549,6 +579,11 @@ impl Composer {
             .padding([spacing.space_s, spacing.space_m])
             .push(send)
             .push(
+                widget::button::icon(icon::from_name("mail-attachment-symbolic"))
+                    .tooltip(fl!("attach-files"))
+                    .on_press(Msg::Attach),
+            )
+            .push(
                 widget::button::standard(if self.saving {
                     fl!("saving")
                 } else {
@@ -568,6 +603,39 @@ impl Composer {
                     .tooltip(fl!("discard"))
                     .on_press(Msg::Discard),
             );
+        if !self.attachments.is_empty() {
+            let mut chips: Vec<Element<'_, Msg>> = Vec::new();
+            for (i, file) in self.attachments.iter().enumerate() {
+                chips.push(
+                    widget::container(
+                        widget::row::with_capacity(3)
+                            .spacing(spacing.space_xxs)
+                            .align_y(Alignment::Center)
+                            .push(icon::from_name("mail-attachment-symbolic").size(14))
+                            .push(widget::text::caption(format!(
+                                "{} ({})",
+                                file.name,
+                                human_size(file.data.len())
+                            )))
+                            .push(
+                                widget::button::icon(icon::from_name("window-close-symbolic"))
+                                    .extra_small()
+                                    .tooltip(fl!("remove"))
+                                    .on_press(Msg::RemoveAttachment(i)),
+                            ),
+                    )
+                    .padding([2, spacing.space_xs])
+                    .class(cosmic::theme::Container::Secondary)
+                    .into(),
+                );
+            }
+            let chips = widget::flex_row(chips)
+                .row_spacing(spacing.space_xxs)
+                .column_spacing(spacing.space_xxs);
+            card = card
+                .push(divider())
+                .push(widget::container(chips).padding([spacing.space_xs, spacing.space_m]));
+        }
         card = card.push(divider()).push(footer);
 
         widget::container(
@@ -593,4 +661,12 @@ fn new_draft_id(email: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{nanos:x}.{:x}.draft@{domain}", std::process::id())
+}
+
+fn human_size(bytes: usize) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
 }

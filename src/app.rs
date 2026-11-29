@@ -150,6 +150,7 @@ pub enum Message {
     /// Autosave timer for edit generation `u64`.
     AutoSave(u64),
     EditDraft(MessageSummary, Result<MessageBody, String>),
+    FilesAttached(Result<Vec<mail_core::models::OutgoingAttachment>, String>),
     ToggleFilters,
     /// Always load remote images from this sender (or domain when `true`).
     TrustImages(String, bool),
@@ -741,6 +742,19 @@ impl App {
                 }
             }
             Message::Composer(composer::Msg::SaveDraft) => return self.save_draft(true),
+            Message::Composer(composer::Msg::Attach) => {
+                return cosmic::task::future(
+                    async move { Message::FilesAttached(pick_files().await) },
+                );
+            }
+            Message::FilesAttached(result) => match (result, &mut self.composer) {
+                (Ok(files), Some(composer)) => {
+                    tracing::debug!(count = files.len(), "files attached");
+                    composer.add_attachments(files);
+                }
+                (Err(e), Some(composer)) => composer.error = Some(e),
+                _ => {}
+            },
             Message::AutoSave(generation) => {
                 if generation == self.compose_gen
                     && self
@@ -1848,4 +1862,37 @@ fn splitter<'a>(which: Splitter, active: Option<Splitter>) -> Element<'a, Messag
         .interaction(cosmic::iced::mouse::Interaction::ResizingHorizontally)
         .on_press(Message::StartResize(which))
         .into()
+}
+
+/// Asks for files with the desktop's file picker and reads them.
+async fn pick_files() -> Result<Vec<mail_core::models::OutgoingAttachment>, String> {
+    use cosmic::dialog::file_chooser::{self, open::Dialog};
+    let response = match Dialog::new().title(fl!("attach-files")).open_files().await {
+        Ok(response) => response,
+        Err(file_chooser::Error::Cancelled) => return Ok(vec![]),
+        Err(e) => return Err(fl!("file-picker-failed", error = e.to_string())),
+    };
+    let mut files = Vec::new();
+    for url in response.urls() {
+        let Ok(path) = url.to_file_path() else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        let data = tokio::fs::read(&path).await.map_err(|e| {
+            fl!(
+                "file-read-failed",
+                name = name.clone(),
+                error = e.to_string()
+            )
+        })?;
+        files.push(mail_core::models::OutgoingAttachment {
+            mime_type: mail_core::models::guess_mime(&name).to_owned(),
+            name,
+            data: std::sync::Arc::new(data),
+        });
+    }
+    Ok(files)
 }

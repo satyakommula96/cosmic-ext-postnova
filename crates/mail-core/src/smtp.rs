@@ -16,16 +16,37 @@ pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
     with_body(headers(account, out)?, out)
 }
 
-/// Plain text, or plain text plus HTML when the message is formatted.
+/// Plain text, or plain text plus HTML when the message is formatted, and
+/// the attachments after it.
 fn with_body(builder: lettre::message::MessageBuilder, out: &Outgoing) -> Result<Message> {
-    let built = match &out.html {
-        Some(html) => builder.multipart(MultiPart::alternative_plain_html(
-            out.text.clone(),
-            html.clone(),
-        )),
-        None => builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(out.text.clone()),
+    use lettre::message::{Attachment, SinglePart};
+    let built = if out.attachments.is_empty() {
+        match &out.html {
+            Some(html) => builder.multipart(MultiPart::alternative_plain_html(
+                out.text.clone(),
+                html.clone(),
+            )),
+            None => builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(out.text.clone()),
+        }
+    } else {
+        let mut mixed = match &out.html {
+            Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
+                out.text.clone(),
+                html.clone(),
+            )),
+            None => MultiPart::mixed().singlepart(SinglePart::plain(out.text.clone())),
+        };
+        for file in &out.attachments {
+            let content_type = ContentType::parse(&file.mime_type).unwrap_or_else(|_| {
+                ContentType::parse("application/octet-stream").expect("valid MIME type")
+            });
+            mixed = mixed.singlepart(
+                Attachment::new(file.name.clone()).body(file.data.as_ref().clone(), content_type),
+            );
+        }
+        builder.multipart(mixed)
     };
     built.map_err(|e| Error::Message(e.to_string()))
 }
@@ -197,6 +218,37 @@ mod tests {
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("text/plain") && raw.contains("text/html"));
         assert!(raw.contains("<strong>hi</strong>"));
+    }
+
+    #[test]
+    fn attachments_go_out_as_mixed_parts() {
+        let account = guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "ada@example.org".into(),
+            }],
+            text: "See attached".into(),
+            attachments: vec![crate::models::OutgoingAttachment {
+                name: "report.pdf".into(),
+                mime_type: "application/pdf".into(),
+                data: std::sync::Arc::new(b"%PDF-1.4 test".to_vec()),
+            }],
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build(&account, &out).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/mixed"));
+        assert!(raw.contains("application/pdf"));
+        assert!(raw.contains("report.pdf"));
+        // The parser sees it as an attachment again.
+        let parsed = crate::parse::body(1, raw.as_bytes());
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].name, "report.pdf");
+        assert!(parsed.text.contains("See attached"));
+        assert_eq!(
+            crate::models::guess_mime("Q3.XLSX"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
     }
 
     #[test]
