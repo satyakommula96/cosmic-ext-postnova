@@ -175,3 +175,5 @@ file-picker-failed = The file picker could not be opened ({ $error }).
 file-read-failed = Could not read “{ $name }” ({ $error }).
 fit-width = Fit width
 actual-size = 100%
+show-quoted = - Show quoted text -
+hide-quoted = - Hide quoted text -

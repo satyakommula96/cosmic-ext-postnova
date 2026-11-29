@@ -28,8 +28,12 @@ pub struct Html<'a> {
     pub me: &'a [String],
     /// Width available to a rendered email, in logical pixels.
     pub sheet_width: f32,
-    /// Messages shown at actual size instead of fitted to the pane.
+    /// Messages fitted to the pane width instead of shown at 100%.
     pub fit_width: &'a HashSet<MessageId>,
+    /// Replies whose quoted history is shown.
+    pub show_quoted: &'a HashSet<MessageId>,
+    /// The open conversation has more than one message.
+    pub in_thread: bool,
 }
 use mail_core::compose::ReplyKind;
 
@@ -256,7 +260,7 @@ fn message_panel<'a>(
             .push(body_view(m.id, &m.from.email, body, html));
     } else {
         let preview = match body {
-            Some(BodyState::Loaded(body, _)) => mail_core::parse::preview(&body.text),
+            Some(BodyState::Loaded(body, ..)) => mail_core::parse::preview(&body.text),
             _ => m.preview.clone(),
         };
         column = column.push(header);
@@ -391,7 +395,21 @@ fn body_view<'a>(
     match body {
         None | Some(BodyState::Loading) => widget::text::body(fl!("loading")).into(),
         Some(BodyState::Failed(e)) => widget::warning(e.as_str()).into(),
-        Some(BodyState::Loaded(body, blocks)) => {
+        Some(BodyState::Loaded(body, all_blocks, reply_only)) => {
+            // In a conversation, hide quoted history unless asked to show it.
+            let hide_quoted = html.in_thread && !html.show_quoted.contains(&id);
+            let blocks = match (hide_quoted, reply_only) {
+                (true, Some(reply)) => reply,
+                _ => all_blocks,
+            };
+            let quote_toggle = (html.in_thread && reply_only.is_some()).then(|| {
+                widget::button::text(if hide_quoted {
+                    fl!("show-quoted")
+                } else {
+                    fl!("hide-quoted")
+                })
+                .on_press(Message::ToggleQuoted(id))
+            });
             let rendered = match (&body.html, html.simple.contains(&id), html.pages.get(&id)) {
                 (Some(_), false, Some(PageState::Failed(e))) => Some(
                     widget::column::with_capacity(2)
@@ -431,6 +449,9 @@ fn body_view<'a>(
             let mut col = widget::column::with_capacity(3)
                 .spacing(spacing.space_m)
                 .push(content);
+            if let Some(toggle) = quote_toggle {
+                col = col.push(toggle);
+            }
             if !body.attachments.is_empty() {
                 col = col.push(widget::text::heading(fl!("attachments")));
                 for a in &body.attachments {
@@ -467,7 +488,7 @@ fn chat_bubble<'a>(
         .iter()
         .any(|me| me.eq_ignore_ascii_case(&m.from.email));
     let text = match body {
-        Some(BodyState::Loaded(body, _)) => {
+        Some(BodyState::Loaded(body, ..)) => {
             let fresh = chat_text(&mail_core::parse::strip_quoted(&body.text));
             let fresh = if fresh.is_empty() {
                 body.text.trim().to_owned()

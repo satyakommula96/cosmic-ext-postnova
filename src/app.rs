@@ -36,7 +36,13 @@ const CONVERSATION_PRELOAD: usize = 25;
 
 pub enum BodyState {
     Loading,
-    Loaded(MessageBody, Vec<mail_core::document::Block>),
+    /// The body, its blocks for the simple view, and the blocks of just the
+    /// new text when the message quotes earlier ones.
+    Loaded(
+        MessageBody,
+        Vec<mail_core::document::Block>,
+        Option<Vec<mail_core::document::Block>>,
+    ),
     Failed(String),
 }
 
@@ -47,7 +53,16 @@ impl BodyState {
             Some(html) => mail_core::document::from_html(html),
             None => mail_core::document::from_plain(&body.text),
         };
-        BodyState::Loaded(body, blocks)
+        let reply_only = match &body.html {
+            Some(html) => mail_core::document::strip_quoted_html(html)
+                .map(|h| mail_core::document::from_html(&h)),
+            None => {
+                let fresh = mail_core::parse::strip_quoted(&body.text);
+                (!fresh.is_empty() && fresh.trim() != body.text.trim())
+                    .then(|| mail_core::document::from_plain(&fresh))
+            }
+        };
+        BodyState::Loaded(body, blocks, reply_only)
     }
 }
 
@@ -135,6 +150,7 @@ pub enum Message {
     LoadImages(MessageId),
     ToggleSimpleView(MessageId),
     ToggleActualSize(MessageId),
+    ToggleQuoted(MessageId),
     PageHover(MessageId, cosmic::iced::Point),
     PageClick(MessageId),
     PageRendered(MessageId, Result<mail_render::Page, String>),
@@ -199,6 +215,8 @@ pub struct App {
     simple_view: HashSet<MessageId>,
     /// HTML messages shown at actual size (scrolling sideways).
     fit_width: HashSet<MessageId>,
+    /// Replies in a conversation whose quoted history is shown.
+    show_quoted: HashSet<MessageId>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
@@ -271,6 +289,7 @@ impl cosmic::Application for App {
             remote_allowed: HashSet::new(),
             simple_view: HashSet::new(),
             fit_width: HashSet::new(),
+            show_quoted: HashSet::new(),
             hover: None,
             window_width: 1280.0,
             resizing: None,
@@ -579,6 +598,8 @@ impl cosmic::Application for App {
                         me: &self.my_addresses,
                         sheet_width: self.sheet_width_for(size.width),
                         fit_width: &self.fit_width,
+                        show_quoted: &self.show_quoted,
+                        in_thread: self.conversation.len() > 1,
                     },
                     self.settings.chat_view,
                 );
@@ -901,6 +922,13 @@ impl App {
             Message::LoadImages(id) => {
                 tracing::info!(message = id, "remote images allowed for this message");
                 self.remote_allowed.insert(id);
+            }
+            Message::ToggleQuoted(id) => {
+                if !self.show_quoted.remove(&id) {
+                    self.show_quoted.insert(id);
+                }
+                // Rendered again with or without the quoted part.
+                self.pages.remove(&id);
             }
             Message::ToggleActualSize(id) => {
                 if !self.fit_width.remove(&id) {
@@ -1488,7 +1516,7 @@ impl App {
                 .find(|m| m.id == id)?
                 .clone();
             let text = match self.bodies.get(&id) {
-                Some(BodyState::Loaded(body, _)) => body.text.clone(),
+                Some(BodyState::Loaded(body, ..)) => body.text.clone(),
                 _ => self
                     .service
                     .as_ref()
@@ -1620,7 +1648,7 @@ impl App {
             if self.simple_view.contains(&id) {
                 continue;
             }
-            let Some(BodyState::Loaded(body, _)) = self.bodies.get(&id) else {
+            let Some(BodyState::Loaded(body, ..)) = self.bodies.get(&id) else {
                 continue;
             };
             let Some(html) = &body.html else { continue };
@@ -1642,7 +1670,18 @@ impl App {
             if current == Some(options) {
                 continue;
             }
-            let html = mail_render::inline_cid_images(html, &body.inline_images);
+            // In a conversation, replies show without the quoted history
+            // (earlier messages are right above) unless asked for.
+            let source = match (
+                self.conversation.len() > 1 && !self.show_quoted.contains(&id),
+                self.bodies.get(&id),
+            ) {
+                (true, Some(BodyState::Loaded(_, _, Some(_)))) => {
+                    mail_core::document::strip_quoted_html(html).unwrap_or_else(|| html.clone())
+                }
+                _ => html.clone(),
+            };
+            let html = mail_render::inline_cid_images(&source, &body.inline_images);
             self.pages.insert(id, PageState::Rendering(options));
             let renderer = self.renderer.clone();
             tasks.push(cosmic::task::future(async move {

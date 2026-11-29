@@ -598,3 +598,90 @@ mod tests {
         let _ = from_html(&html);
     }
 }
+
+/// The reply without its quoted history, if the HTML has any: Gmail's
+/// `gmail_quote`, Thunderbird/Apple `blockquote type="cite"` with the
+/// `moz-cite-prefix` line, Outlook's `divRplyFwdMsg` block and everything
+/// after it, and Yahoo's `yahoo_quoted`. `None` when nothing was quoted.
+pub fn strip_quoted_html(html: &str) -> Option<String> {
+    let mut doc = Html::parse_document(html);
+    let mut remove = Vec::new();
+    for node in doc.tree.nodes() {
+        let Node::Element(el) = node.value() else {
+            continue;
+        };
+        let classes: Vec<&str> = el.attr("class").unwrap_or("").split_whitespace().collect();
+        let id = el.attr("id").unwrap_or("");
+        let quoted = classes
+            .iter()
+            .any(|c| matches!(*c, "gmail_quote" | "moz-cite-prefix" | "yahoo_quoted"))
+            || (el.name() == "blockquote"
+                && el
+                    .attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("cite")));
+        if quoted {
+            remove.push(node.id());
+        }
+        // Outlook: the header block, everything after it, and the rule before it.
+        if id == "divRplyFwdMsg" || id == "appendonsend" {
+            remove.push(node.id());
+            let mut next = node.next_sibling();
+            while let Some(n) = next {
+                remove.push(n.id());
+                next = n.next_sibling();
+            }
+            if let Some(prev) = node.prev_siblings().find(|n| n.value().is_element())
+                && matches!(prev.value(), Node::Element(e) if e.name() == "hr")
+            {
+                remove.push(prev.id());
+            }
+        }
+    }
+    if remove.is_empty() {
+        return None;
+    }
+    for id in remove {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+    Some(doc.html())
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    fn text(html: &str) -> String {
+        from_html(html)
+            .iter()
+            .map(Block::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn strips_common_reply_formats() {
+        let gmail = r#"<div>Debian12 passes.</div><div class="gmail_quote"><div class="gmail_attr">On Thu, Ada wrote:</div><blockquote>old</blockquote></div>"#;
+        let t = text(&strip_quoted_html(gmail).unwrap());
+        assert!(t.contains("Debian12 passes.") && !t.contains("old") && !t.contains("wrote"));
+
+        let thunderbird = r#"<p>Yes.</p><div class="moz-cite-prefix">On Mon, Bob wrote:</div><blockquote type="cite">earlier</blockquote>"#;
+        let t = text(&strip_quoted_html(thunderbird).unwrap());
+        assert!(t.contains("Yes.") && !t.contains("earlier") && !t.contains("wrote"));
+
+        let outlook = r#"<div><p>Approved.</p><hr><div id="divRplyFwdMsg"><b>From:</b> Bob</div><div>Please approve</div></div>"#;
+        let t = text(&strip_quoted_html(outlook).unwrap());
+        assert!(t.contains("Approved.") && !t.contains("Please approve") && !t.contains("From:"));
+    }
+
+    #[test]
+    fn leaves_unquoted_mail_alone() {
+        assert!(
+            strip_quoted_html(
+                "<p>Just a note.</p><blockquote>a real quote in the text</blockquote>"
+            )
+            .is_none()
+        );
+    }
+}
