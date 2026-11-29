@@ -75,55 +75,72 @@ pub fn view<'a>(
         PageState::Failed(e) => widget::warning(fl!("render-failed", error = e.as_str())).into(),
         PageState::Ready(page) => {
             let mut column = widget::column::with_capacity(4).spacing(spacing.space_xs);
-            let mut bar = widget::row::with_capacity(4)
-                .spacing(spacing.space_xs)
-                .align_y(Alignment::Center);
+            // Privacy banner: choices wrap onto new lines instead of squashing.
             if page.blocked > 0 && !remote_allowed {
                 let sender = sender.trim().to_lowercase();
                 let domain = sender
                     .rsplit_once('@')
                     .map(|(_, d)| d.to_owned())
                     .unwrap_or_default();
-                let mut choices = widget::row::with_capacity(3)
-                    .spacing(spacing.space_xxs)
-                    .push(
-                        widget::button::standard(fl!("load-images"))
-                            .on_press(Message::LoadImages(id)),
-                    );
+                let choice = |label: String, msg: Message| -> Element<'a, Message> {
+                    widget::button::custom(
+                        widget::text::body(label)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .class(cosmic::theme::Button::Text)
+                    .padding([spacing.space_xxs, spacing.space_xs])
+                    .on_press(msg)
+                    .into()
+                };
+                let mut choices: Vec<Element<'a, Message>> = vec![
+                    widget::button::standard(fl!("load-images"))
+                        .on_press(Message::LoadImages(id))
+                        .into(),
+                ];
                 if !sender.is_empty() {
-                    choices = choices.push(
-                        widget::button::text(fl!("always-from", who = sender.clone()))
-                            .on_press(Message::TrustImages(sender.clone(), false)),
-                    );
+                    choices.push(choice(
+                        fl!("always-from", who = sender.clone()),
+                        Message::TrustImages(sender.clone(), false),
+                    ));
                 }
                 if !domain.is_empty() {
-                    choices = choices.push(
-                        widget::button::text(fl!("always-from", who = domain.clone()))
-                            .on_press(Message::TrustImages(domain, true)),
-                    );
+                    choices.push(choice(
+                        fl!("always-from", who = format!("@{domain}")),
+                        Message::TrustImages(domain, true),
+                    ));
                 }
                 let banner = widget::column::with_capacity(2)
-                    .spacing(spacing.space_xxs)
+                    .spacing(spacing.space_xs)
                     .push(
                         widget::row::with_capacity(2)
                             .spacing(spacing.space_xs)
                             .align_y(Alignment::Center)
                             .push(icon::from_name("security-high-symbolic").size(16))
-                            .push(widget::text::caption(fl!(
+                            .push(widget::text::body(fl!(
                                 "remote-blocked",
                                 count = page.blocked
                             ))),
                     )
-                    .push(choices)
-                    .width(Length::Fill);
-                bar = bar.push(banner);
-            } else {
-                bar = bar.push(widget::space::horizontal());
+                    .push(
+                        widget::flex_row(choices)
+                            .row_spacing(spacing.space_xxs)
+                            .column_spacing(spacing.space_xs),
+                    );
+                column = column.push(
+                    widget::container(banner)
+                        .padding(spacing.space_s)
+                        .width(Length::Fill)
+                        .class(cosmic::theme::Container::Secondary),
+                );
             }
-            bar = bar.push(
-                widget::button::text(fl!("simple-view")).on_press(Message::ToggleSimpleView(id)),
+            column = column.push(
+                widget::row::with_capacity(2)
+                    .push(widget::space::horizontal())
+                    .push(
+                        widget::button::text(fl!("simple-view"))
+                            .on_press(Message::ToggleSimpleView(id)),
+                    ),
             );
-            column = column.push(bar);
 
             // Never wider than the pane: wide layouts are scaled down.
             let shown = page.display_width(available);
