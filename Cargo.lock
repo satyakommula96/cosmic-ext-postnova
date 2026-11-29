@@ -4447,6 +4447,7 @@ dependencies = [
  "mail-core",
  "reqwest",
  "rusqlite",
+ "stylo",
  "tokio",
  "tracing",
 ]

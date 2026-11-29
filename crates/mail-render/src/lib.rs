@@ -227,6 +227,12 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
     let mut doc = HtmlDocument::from_html(&source, config).into_inner();
     doc.resolve(0.0);
 
+    // Scroll areas inside the email cannot scroll in a painted page, so they
+    // are expanded to show all of their content.
+    if expand_scroll_areas(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Let allowed downloads arrive before painting.
     if options.allow_remote {
         let deadline = Instant::now() + REMOTE_WAIT;
@@ -317,6 +323,48 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
         truncated,
     };
     (doc, page)
+}
+
+/// Makes `overflow: auto/scroll` elements grow to their content. Returns how
+/// many were changed. `hidden` and `clip` are left alone: emails use them
+/// on purpose (e.g. to hide preheader text).
+fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use style::values::computed::Overflow;
+    let scrolls = |o: Overflow| matches!(o, Overflow::Scroll | Overflow::Auto);
+    let targets: Vec<(blitz_traits::node_id::NodeId, bool, bool, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let element = node.element_data()?;
+            let styles = node.primary_styles()?;
+            let (x, y) = (scrolls(styles.clone_overflow_x()), scrolls(styles.clone_overflow_y()));
+            let tag = AsRef::<str>::as_ref(&element.name.local).to_owned();
+            // The root and body scroll the page itself.
+            if !(x || y) || tag == "html" || tag == "body" {
+                return None;
+            }
+            Some((id, x, y, element.attr(blitz_dom::local_name!("style")).unwrap_or("").to_owned()))
+        })
+        .collect();
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut mutator = doc.mutate();
+    for (id, x, y, style) in &targets {
+        let mut css = style.trim().trim_end_matches(';').to_owned();
+        if *x {
+            css.push_str(";overflow-x:visible !important;max-width:none !important");
+        }
+        if *y {
+            css.push_str(";overflow-y:visible !important;max-height:none !important;height:auto !important");
+        }
+        let name = blitz_dom::QualName::new(None, blitz_dom::Namespace::from(""), blitz_dom::local_name!("style"));
+        mutator.set_attribute(*id, name, &css);
+    }
+    drop(mutator);
+    tracing::debug!(count = targets.len(), "expanded scroll areas");
+    targets.len()
 }
 
 /// The right edge of the widest laid-out element, in CSS pixels.
@@ -514,6 +562,20 @@ mod tests {
             green[1] > 200 && green[0] < 50,
             "content at the very bottom is painted: {green:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn scroll_areas_are_expanded() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0">
+            <div style="height:100px;overflow:auto"><div style="height:500px"></div>
+              <div style="height:100px;background:#00ff00"></div></div>
+            <div style="max-height:0;overflow:hidden">preheader</div></body>"#;
+        let page = renderer.render(5, html.into(), opts(false)).await.unwrap();
+        assert!(page.height >= 600, "scroll box grew to its content, got {}", page.height);
+        let green = pixel(&page, 100, 550);
+        assert!(green[1] > 200 && green[0] < 50, "hidden part of the scroll box is painted: {green:?}");
+        assert!(page.height < 640, "overflow:hidden preheader stays hidden, got {}", page.height);
     }
 
     #[tokio::test]
