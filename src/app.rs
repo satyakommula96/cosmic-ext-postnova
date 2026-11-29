@@ -198,7 +198,7 @@ pub struct App {
     /// HTML messages shown in the simple (native text) view.
     simple_view: HashSet<MessageId>,
     /// HTML messages shown at actual size (scrolling sideways).
-    actual_size: HashSet<MessageId>,
+    fit_width: HashSet<MessageId>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
@@ -268,7 +268,7 @@ impl cosmic::Application for App {
             pages: HashMap::new(),
             remote_allowed: HashSet::new(),
             simple_view: HashSet::new(),
-            actual_size: HashSet::new(),
+            fit_width: HashSet::new(),
             hover: None,
             window_width: 1280.0,
             resizing: None,
@@ -575,7 +575,7 @@ impl cosmic::Application for App {
                         recipients_open: &self.recipients_open,
                         me: &self.my_addresses,
                         sheet_width: self.sheet_width_for(size.width),
-                        actual_size: &self.actual_size,
+                        fit_width: &self.fit_width,
                     },
                     self.settings.chat_view,
                 );
@@ -900,8 +900,8 @@ impl App {
                 self.remote_allowed.insert(id);
             }
             Message::ToggleActualSize(id) => {
-                if !self.actual_size.remove(&id) {
-                    self.actual_size.insert(id);
+                if !self.fit_width.remove(&id) {
+                    self.fit_width.insert(id);
                 }
             }
             Message::ToggleSimpleView(id) => {
@@ -921,7 +921,7 @@ impl App {
                 let factor = match self.pages.get(&id) {
                     Some(PageState::Ready(page)) => {
                         page.width
-                            / page.display_width(self.sheet_width(), self.actual_size.contains(&id))
+                            / page.display_width(self.sheet_width(), self.fit_width.contains(&id))
                     }
                     _ => 1.0,
                 };

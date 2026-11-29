@@ -11,9 +11,6 @@ use mail_core::models::MessageId;
 use crate::app::Message;
 use crate::fl;
 
-/// GPUs limit texture size; tall pages are shown as a stack of tiles.
-const TILE_HEIGHT: u32 = 4096;
-
 pub enum PageState {
     Rendering(mail_render::Options),
     Ready(ReadyPage),
@@ -31,20 +28,17 @@ pub struct ReadyPage {
 
 impl ReadyPage {
     pub fn new(page: mail_render::Page) -> Self {
-        let scale = page.options.scale.max(0.5);
-        let row = (page.width * 4) as usize;
-        let mut tiles = Vec::new();
-        let mut y = 0;
-        while y < page.height {
-            let h = TILE_HEIGHT.min(page.height - y);
-            let start = y as usize * row;
-            let bytes = page.pixels[start..start + h as usize * row].to_vec();
-            tiles.push((
-                widget::image::Handle::from_rgba(page.width, h, bytes),
-                h as f32 / scale,
-            ));
-            y += h;
-        }
+        let scale = page.scale.max(0.5);
+        let tiles = page
+            .tiles
+            .iter()
+            .map(|(pixels, h)| {
+                (
+                    widget::image::Handle::from_rgba(page.width, *h, pixels.as_ref().clone()),
+                    *h as f32 / scale,
+                )
+            })
+            .collect();
         Self {
             options: page.options,
             width: page.width as f32 / scale,
@@ -56,13 +50,13 @@ impl ReadyPage {
 }
 
 impl ReadyPage {
-    /// Width the page is shown at: its own width, or narrower to fit
-    /// unless shown at actual size.
-    pub fn display_width(&self, available: f32, actual_size: bool) -> f32 {
-        if actual_size {
-            self.width
-        } else {
+    /// Width the page is shown at: its own width (100%), or narrower when
+    /// fitted to the pane.
+    pub fn display_width(&self, available: f32, fit_width: bool) -> f32 {
+        if fit_width {
             self.width.min(available.max(200.0))
+        } else {
+            self.width
         }
     }
 
@@ -78,7 +72,7 @@ pub fn view<'a>(
     remote_allowed: bool,
     available: f32,
     sender: &'a str,
-    actual_size: bool,
+    fit_width: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match state {
@@ -149,10 +143,10 @@ pub fn view<'a>(
                 .push(widget::space::horizontal());
             if page.is_wide(available) {
                 tools = tools.push(
-                    widget::button::text(if actual_size {
-                        fl!("fit-width")
-                    } else {
+                    widget::button::text(if fit_width {
                         fl!("actual-size")
+                    } else {
+                        fl!("fit-width")
                     })
                     .on_press(Message::ToggleActualSize(id)),
                 );
@@ -162,7 +156,7 @@ pub fn view<'a>(
             ));
 
             // Never wider than the pane: wide layouts are scaled down.
-            let shown = page.display_width(available, actual_size);
+            let shown = page.display_width(available, fit_width);
             let factor = shown / page.width;
             let mut sheet =
                 widget::column::with_capacity(page.tiles.len()).width(Length::Fixed(shown));
@@ -191,7 +185,8 @@ pub fn view<'a>(
                 .padding(0);
             // At actual size a wide email scrolls sideways; the vertical
             // wheel still scrolls the page.
-            column = if actual_size && page.is_wide(available) {
+            // 100% (the default): a wide email scrolls sideways too.
+            column = if !fit_width && page.is_wide(available) {
                 column.push(widget::scrollable::horizontal(paper).width(Length::Fill))
             } else {
                 column.push(paper)

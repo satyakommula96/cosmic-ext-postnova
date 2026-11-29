@@ -24,8 +24,14 @@ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use tokio::sync::oneshot;
 
-/// Pages taller than this (in CSS pixels) are cut off.
-const MAX_HEIGHT: f32 = 16_000.0;
+/// Pages taller than this (in CSS pixels) are cut off. About 40 screens.
+const MAX_HEIGHT: f32 = 100_000.0;
+/// Pages are painted in strips this tall (physical pixels): GPUs limit
+/// texture size, and no single huge buffer is needed.
+pub const TILE_HEIGHT: u32 = 4096;
+/// Pixel memory a page may use; very tall pages are painted at a lower
+/// scale to stay within it.
+const MAX_PIXEL_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
 /// Emails wider than the pane are laid out at their own width, up to this,
 /// and shown scaled down.
 const MAX_WIDTH: f32 = 1_400.0;
@@ -53,10 +59,14 @@ pub struct Options {
 pub struct Page {
     pub key: u64,
     pub options: Options,
-    /// Physical size of `pixels`.
+    /// Physical size of the whole page.
     pub width: u32,
     pub height: u32,
-    pub pixels: Arc<Vec<u8>>,
+    /// Display scale the page was painted at (may be below the requested
+    /// scale for very tall pages).
+    pub scale: f32,
+    /// RGBA strips from top to bottom, each `width` wide, with its height.
+    pub tiles: Vec<(Arc<Vec<u8>>, u32)>,
     /// Remote resources that were not loaded.
     pub blocked: usize,
     /// The page was taller than the limit and was cut off.
@@ -249,36 +259,60 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
     let content = layout.size.height.max(layout.scroll_height());
     let truncated = content > MAX_HEIGHT;
     let css_height = content.clamp(50.0, MAX_HEIGHT);
-    let physical_height = (css_height * scale).ceil() as u32;
+    // Very tall pages: lower the scale rather than use unbounded memory.
+    let css_width = physical_width as f32 / scale;
+    let budget_scale =
+        (MAX_PIXEL_BYTES / (f64::from(css_width) * f64::from(css_height) * 4.0)).sqrt() as f32;
+    let paint_scale = scale.min(budget_scale).max(0.5);
+    if paint_scale < scale {
+        tracing::debug!(scale, paint_scale, "tall page painted at a lower scale");
+    }
+    let physical_width = (css_width * paint_scale).round() as u32;
+    let physical_height = (css_height * paint_scale).ceil() as u32;
+    // Lay out once at full height (so percentage heights match the whole
+    // message), then paint strip by strip by scrolling the document.
     doc.set_viewport(Viewport::new(
         physical_width,
         physical_height,
-        scale,
+        paint_scale,
         ColorScheme::Light,
     ));
     doc.resolve(0.0);
 
-    let pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-        |scene| {
-            blitz_paint::paint_scene(
-                scene,
-                &mut doc,
-                scale as f64,
-                physical_width,
-                physical_height,
-                0,
-                0,
-            )
-        },
-        physical_width,
-        physical_height,
-    );
+    let mut tiles = Vec::new();
+    let mut y = 0;
+    while y < physical_height {
+        let h = TILE_HEIGHT.min(physical_height - y);
+        doc.set_viewport_scroll(blitz_dom::Point {
+            x: 0.0,
+            y: f64::from(y) / f64::from(paint_scale),
+        });
+        let pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+            |scene| {
+                blitz_paint::paint_scene(
+                    scene,
+                    &mut doc,
+                    paint_scale as f64,
+                    physical_width,
+                    h,
+                    0,
+                    0,
+                )
+            },
+            physical_width,
+            h,
+        );
+        tiles.push((Arc::new(pixels), h));
+        y += h;
+    }
+    doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
     let page = Page {
         key: 0,
         options,
         width: physical_width,
         height: physical_height,
-        pixels: Arc::new(pixels),
+        scale: paint_scale,
+        tiles,
         blocked: loader.blocked.load(Ordering::SeqCst),
         truncated,
     };
@@ -412,8 +446,15 @@ mod tests {
     }
 
     fn pixel(page: &Page, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * page.width + x) * 4) as usize;
-        page.pixels[i..i + 4].try_into().unwrap()
+        let mut y = y;
+        for (tile, h) in &page.tiles {
+            if y < *h {
+                let i = ((y * page.width + x) * 4) as usize;
+                return tile[i..i + 4].try_into().unwrap();
+            }
+            y -= h;
+        }
+        panic!("pixel outside the page");
     }
 
     #[tokio::test]
@@ -457,6 +498,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(narrow.width, 400);
+    }
+
+    #[tokio::test]
+    async fn long_pages_are_painted_to_the_bottom() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><div style="height:30000px;background:#ffffff"></div>
+            <div style="height:200px;background:#00ff00"></div></body>"#;
+        let page = renderer.render(4, html.into(), opts(false)).await.unwrap();
+        assert!(!page.truncated);
+        assert!(page.height >= 30_200, "full height, got {}", page.height);
+        assert!(page.tiles.len() > 7, "painted in strips");
+        let green = pixel(&page, 100, 30_100);
+        assert!(
+            green[1] > 200 && green[0] < 50,
+            "content at the very bottom is painted: {green:?}"
+        );
     }
 
     #[tokio::test]

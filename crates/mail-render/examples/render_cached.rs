@@ -49,7 +49,14 @@ async fn main() {
                 if let Some((n, path)) = &dump
                     && *n == index
                 {
-                    std::fs::write(path, page.pixels.as_slice()).unwrap();
+                    std::fs::write(
+                        path,
+                        page.tiles
+                            .iter()
+                            .flat_map(|(t, _)| t.iter().copied())
+                            .collect::<Vec<u8>>(),
+                    )
+                    .unwrap();
                     println!("wrote {path} ({}x{})", page.width, page.height);
                 }
             }
