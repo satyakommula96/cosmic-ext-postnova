@@ -10,7 +10,10 @@ async fn main() {
         .zip(args.get(2).cloned());
     let conn = rusqlite::Connection::open(mail_core::service::default_db_path()).unwrap();
     let mut stmt = conn
-        .prepare("SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 40")
+        .prepare(&match std::env::var("ONLY_ID").ok().and_then(|v| v.parse::<i64>().ok()) {
+            Some(id) => format!("SELECT message_id, raw FROM bodies WHERE message_id = {id}"),
+            None => "SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 40".to_owned(),
+        })
         .unwrap();
     let rows: Vec<(i64, Vec<u8>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))

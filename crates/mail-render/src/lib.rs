@@ -37,7 +37,7 @@ const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 const REMOTE_WAIT: Duration = Duration::from_secs(10);
 
 /// Light background and safe defaults under the email's own styles.
-const BASE_STYLE: &str = "<style>html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:anywhere}</style>";
+const BASE_STYLE: &str = "<style>html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:break-word}</style>";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
