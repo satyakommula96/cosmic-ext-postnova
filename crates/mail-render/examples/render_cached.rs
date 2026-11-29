@@ -16,7 +16,7 @@ async fn main() {
         {
             Some(id) => format!("SELECT message_id, raw FROM bodies WHERE message_id = {id}"),
             None => {
-                "SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 40".to_owned()
+                "SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 2000".to_owned()
             }
         })
         .unwrap();
@@ -33,7 +33,10 @@ async fn main() {
         let Some(html) = body.html else { continue };
         let started = std::time::Instant::now();
         let options = mail_render::Options {
-            width: 700,
+            width: std::env::var("WIDTH")
+                .ok()
+                .and_then(|w| w.parse().ok())
+                .unwrap_or(700),
             scale: 1.0,
             allow_remote: false,
         };

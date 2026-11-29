@@ -162,10 +162,19 @@ fn run(rx: std::sync::mpsc::Receiver<Job>) {
                 reply,
             } => {
                 let started = Instant::now();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    render(&html, options, runtime.handle())
-                }))
-                .map_err(|_| "the renderer crashed on this message".to_string());
+                let attempt = |expand: bool| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        render(&html, options, runtime.handle(), expand)
+                    }))
+                };
+                // If a render crashes, try once more without expanding scroll
+                // areas before giving up on the message.
+                let result = attempt(true)
+                    .or_else(|_| {
+                        tracing::warn!("render crashed; retrying without scroll-area expansion");
+                        attempt(false)
+                    })
+                    .map_err(|_| "the renderer crashed on this message".to_string());
                 let result = match result {
                     Ok((doc, mut page)) => {
                         page.key = key;
@@ -201,7 +210,12 @@ fn run(rx: std::sync::mpsc::Receiver<Job>) {
     }
 }
 
-fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (BaseDocument, Page) {
+fn render(
+    html: &str,
+    options: Options,
+    runtime: &tokio::runtime::Handle,
+    expand: bool,
+) -> (BaseDocument, Page) {
     let scale = options.scale.max(0.5);
     let width = options.width.max(200);
     let physical_width = (width as f32 * scale).round() as u32;
@@ -221,6 +235,10 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
             ColorScheme::Light,
         )),
         net_provider: Some(loader.clone()),
+        // Full layout on every pass: the scroll-area expansion edits styles
+        // after the first layout, and incremental relayout can then trip
+        // over stale layout-tree state.
+        incremental: Some(false),
         ..Default::default()
     };
     let source = format!("{BASE_STYLE}{html}");
@@ -229,7 +247,7 @@ fn render(html: &str, options: Options, runtime: &tokio::runtime::Handle) -> (Ba
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
     // are expanded to show all of their content.
-    if expand_scroll_areas(&mut doc) > 0 {
+    if expand && expand_scroll_areas(&mut doc) > 0 {
         doc.resolve(0.0);
     }
 

@@ -69,3 +69,20 @@ tempfile = "3.27.0"
 # unoptimized so they rebuild quickly.
 [profile.dev.package."*"]
 opt-level = 3
+
+# The layout engine's internal consistency checks stay off, as in release
+# builds: a failed check would abandon a render that otherwise succeeds.
+[profile.dev.package.blitz-dom]
+debug-assertions = false
+
+[profile.dev.package.blitz-paint]
+debug-assertions = false
+
+[profile.dev.package.stylo]
+debug-assertions = false
+
+[profile.dev.package.taffy]
+debug-assertions = false
+
+[profile.dev.package.parley]
+debug-assertions = false
