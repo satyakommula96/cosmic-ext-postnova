@@ -208,6 +208,8 @@ pub struct App {
     /// stops changing, so resizing does not re-render at every step.
     render_width: u32,
     width_gen: u64,
+    /// A resize is in progress; renders wait until it settles.
+    settling: bool,
     my_addresses: Vec<String>,
     /// Real width of the reader pane, measured while drawing.
     reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
@@ -275,6 +277,7 @@ impl cosmic::Application for App {
             recipients_open: HashSet::new(),
             render_width: 0,
             width_gen: 0,
+            settling: false,
             my_addresses: Vec::new(),
             reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             list_filter: ListFilter::All,
@@ -957,6 +960,7 @@ impl App {
             }
             Message::SettleWidth(generation) => {
                 if generation == self.width_gen && self.resizing.is_none() {
+                    self.settling = false;
                     self.render_width = self.reader_width();
                 }
             }
@@ -1589,6 +1593,7 @@ impl App {
     /// Re-measures the reader width once it has been stable for a moment.
     fn settle_width_later(&mut self) -> Task<Message> {
         self.width_gen += 1;
+        self.settling = true;
         let generation = self.width_gen;
         cosmic::task::future(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1600,7 +1605,9 @@ impl App {
         if self.resizing.is_some() {
             return Task::none();
         }
-        if self.render_width == 0 {
+        // Follow the measured pane: the first renders may have used a guess
+        // made before the pane was drawn. While resizing, wait for it to settle.
+        if !self.settling {
             self.render_width = self.reader_width();
         }
         let base = mail_render::Options {

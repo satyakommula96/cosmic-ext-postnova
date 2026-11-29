@@ -338,13 +338,24 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
         .filter_map(|(id, node)| {
             let element = node.element_data()?;
             let styles = node.primary_styles()?;
-            let (x, y) = (scrolls(styles.clone_overflow_x()), scrolls(styles.clone_overflow_y()));
+            let (x, y) = (
+                scrolls(styles.clone_overflow_x()),
+                scrolls(styles.clone_overflow_y()),
+            );
             let tag = AsRef::<str>::as_ref(&element.name.local).to_owned();
             // The root and body scroll the page itself.
             if !(x || y) || tag == "html" || tag == "body" {
                 return None;
             }
-            Some((id, x, y, element.attr(blitz_dom::local_name!("style")).unwrap_or("").to_owned()))
+            Some((
+                id,
+                x,
+                y,
+                element
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .to_owned(),
+            ))
         })
         .collect();
     if targets.is_empty() {
@@ -357,9 +368,15 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
             css.push_str(";overflow-x:visible !important;max-width:none !important");
         }
         if *y {
-            css.push_str(";overflow-y:visible !important;max-height:none !important;height:auto !important");
+            css.push_str(
+                ";overflow-y:visible !important;max-height:none !important;height:auto !important",
+            );
         }
-        let name = blitz_dom::QualName::new(None, blitz_dom::Namespace::from(""), blitz_dom::local_name!("style"));
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
         mutator.set_attribute(*id, name, &css);
     }
     drop(mutator);
@@ -369,6 +386,31 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
 
 /// The right edge of the widest laid-out element, in CSS pixels.
 fn natural_width(doc: &BaseDocument) -> f32 {
+    if std::env::var_os("MAIL_RENDER_DEBUG_WIDTH").is_some() {
+        let mut widest: Vec<(f32, String)> = doc
+            .tree()
+            .iter()
+            .filter_map(|(_, n)| {
+                let el = n.element_data()?;
+                let right = n.absolute_position(0.0, 0.0).x + n.final_layout().size.width;
+                Some((
+                    right,
+                    format!(
+                        "<{}> class={:?} style={:?} h={}",
+                        AsRef::<str>::as_ref(&el.name.local),
+                        el.attr(blitz_dom::local_name!("class")),
+                        el.attr(blitz_dom::local_name!("style"))
+                            .map(|s| s.chars().take(80).collect::<String>()),
+                        n.final_layout().size.height
+                    ),
+                ))
+            })
+            .collect();
+        widest.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (w, d) in widest.iter().take(6) {
+            eprintln!("{w:.0} {d}");
+        }
+    }
     doc.tree()
         .iter()
         .filter(|(_, node)| node.is_element())
@@ -572,10 +614,21 @@ mod tests {
               <div style="height:100px;background:#00ff00"></div></div>
             <div style="max-height:0;overflow:hidden">preheader</div></body>"#;
         let page = renderer.render(5, html.into(), opts(false)).await.unwrap();
-        assert!(page.height >= 600, "scroll box grew to its content, got {}", page.height);
+        assert!(
+            page.height >= 600,
+            "scroll box grew to its content, got {}",
+            page.height
+        );
         let green = pixel(&page, 100, 550);
-        assert!(green[1] > 200 && green[0] < 50, "hidden part of the scroll box is painted: {green:?}");
-        assert!(page.height < 640, "overflow:hidden preheader stays hidden, got {}", page.height);
+        assert!(
+            green[1] > 200 && green[0] < 50,
+            "hidden part of the scroll box is painted: {green:?}"
+        );
+        assert!(
+            page.height < 640,
+            "overflow:hidden preheader stays hidden, got {}",
+            page.height
+        );
     }
 
     #[tokio::test]
