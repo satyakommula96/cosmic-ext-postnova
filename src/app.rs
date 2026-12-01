@@ -66,6 +66,23 @@ impl BodyState {
     }
 }
 
+/// What a deferred list action does when its undo window closes.
+#[derive(Debug, Clone, Copy)]
+enum PendingKind {
+    Move(Destination),
+    Delete,
+}
+
+/// An archive/move/delete waiting out its undo window.
+struct Pending {
+    generation: u64,
+    ids: Vec<MessageId>,
+    kind: PendingKind,
+}
+
+/// How long Undo is offered before an action reaches the server.
+const UNDO_WINDOW: Duration = Duration::from_secs(5);
+
 /// A keyboard shortcut's action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -84,6 +101,7 @@ pub enum Shortcut {
     Refresh,
     Send,
     Help,
+    SelectAll,
 }
 
 /// Maps a key press to a shortcut. Plain keys only count when no text
@@ -99,6 +117,7 @@ fn shortcut_for(
             Key::Named(Named::Enter) => Some(Shortcut::Send),
             Key::Character(c) if c.as_str() == "n" => Some(Shortcut::Compose),
             Key::Character(c) if c.as_str() == "f" => Some(Shortcut::Search),
+            Key::Character(c) if c.as_str() == "a" && !captured => Some(Shortcut::SelectAll),
             _ => None,
         };
     }
@@ -217,6 +236,18 @@ pub enum Message {
     ToggleSimpleView(MessageId),
     ToggleActualSize(MessageId),
     ToggleQuoted(MessageId),
+    Undo(u64),
+    CommitPending(u64),
+    /// A click in the message list (Ctrl/Shift pick several).
+    ListClick(MessageId),
+    ModifiersChanged(cosmic::iced::keyboard::Modifiers),
+    ClearPicked,
+    PickAll,
+    /// Move picked conversations (`None` deletes them).
+    BulkMove(Option<Destination>),
+    BulkRead(bool),
+    MarkAllRead,
+    MoveTo(MessageId, FolderId),
     OpenAttachment(MessageId, usize),
     SaveAttachment(MessageId, usize),
     PreviewLoaded(MessageId, usize, Vec<u8>),
@@ -308,6 +339,14 @@ pub struct App {
     show_help: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
+    pending: Vec<Pending>,
+    pending_gen: u64,
+    /// Conversations picked with Ctrl/Shift-click.
+    picked: HashSet<MessageId>,
+    pick_anchor: Option<MessageId>,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+    /// Per account: folder names and ids, for "Move to".
+    move_targets: HashMap<AccountId, (Vec<String>, Vec<FolderId>)>,
 }
 
 impl cosmic::Application for App {
@@ -378,6 +417,12 @@ impl cosmic::Application for App {
             show_filters: false,
             show_help: false,
             compose_gen: 0,
+            pending: Vec::new(),
+            pending_gen: 0,
+            picked: HashSet::new(),
+            pick_anchor: None,
+            modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+            move_targets: HashMap::new(),
         };
         app.reload();
         tracing::info!(accounts = app.accounts.len(), "app ready");
@@ -420,6 +465,7 @@ impl cosmic::Application for App {
                 ),
                 ("/, Ctrl+F", fl!("search-placeholder")),
                 ("F5", fl!("refresh")),
+                ("Ctrl+A, Ctrl/Shift+click", fl!("select-all")),
                 ("Ctrl+Enter", fl!("send")),
                 ("Esc", fl!("close")),
             ];
@@ -493,6 +539,9 @@ impl cosmic::Application for App {
                     status == cosmic::iced::event::Status::Captured,
                 )
                 .map(Message::Shortcut),
+                cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(
+                    modifiers,
+                )) => Some(Message::ModifiersChanged(modifiers)),
                 _ => None,
             },
         ));
@@ -669,6 +718,16 @@ impl cosmic::Application for App {
                     .on_press(Message::ToggleFilters),
             )
             .push(
+                widget::button::icon(icon::from_name("mail-read-symbolic"))
+                    .tooltip(fl!("mark-all-read"))
+                    .on_press_maybe(
+                        self.messages
+                            .iter()
+                            .any(|m| m.unread)
+                            .then_some(Message::MarkAllRead),
+                    ),
+            )
+            .push(
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
                     .tooltip(if self.syncing.is_empty() {
                         fl!("refresh")
@@ -707,6 +766,7 @@ impl cosmic::Application for App {
         let list = list.push(message_list::view(
             &self.messages,
             self.selected,
+            &self.picked,
             &self.accounts,
             show_account,
             !self.search.trim().is_empty(),
@@ -724,6 +784,7 @@ impl cosmic::Application for App {
         // on layout and would reset the text fields' focus and cursor.
         let reader: Element<'_, Message> = match &self.composer {
             Some(composer) => composer.view().map(Message::Composer),
+            None if !self.picked.is_empty() => self.bulk_view(),
             None => cosmic::iced::widget::responsive(move |size| {
                 measured.set(size.width);
                 let content = reader::view(
@@ -743,6 +804,7 @@ impl cosmic::Application for App {
                         show_quoted: &self.show_quoted,
                         in_thread: self.conversation.len() > 1,
                         previews: &self.previews,
+                        move_targets: &self.move_targets,
                     },
                     self.settings.chat_view,
                 );
@@ -1562,36 +1624,116 @@ impl App {
             },
             Message::DismissNotice => self.notice = None,
             Message::Move(id, dest) => {
-                let Ok(service) = self.service.clone() else {
-                    return Task::none();
-                };
                 let ids = self.thread_ids(id);
                 let next = self.remove_and_advance(id);
-                let task = cosmic::task::future(async move {
-                    Message::Done(
-                        service
-                            .move_messages(&ids, dest)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    )
-                });
-                return Task::batch([next, task]);
+                let undo = self.defer(ids, PendingKind::Move(dest), 1);
+                return Task::batch([next, undo]);
             }
             Message::Delete(id) => {
+                let ids = self.thread_ids(id);
+                let next = self.remove_and_advance(id);
+                let undo = self.defer(ids, PendingKind::Delete, 1);
+                return Task::batch([next, undo]);
+            }
+            Message::Undo(generation) => {
+                if self.pending.iter().any(|p| p.generation == generation) {
+                    self.pending.retain(|p| p.generation != generation);
+                    tracing::debug!("action undone");
+                    self.reload_messages();
+                }
+            }
+            Message::CommitPending(generation) => {
+                let Some(index) = self.pending.iter().position(|p| p.generation == generation)
+                else {
+                    return Task::none();
+                };
+                let pending = self.pending.remove(index);
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
-                let ids = self.thread_ids(id);
-                let next = self.remove_and_advance(id);
-                let task = cosmic::task::future(async move {
-                    Message::Done(
-                        service
-                            .delete_messages(&ids)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    )
+                return cosmic::task::future(async move {
+                    let result = match pending.kind {
+                        PendingKind::Move(dest) => service.move_messages(&pending.ids, dest).await,
+                        PendingKind::Delete => service.delete_messages(&pending.ids).await,
+                    };
+                    Message::Done(result.map_err(|e| e.to_string()))
                 });
-                return Task::batch([next, task]);
+            }
+            Message::ListClick(id) => {
+                let modifiers = self.modifiers;
+                if modifiers.control() {
+                    if !self.picked.remove(&id) {
+                        self.picked.insert(id);
+                    }
+                    self.pick_anchor = Some(id);
+                    return Task::none();
+                }
+                if modifiers.shift() {
+                    let anchor = self.pick_anchor.or(self.selected).unwrap_or(id);
+                    let pos = |x| self.messages.iter().position(|m| m.id == x);
+                    if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        self.picked
+                            .extend(self.messages[lo..=hi].iter().map(|m| m.id));
+                    }
+                    return Task::none();
+                }
+                self.picked.clear();
+                self.pick_anchor = Some(id);
+                return cosmic::Application::update(self, Message::Open(id));
+            }
+            Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::ClearPicked => self.picked.clear(),
+            Message::PickAll => self.picked = self.messages.iter().map(|m| m.id).collect(),
+            Message::BulkMove(dest) => {
+                let heads: Vec<MessageId> = self.picked.drain().collect();
+                let ids: Vec<MessageId> = heads
+                    .iter()
+                    .flat_map(|h| self.folder_thread_ids(*h))
+                    .collect();
+                self.messages.retain(|m| !heads.contains(&m.id));
+                if self.selected.is_some_and(|s| heads.contains(&s)) {
+                    self.selected = None;
+                    self.clear_reader();
+                }
+                let kind = match dest {
+                    Some(dest) => PendingKind::Move(dest),
+                    None => PendingKind::Delete,
+                };
+                return self.defer(ids, kind, heads.len());
+            }
+            Message::BulkRead(unread) => {
+                let heads: Vec<MessageId> = self.picked.drain().collect();
+                let ids: Vec<MessageId> = heads
+                    .iter()
+                    .flat_map(|h| self.folder_thread_ids(*h))
+                    .collect();
+                for m in self.messages.iter_mut().filter(|m| heads.contains(&m.id)) {
+                    m.unread = unread;
+                }
+                return self.set_unread_many(ids, unread);
+            }
+            Message::MarkAllRead => {
+                let heads: Vec<MessageId> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.unread)
+                    .map(|m| m.id)
+                    .collect();
+                let ids: Vec<MessageId> = heads
+                    .iter()
+                    .flat_map(|h| self.folder_thread_ids(*h))
+                    .collect();
+                for m in self.messages.iter_mut() {
+                    m.unread = false;
+                }
+                return self.set_unread_many(ids, false);
+            }
+            Message::MoveTo(id, folder) => {
+                return cosmic::Application::update(
+                    self,
+                    Message::Move(id, Destination::Folder(folder)),
+                );
             }
             Message::SyncAccount(id) => {
                 let Ok(service) = self.service.clone() else {
@@ -1857,6 +1999,7 @@ impl App {
                 Message::Composer(composer::Msg::Send)
             }
             Shortcut::Refresh => Message::Refresh,
+            Shortcut::SelectAll => Message::PickAll,
             Shortcut::Next => Message::Step(1),
             Shortcut::Previous => Message::Step(-1),
             Shortcut::Help | Shortcut::Search => return None,
@@ -2049,6 +2192,138 @@ impl App {
         if ids.is_empty() { vec![id] } else { ids }
     }
 
+    /// Actions for several picked conversations.
+    fn bulk_view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let action = |icon_name: &'static str, label: String, message: Message| {
+            widget::button::standard(label)
+                .leading_icon(icon::from_name(icon_name))
+                .on_press(message)
+        };
+        let buttons = widget::flex_row(vec![
+            action(
+                "mail-archive-symbolic",
+                fl!("archive"),
+                Message::BulkMove(Some(Destination::Archive)),
+            )
+            .into(),
+            action(
+                "mail-mark-junk-symbolic",
+                fl!("junk"),
+                Message::BulkMove(Some(Destination::Junk)),
+            )
+            .into(),
+            action(
+                "user-trash-symbolic",
+                fl!("delete"),
+                Message::BulkMove(None),
+            )
+            .into(),
+            action(
+                "mail-read-symbolic",
+                fl!("mark-read"),
+                Message::BulkRead(false),
+            )
+            .into(),
+            action(
+                "mail-unread-symbolic",
+                fl!("mark-unread"),
+                Message::BulkRead(true),
+            )
+            .into(),
+        ])
+        .row_spacing(spacing.space_xs)
+        .column_spacing(spacing.space_xs);
+        let column = widget::column::with_capacity(4)
+            .spacing(spacing.space_m)
+            .align_x(Alignment::Center)
+            .push(widget::text::title3(fl!(
+                "picked-count",
+                count = self.picked.len()
+            )))
+            .push(buttons)
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(spacing.space_xs)
+                    .push(widget::button::text(fl!("select-all")).on_press(Message::PickAll))
+                    .push(
+                        widget::button::text(fl!("clear-selection")).on_press(Message::ClearPicked),
+                    ),
+            );
+        widget::container(column)
+            .center(Length::Fill)
+            .padding(spacing.space_l)
+            .into()
+    }
+
+    /// Starts an undo window for an action; it reaches the server when the
+    /// window closes unless Undo is pressed.
+    fn defer(
+        &mut self,
+        ids: Vec<MessageId>,
+        kind: PendingKind,
+        conversations: usize,
+    ) -> Task<Message> {
+        if ids.is_empty() {
+            return Task::none();
+        }
+        self.pending_gen += 1;
+        let generation = self.pending_gen;
+        self.pending.push(Pending {
+            generation,
+            ids,
+            kind,
+        });
+        let text = match kind {
+            PendingKind::Move(Destination::Archive) => fl!("undo-archived", count = conversations),
+            PendingKind::Move(Destination::Junk) => fl!("undo-junk", count = conversations),
+            PendingKind::Move(_) => fl!("undo-moved", count = conversations),
+            PendingKind::Delete => fl!("undo-deleted", count = conversations),
+        };
+        let toast = widget::toaster::Toast::new(text)
+            .duration(widget::toaster::Duration::Custom(UNDO_WINDOW))
+            .action(fl!("undo"), move |_| Message::Undo(generation));
+        let toast = self.toasts.push(toast).map(cosmic::Action::App);
+        let commit = cosmic::task::future(async move {
+            tokio::time::sleep(UNDO_WINDOW).await;
+            Message::CommitPending(generation)
+        });
+        Task::batch([toast, commit])
+    }
+
+    /// The messages of conversation `head` in the folder it is listed from.
+    fn folder_thread_ids(&self, head: MessageId) -> Vec<MessageId> {
+        let Some(summary) = self.messages.iter().find(|m| m.id == head) else {
+            return vec![head];
+        };
+        let Ok(service) = &self.service else {
+            return vec![head];
+        };
+        let ids: Vec<MessageId> = service
+            .conversation(head)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.folder_id == summary.folder_id)
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() { vec![head] } else { ids }
+    }
+
+    fn set_unread_many(&mut self, ids: Vec<MessageId>, unread: bool) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let mut result = Ok(());
+            for id in ids {
+                if let Err(e) = service.set_unread(id, unread).await {
+                    result = Err(e.to_string());
+                }
+            }
+            Message::Done(result)
+        })
+    }
+
     fn set_unread(&mut self, id: MessageId, unread: bool) -> Task<Message> {
         let Ok(service) = self.service.clone() else {
             return Task::none();
@@ -2093,6 +2368,18 @@ impl App {
             .filter_map(|f| Some((f.id, f.role?)))
             .collect();
         self.starred = service.starred_count().unwrap_or(0);
+        self.move_targets = self
+            .folders
+            .iter()
+            .map(|(account, folders)| {
+                // The first entry is the label shown before a choice.
+                let names = std::iter::once(fl!("move-to"))
+                    .chain(folders.iter().map(sidebar::folder_label))
+                    .collect();
+                let ids = folders.iter().map(|f| f.id).collect();
+                (*account, (names, ids))
+            })
+            .collect();
         // Keep the current view if it still exists, else show the inbox.
         let valid = match self.active {
             Mailbox::Folder(id) => self.folders.values().flatten().any(|f| f.id == id),
@@ -2153,6 +2440,15 @@ impl App {
             .and_then(|id| self.messages.iter().find(|m| m.id == id))
             .map(|m| (m.thread_key.clone(), m.folder_id));
         self.messages = result.unwrap_or_default();
+        // Conversations waiting out their undo window stay hidden.
+        let hidden: HashSet<MessageId> = self
+            .pending
+            .iter()
+            .flat_map(|p| p.ids.iter().copied())
+            .collect();
+        self.messages.retain(|m| !hidden.contains(&m.id));
+        self.picked
+            .retain(|id| self.messages.iter().any(|m| m.id == *id));
         let Some(id) = self.selected else { return };
         // A new reply makes a different message the conversation's head.
         let head = self.messages.iter().find(|m| m.id == id).or_else(|| {
@@ -2263,12 +2559,31 @@ mod tests {
 
     #[test]
     fn shortcuts_respect_text_fields() {
-        assert_eq!(shortcut_for(&ch("r"), Modifiers::empty(), false), Some(Shortcut::Reply));
-        assert_eq!(shortcut_for(&ch("r"), Modifiers::empty(), true), None, "typing in a field");
-        assert_eq!(shortcut_for(&Key::Named(Named::Enter), Modifiers::CTRL, true), Some(Shortcut::Send));
-        assert_eq!(shortcut_for(&ch("f"), Modifiers::CTRL, false), Some(Shortcut::Search));
-        assert_eq!(shortcut_for(&ch("f"), Modifiers::empty(), false), Some(Shortcut::Forward));
+        assert_eq!(
+            shortcut_for(&ch("r"), Modifiers::empty(), false),
+            Some(Shortcut::Reply)
+        );
+        assert_eq!(
+            shortcut_for(&ch("r"), Modifiers::empty(), true),
+            None,
+            "typing in a field"
+        );
+        assert_eq!(
+            shortcut_for(&Key::Named(Named::Enter), Modifiers::CTRL, true),
+            Some(Shortcut::Send)
+        );
+        assert_eq!(
+            shortcut_for(&ch("f"), Modifiers::CTRL, false),
+            Some(Shortcut::Search)
+        );
+        assert_eq!(
+            shortcut_for(&ch("f"), Modifiers::empty(), false),
+            Some(Shortcut::Forward)
+        );
         assert_eq!(shortcut_for(&ch("j"), Modifiers::ALT, false), None);
-        assert_eq!(shortcut_for(&Key::Named(Named::ArrowDown), Modifiers::empty(), false), Some(Shortcut::Next));
+        assert_eq!(
+            shortcut_for(&Key::Named(Named::ArrowDown), Modifiers::empty(), false),
+            Some(Shortcut::Next)
+        );
     }
 }

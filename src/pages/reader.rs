@@ -34,6 +34,9 @@ pub struct Html<'a> {
     pub show_quoted: &'a HashSet<MessageId>,
     /// The open conversation has more than one message.
     pub in_thread: bool,
+    /// Per account: "Move to…" label plus folder names, and folder ids.
+    pub move_targets:
+        &'a HashMap<mail_core::models::AccountId, (Vec<String>, Vec<mail_core::models::FolderId>)>,
     /// Thumbnails of image attachments, by (message, attachment index).
     pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
 }
@@ -59,7 +62,7 @@ pub fn view<'a>(
     let mut page = widget::column::with_capacity(conversation.len() + 2)
         .spacing(spacing.space_s)
         .padding(spacing.space_l)
-        .push(actions(head, role))
+        .push(actions(head, role, html.move_targets.get(&head.account_id)))
         .push(subject_line(head, conversation.len()));
 
     let latest = conversation.last().map(|m| m.id);
@@ -97,7 +100,11 @@ pub fn view<'a>(
     widget::scrollable(page).height(Length::Fill).into()
 }
 
-fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a, Message> {
+fn actions<'a>(
+    head: &'a MessageSummary,
+    role: Option<FolderRole>,
+    targets: Option<&'a (Vec<String>, Vec<mail_core::models::FolderId>)>,
+) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let id = head.id;
     let tool = |name: &'static str, tip: String, msg: Message| {
@@ -162,6 +169,18 @@ fn actions<'a>(head: &'a MessageSummary, role: Option<FolderRole>) -> Element<'a
             fl!("junk"),
             Message::Move(id, Destination::Junk),
         ));
+    }
+    if let Some((names, ids)) = targets {
+        let ids = ids.clone();
+        row = row.push(
+            widget::dropdown(names.as_slice(), Some(0), move |i| {
+                match i.checked_sub(1).and_then(|i| ids.get(i)) {
+                    Some(folder) => Message::MoveTo(id, *folder),
+                    None => Message::Done(Ok(())),
+                }
+            })
+            .width(Length::Fixed(150.0)),
+        );
     }
     let delete_tip = if role == Some(FolderRole::Trash) {
         fl!("delete-forever")

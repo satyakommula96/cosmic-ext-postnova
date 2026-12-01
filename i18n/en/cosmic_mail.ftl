@@ -181,3 +181,25 @@ save-as = Save as…
 attachment-open-failed = Could not open the attachment ({ $error }).
 attachment-save-failed = Could not save the attachment ({ $error }).
 keyboard-shortcuts = Keyboard shortcuts
+undo = Undo
+undo-archived = { $count ->
+    [one] Conversation archived
+   *[other] { $count } conversations archived
+}
+undo-junk = { $count ->
+    [one] Moved to Junk
+   *[other] { $count } conversations moved to Junk
+}
+undo-moved = { $count ->
+    [one] Conversation moved
+   *[other] { $count } conversations moved
+}
+undo-deleted = { $count ->
+    [one] Conversation deleted
+   *[other] { $count } conversations deleted
+}
+mark-all-read = Mark all as read
+picked-count = { $count } selected
+select-all = Select all
+clear-selection = Clear selection
+move-to = Move to…

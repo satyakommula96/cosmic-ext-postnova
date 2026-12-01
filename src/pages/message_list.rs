@@ -18,6 +18,7 @@ const SUBJECT_CHARS: usize = 48;
 pub fn view<'a>(
     messages: &'a [MessageSummary],
     selected: Option<MessageId>,
+    picked: &std::collections::HashSet<MessageId>,
     accounts: &'a [Account],
     show_account: bool,
     searching: bool,
@@ -41,9 +42,9 @@ pub fn view<'a>(
             .flatten()
             .map(|a| a.config.name.as_str());
         if compact {
-            compact_row(m, selected == Some(m.id), account)
+            compact_row(m, selected == Some(m.id) || picked.contains(&m.id), account)
         } else {
-            card(m, selected == Some(m.id), account)
+            card(m, selected == Some(m.id) || picked.contains(&m.id), account)
         }
     });
 
@@ -125,7 +126,7 @@ fn card<'a>(
         .push(text);
 
     widget::button::custom(content)
-        .on_press(Message::Open(m.id))
+        .on_press(Message::ListClick(m.id))
         .class(card_class(selected))
         .padding([spacing.space_s, spacing.space_s])
         .width(Length::Fill)
@@ -193,7 +194,7 @@ fn compact_row<'a>(
     );
 
     widget::button::custom(row)
-        .on_press(Message::Open(m.id))
+        .on_press(Message::ListClick(m.id))
         .class(card_class(selected))
         .padding([spacing.space_xs, spacing.space_s])
         .width(Length::Fill)
