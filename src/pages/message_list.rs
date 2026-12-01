@@ -50,8 +50,8 @@ pub fn view<'a>(
 
     widget::scrollable(
         widget::column::with_children(cards)
-            .spacing(spacing.space_xxs)
-            .padding([spacing.space_xxs, spacing.space_xs]),
+            .spacing(spacing.space_xs)
+            .padding([spacing.space_xs, spacing.space_s]),
     )
     .height(Length::Fill)
     .into()
@@ -195,7 +195,7 @@ fn compact_row<'a>(
 
     widget::button::custom(row)
         .on_press(Message::ListClick(m.id))
-        .class(card_class(selected))
+        .class(row_class(selected))
         .padding([spacing.space_xs, spacing.space_s])
         .width(Length::Fill)
         .into()
@@ -228,6 +228,15 @@ fn small_avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
 
 /// Card background, with an accent outline when selected.
 fn card_class(selected: bool) -> cosmic::theme::Button {
+    card_style(selected, true)
+}
+
+/// Compact rows stay flat; cards get a surface, border and accent outline.
+fn row_class(selected: bool) -> cosmic::theme::Button {
+    card_style(selected, false)
+}
+
+fn card_style(selected: bool, card: bool) -> cosmic::theme::Button {
     let style = move |hovered: bool, theme: &cosmic::Theme| {
         let cosmic = theme.cosmic();
         let component = &cosmic.background(theme.transparent).component;
@@ -235,17 +244,36 @@ fn card_class(selected: bool) -> cosmic::theme::Button {
         s.border_radius = cosmic.corner_radii.radius_m.into();
         s.text_color = Some(component.on.into());
         s.icon_color = Some(component.on.into());
-        let base: Color = if hovered {
+        let surface: Color = if hovered {
             component.hover.into()
         } else {
             component.base.into()
         };
-        if selected {
-            s.background = Some(Color::from(component.pressed).into());
-        } else if hovered {
-            s.background = Some(base.into());
-        } else {
-            s.background = None;
+        let accent: Color = cosmic.accent.base.into();
+        match (selected, card) {
+            (true, _) => {
+                // Accent-tinted surface with an accent outline.
+                let tint = Color { a: 0.16, ..accent };
+                let mix = |a: f32, b: f32| a * (1.0 - tint.a) + b * tint.a;
+                s.background = Some(
+                    Color::from_rgb(
+                        mix(surface.r, tint.r),
+                        mix(surface.g, tint.g),
+                        mix(surface.b, tint.b),
+                    )
+                    .into(),
+                );
+                s.border_width = if card { 1.5 } else { 0.0 };
+                s.border_color = accent;
+            }
+            (false, true) => {
+                s.background = Some(surface.into());
+                s.border_width = 1.0;
+                s.border_color = Color::from(cosmic.background(theme.transparent).divider);
+            }
+            (false, false) => {
+                s.background = hovered.then(|| surface.into());
+            }
         }
         s
     };
