@@ -597,7 +597,7 @@ impl cosmic::Application for App {
             "app ready"
         );
         let title = match app.core.main_window_id() {
-            Some(id) => app.set_window_title(fl!("app-title"), id),
+            Some(id) => app.set_window_title(app.window_title(), id),
             None => Task::none(),
         };
         let sync = app.sync_all();
@@ -3320,7 +3320,7 @@ impl App {
         tracing::info!("opening the window");
         let (id, opened) = cosmic::iced::window::open(crate::background::window_settings());
         self.core.set_main_window_id(Some(id));
-        let title = self.set_window_title(fl!("app-title"), id);
+        let title = self.set_window_title(self.window_title(), id);
         Task::batch([opened.discard(), title])
     }
 
@@ -3350,25 +3350,44 @@ impl App {
     }
 
     /// Shows the inboxes' unread count on the app icon when it changes.
+    /// Inbox unread count, on the window title and the app icon, when it
+    /// changes.
     fn update_badge(&mut self) -> Task<Message> {
-        let Some(connection) = self.dbus.clone() else {
-            return Task::none();
-        };
-        let count: u32 = self
-            .folders
-            .values()
-            .flatten()
-            .filter(|f| f.role == Some(FolderRole::Inbox))
-            .map(|f| f.unread)
-            .sum();
+        let count = self.inbox_unread();
         if self.badge == Some(count) {
             return Task::none();
         }
         self.badge = Some(count);
-        cosmic::task::future(async move {
+        let title = match self.core.main_window_id() {
+            Some(id) => self.set_window_title(self.window_title(), id),
+            None => Task::none(),
+        };
+        let Some(connection) = self.dbus.clone() else {
+            return title;
+        };
+        let badge = cosmic::task::future(async move {
             crate::badge::set_count(connection, count).await;
             Message::Done(Ok(()))
-        })
+        });
+        Task::batch([title, badge])
+    }
+
+    fn inbox_unread(&self) -> u32 {
+        self.folders
+            .values()
+            .flatten()
+            .filter(|f| f.role == Some(FolderRole::Inbox))
+            .map(|f| f.unread)
+            .sum()
+    }
+
+    /// "COSMIC Mail", or "COSMIC Mail (3)" with unread mail in the inboxes
+    /// (COSMIC's dock shows no badges yet, so the title carries the count).
+    fn window_title(&self) -> String {
+        match self.inbox_unread() {
+            0 => fl!("app-title"),
+            count => fl!("app-title-unread", count = count),
+        }
     }
 
     fn clear_reader(&mut self) {

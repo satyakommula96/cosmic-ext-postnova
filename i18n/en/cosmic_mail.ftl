@@ -1,4 +1,5 @@
 app-title = COSMIC Mail
+app-title-unread = COSMIC Mail ({ $count })
 all-inboxes = All Inboxes
 no-messages = No messages
 select-message = Select a message to read it
