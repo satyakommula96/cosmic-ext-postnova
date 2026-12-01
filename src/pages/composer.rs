@@ -38,6 +38,8 @@ pub enum Msg {
     Suggestion(usize),
     /// Enter in an address field takes the top suggestion.
     SubmitAddress,
+    /// The × on a recipient chip: field and position.
+    RemoveAddress(AddressField, usize),
     RemoveAttachment(usize),
     ToggleQuote,
     RemoveQuote,
@@ -66,6 +68,62 @@ const EMOJI: &[&str] = &[
     "🔥", "✅", "❌", "⚠️", "❤️", "💡", "📌", "📎", "📅", "⏰", "🚀", "☕", "🍕", "🎂",
 ];
 
+/// Splits an address field into the finished addresses (each followed by a
+/// comma or semicolon) and the one still being typed. Commas inside quotes
+/// (`"Doe, Jane" <jane@x.org>`) or angle brackets do not split.
+fn split_addresses(text: &str) -> (Vec<String>, String) {
+    let mut done = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut bracket) = (false, false);
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted => bracket = true,
+            '>' if !quoted => bracket = false,
+            ',' | ';' if !quoted && !bracket => {
+                let address = current.trim();
+                if !address.is_empty() {
+                    done.push(address.to_owned());
+                }
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    (done, current.trim_start().to_owned())
+}
+
+/// A field's text holding `list` as finished addresses.
+fn chips(list: &[mail_core::models::Address]) -> String {
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", compose::format_addresses(list))
+    }
+}
+
+/// The field's text from finished addresses and the one being typed.
+fn join_addresses(done: &[String], typing: &str) -> String {
+    if done.is_empty() {
+        typing.to_owned()
+    } else {
+        format!("{}, {typing}", done.join(", "))
+    }
+}
+
+/// A toolbar button with an SVG shipped in the binary, drawn in the
+/// theme's text colour like the theme's own symbolic icons.
+fn bundled_tool<'a>(svg: &'static [u8], tip: String, format: Format) -> Element<'a, Msg> {
+    let mut handle = icon::from_svg_bytes(svg);
+    handle.symbolic = true;
+    widget::button::icon(handle)
+        .tooltip(tip)
+        .on_press(Msg::Format(format))
+        .into()
+}
+
 /// One header line of the composer: label, borderless input, extras.
 fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, cosmic::Theme> {
     let spacing = cosmic::theme::spacing();
@@ -75,20 +133,6 @@ fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, 
         .padding([spacing.space_xxs, spacing.space_m])
         .push(widget::text::body(name).width(Length::Fixed(64.0)))
         .push(input)
-}
-
-/// An address field: Enter takes the top suggestion.
-fn address_input<'a>(
-    placeholder: String,
-    value: &'a str,
-    msg: fn(String) -> Msg,
-) -> Element<'a, Msg> {
-    widget::text_input(placeholder, value)
-        .on_input(msg)
-        .on_submit(|_| Msg::SubmitAddress)
-        .style(cosmic::theme::TextInput::Inline)
-        .width(Length::Fill)
-        .into()
 }
 
 fn input<'a>(placeholder: String, value: &'a str, msg: fn(String) -> Msg) -> Element<'a, Msg> {
@@ -151,7 +195,7 @@ pub struct Composer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddressField {
+pub enum AddressField {
     To,
     Cc,
     Bcc,
@@ -191,9 +235,10 @@ impl Composer {
                 .collect(),
             account,
             show_cc: !draft.cc.is_empty() || !draft.bcc.is_empty(),
-            to: compose::format_addresses(&draft.to),
-            cc: compose::format_addresses(&draft.cc),
-            bcc: compose::format_addresses(&draft.bcc),
+            // Ending with a comma: every given address shows as a chip.
+            to: chips(&draft.to),
+            cc: chips(&draft.cc),
+            bcc: chips(&draft.bcc),
             subject: draft.subject,
             body: text_editor::Content::with_text(&draft.body),
             in_reply_to: draft.in_reply_to,
@@ -351,6 +396,88 @@ impl Composer {
         }
     }
 
+    fn type_address(&mut self, field: AddressField, typed: &str) {
+        let text = self.field_mut(field);
+        let (done, _) = split_addresses(text);
+        *text = join_addresses(&done, typed);
+        self.active_field = Some(field);
+    }
+
+    /// Recipient chips and the input for the next address.
+    fn address_field<'a>(
+        &'a self,
+        field: AddressField,
+        placeholder: String,
+        msg: fn(String) -> Msg,
+    ) -> Element<'a, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let text = match field {
+            AddressField::To => &self.to,
+            AddressField::Cc => &self.cc,
+            AddressField::Bcc => &self.bcc,
+        };
+        let (done, typing) = split_addresses(text);
+        let input = widget::text_input(
+            if done.is_empty() {
+                placeholder
+            } else {
+                String::new()
+            },
+            typing,
+        )
+        .on_input(msg)
+        .on_submit(|_| Msg::SubmitAddress)
+        .style(cosmic::theme::TextInput::Inline)
+        .width(Length::Fill);
+        if done.is_empty() {
+            return input.into();
+        }
+        let chips: Vec<Element<'a, Msg>> = done
+            .iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                // A name when there is one; the full address on hover.
+                let parsed = compose::parse_addresses(raw).ok().and_then(|list| {
+                    let a = list.into_iter().next()?;
+                    let label = a
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| a.email.clone());
+                    Some((label, compose::format_address(&a)))
+                });
+                let (label, full) = parsed.unwrap_or_else(|| (raw.clone(), raw.clone()));
+                widget::container(
+                    widget::row::with_capacity(2)
+                        .spacing(spacing.space_xxs)
+                        .align_y(Alignment::Center)
+                        .push(widget::tooltip(
+                            widget::text::body(label),
+                            widget::text::caption(full),
+                            widget::tooltip::Position::Bottom,
+                        ))
+                        .push(
+                            widget::button::icon(icon::from_name("window-close-symbolic"))
+                                .extra_small()
+                                .on_press(Msg::RemoveAddress(field, i)),
+                        ),
+                )
+                .padding([2, spacing.space_xxs, 2, spacing.space_xs])
+                .class(cosmic::theme::Container::Secondary)
+                .into()
+            })
+            .collect();
+        widget::column::with_capacity(2)
+            .spacing(spacing.space_xxs)
+            .push(
+                widget::flex_row(chips)
+                    .row_spacing(spacing.space_xxs)
+                    .column_spacing(spacing.space_xxs),
+            )
+            .push(input)
+            .into()
+    }
+
     /// The partly typed address in the active field, to look up.
     pub fn address_query(&self) -> Option<String> {
         let text = match self.active_field? {
@@ -470,17 +597,18 @@ impl Composer {
                 }
                 self.account = i;
             }
-            Msg::To(v) => {
-                self.to = v;
-                self.active_field = Some(AddressField::To);
-            }
-            Msg::Cc(v) => {
-                self.cc = v;
-                self.active_field = Some(AddressField::Cc);
-            }
-            Msg::Bcc(v) => {
-                self.bcc = v;
-                self.active_field = Some(AddressField::Bcc);
+            // The input holds only the address being typed; the chips
+            // before it are kept.
+            Msg::To(v) => self.type_address(AddressField::To, &v),
+            Msg::Cc(v) => self.type_address(AddressField::Cc, &v),
+            Msg::Bcc(v) => self.type_address(AddressField::Bcc, &v),
+            Msg::RemoveAddress(field, index) => {
+                let text = self.field_mut(field);
+                let (mut done, typing) = split_addresses(text);
+                if index < done.len() {
+                    done.remove(index);
+                    *text = join_addresses(&done, &typing);
+                }
             }
             Msg::Suggestion(i) => self.take_suggestion(i),
             Msg::SubmitAddress => self.take_suggestion(0),
@@ -644,68 +772,77 @@ impl Composer {
                 widget::tooltip::Position::Top,
             )
         };
-        let sep = || widget::divider::vertical::light().height(Length::Fixed(20.0));
-        widget::row::with_capacity(16)
-            .spacing(2)
-            .align_y(Alignment::Center)
-            .padding([spacing.space_xxs, spacing.space_s])
-            .push(
-                widget::dropdown(&self.paragraph_labels, Some(0), Msg::Paragraph)
-                    .width(Length::Fixed(130.0)),
-            )
-            .push(sep())
-            .push(tool("format-text-bold-symbolic", fl!("bold"), Format::Bold))
-            .push(tool(
-                "format-text-italic-symbolic",
-                fl!("italic"),
-                Format::Italic,
-            ))
-            .push(tool(
+        let sep = || -> Element<'_, Msg> {
+            widget::divider::vertical::light()
+                .height(Length::Fixed(20.0))
+                .into()
+        };
+        // In a narrow pane the tools scroll sideways instead of running
+        // off its edge; Preview stays in view at the end.
+        let tools: Vec<Element<'_, Msg>> = vec![
+            widget::dropdown(&self.paragraph_labels, Some(0), Msg::Paragraph)
+                .width(Length::Fixed(130.0))
+                .into(),
+            sep(),
+            tool("format-text-bold-symbolic", fl!("bold"), Format::Bold).into(),
+            tool("format-text-italic-symbolic", fl!("italic"), Format::Italic).into(),
+            tool(
                 "format-text-underline-symbolic",
                 fl!("underline"),
                 Format::Underline,
-            ))
-            .push(tool(
+            )
+            .into(),
+            tool(
                 "format-text-strikethrough-symbolic",
                 fl!("strikethrough"),
                 Format::Strike,
-            ))
-            .push(text_tool("</>", fl!("code"), Format::Code))
-            .push(sep())
-            .push(text_tool("•", fl!("bullet-list"), Format::Bullets))
-            .push(text_tool("1.", fl!("numbered-list"), Format::Numbers))
-            .push(tool(
-                "format-indent-more-symbolic",
-                fl!("quote"),
-                Format::Quote,
-            ))
-            .push(tool(
+            )
+            .into(),
+            text_tool("</>", fl!("code"), Format::Code).into(),
+            sep(),
+            // Icons of our own: COSMIC's theme has no list icons, and a
+            // "•" text button is too small to see.
+            bundled_tool(
+                include_bytes!("../../res/icons/toolbar/list-bullet-symbolic.svg"),
+                fl!("bullet-list"),
+                Format::Bullets,
+            ),
+            bundled_tool(
+                include_bytes!("../../res/icons/toolbar/list-ordered-symbolic.svg"),
+                fl!("numbered-list"),
+                Format::Numbers,
+            ),
+            tool("format-indent-more-symbolic", fl!("quote"), Format::Quote).into(),
+            tool(
                 "format-indent-less-symbolic",
                 fl!("outdent"),
                 Format::Outdent,
-            ))
-            .push(sep())
-            .push(tool(
-                "insert-link-symbolic",
-                fl!("insert-link"),
-                Format::Link,
-            ))
-            .push(
-                widget::button::icon(icon::from_name("face-smile-symbolic"))
-                    .tooltip(fl!("emoji"))
-                    .selected(self.show_emoji)
-                    .on_press(Msg::ToggleEmoji),
             )
-            .push(widget::space::horizontal())
-            .push(
-                widget::button::text(if self.preview.is_some() {
-                    fl!("edit")
-                } else {
-                    fl!("preview")
-                })
-                .leading_icon(icon::from_name("document-print-preview-symbolic"))
-                .on_press(Msg::TogglePreview),
-            )
+            .into(),
+            sep(),
+            tool("insert-link-symbolic", fl!("insert-link"), Format::Link).into(),
+            widget::button::icon(icon::from_name("face-smile-symbolic"))
+                .tooltip(fl!("emoji"))
+                .selected(self.show_emoji)
+                .on_press(Msg::ToggleEmoji)
+                .into(),
+        ];
+        let preview = widget::button::text(if self.preview.is_some() {
+            fl!("edit")
+        } else {
+            fl!("preview")
+        })
+        .leading_icon(icon::from_name("document-print-preview-symbolic"))
+        .on_press(Msg::TogglePreview);
+        let tools = widget::row::with_children(tools)
+            .spacing(2)
+            .align_y(Alignment::Center);
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .padding([spacing.space_xxs, spacing.space_s])
+            .push(widget::scrollable::horizontal(tools).width(Length::Fill))
+            .push(preview)
             .into()
     }
 
@@ -741,7 +878,7 @@ impl Composer {
         }
         let mut to_row = field_row(
             fl!("to"),
-            address_input(fl!("recipients"), &self.to, Msg::To),
+            self.address_field(AddressField::To, fl!("recipients"), Msg::To),
         );
         if !self.show_cc {
             to_row = to_row.push(widget::button::text(fl!("cc-bcc")).on_press(Msg::ShowCc));
@@ -755,13 +892,13 @@ impl Composer {
             card = card
                 .push(field_row(
                     fl!("cc"),
-                    address_input(String::new(), &self.cc, Msg::Cc),
+                    self.address_field(AddressField::Cc, String::new(), Msg::Cc),
                 ))
                 .push_maybe(self.suggestion_list(AddressField::Cc))
                 .push(divider())
                 .push(field_row(
                     fl!("bcc"),
-                    address_input(String::new(), &self.bcc, Msg::Bcc),
+                    self.address_field(AddressField::Bcc, String::new(), Msg::Bcc),
                 ))
                 .push_maybe(self.suggestion_list(AddressField::Bcc))
                 .push(divider());
@@ -916,5 +1053,26 @@ fn human_size(bytes: usize) -> String {
         b if b < 1024 => format!("{b} B"),
         b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
         b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_fields_split_into_chips_and_typing() {
+        let (done, typing) = split_addresses("ada@x.org, \"Doe, Jane\" <jane@y.org>; bo");
+        assert_eq!(done, ["ada@x.org", "\"Doe, Jane\" <jane@y.org>"]);
+        assert_eq!(typing, "bo");
+        assert_eq!(
+            join_addresses(&done, "bob@z.org"),
+            "ada@x.org, \"Doe, Jane\" <jane@y.org>, bob@z.org"
+        );
+        assert_eq!(
+            split_addresses("ada@x.org"),
+            (vec![], "ada@x.org".to_owned())
+        );
+        assert_eq!(join_addresses(&[], ""), "");
     }
 }
