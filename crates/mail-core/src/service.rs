@@ -143,6 +143,51 @@ impl MailService {
         self.db.lock().unwrap().starred_count()
     }
 
+    /// Searches every account's Inbox, Sent and Archive on the server and
+    /// caches matches that were not downloaded yet, so local search finds
+    /// them. Returns how many were added.
+    pub async fn server_search(&self, query: &str) -> Result<usize> {
+        const PER_FOLDER: usize = 25;
+        let mut added = 0;
+        for account in self.accounts()? {
+            let folders: Vec<Folder> = self
+                .folders(account.id)?
+                .into_iter()
+                .filter(|f| {
+                    matches!(
+                        f.role,
+                        Some(FolderRole::Inbox | FolderRole::Sent | FolderRole::Archive)
+                    )
+                })
+                .collect();
+            let mut session = match self.session(&account).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(account = account.id, "server search skipped: {e}");
+                    continue;
+                }
+            };
+            let mut result = Ok(());
+            for folder in &folders {
+                match imap::search_and_cache(&mut session, &self.db, folder, query, PER_FOLDER)
+                    .await
+                {
+                    Ok(n) => added += n,
+                    Err(e) => {
+                        tracing::warn!(folder = folder.path, "server search failed: {e}");
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.release(account.id, session, &result);
+            if added > 0 {
+                self.emit(Event::MailboxChanged(account.id));
+            }
+        }
+        Ok(added)
+    }
+
     /// Address suggestions for the composer.
     pub fn contacts(&self, query: &str, limit: usize) -> Result<Vec<Address>> {
         self.db.lock().unwrap().contacts(query, limit)
@@ -731,7 +776,7 @@ impl MailService {
         self.db
             .lock()
             .unwrap()
-            .store_body(id, raw, &parse::preview(&body.text))?;
+            .store_body(id, raw, &parse::preview(&body.text), &body.text)?;
         Ok(body)
     }
 

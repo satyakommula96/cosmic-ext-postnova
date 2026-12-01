@@ -213,3 +213,11 @@ unsubscribed = Unsubscribed
 unsubscribe-title = Unsubscribe from { $sender }?
 unsubscribe-body = The sender will be asked to stop sending you these emails. It can take a few days to take effect.
 unsubscribe-failed = Could not unsubscribe ({ $error }).
+search-server = Search on server
+searching-server = Searching the server…
+server-search-none = Nothing more found on the server
+server-search-found = { $count ->
+    [one] 1 more message found on the server
+   *[other] { $count } more messages found on the server
+}
+server-search-failed = Server search failed ({ $error }).

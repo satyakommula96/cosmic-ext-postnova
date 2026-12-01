@@ -445,6 +445,61 @@ pub async fn sync_flags_since(
     Ok(flags.len())
 }
 
+/// Asks the server for messages in `folder` containing `query`, and caches
+/// the headers of up to `limit` of the newest that are not cached yet.
+/// Returns how many were added.
+pub async fn search_and_cache(
+    session: &mut Session,
+    db: &std::sync::Mutex<Db>,
+    folder: &Folder,
+    query: &str,
+    limit: usize,
+) -> Result<usize> {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .filter(|w| !w.contains(':'))
+        .map(|w| w.replace(['"', '\\'], ""))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return Ok(0);
+    }
+    let criteria = words
+        .iter()
+        .map(|w| format!("TEXT \"{w}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let charset = if query.is_ascii() {
+        ""
+    } else {
+        "CHARSET UTF-8 "
+    };
+    session.examine(&folder.path).await?;
+    let found = session.uid_search(format!("{charset}{criteria}")).await?;
+    drain(session);
+    let known: HashSet<u32> = db.lock().unwrap().uids(folder.id)?.into_iter().collect();
+    let mut missing: Vec<u32> = found.into_iter().filter(|u| !known.contains(u)).collect();
+    missing.sort_unstable_by(|a, b| b.cmp(a));
+    missing.truncate(limit);
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let fetches: Vec<_> = session
+        .uid_fetch(uid_set(&missing), HEADER_QUERY)
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    let new: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
+    db.lock().unwrap().insert_messages(folder.id, &new)?;
+    tracing::info!(
+        folder = folder.path,
+        added = new.len(),
+        "server search results cached"
+    );
+    Ok(new.len())
+}
+
 /// Downloads several messages in one round trip, skipping very large ones.
 pub async fn fetch_raw_many(
     session: &mut Session,

@@ -221,6 +221,8 @@ pub enum Message {
     Search(String),
     /// Debounce finished for search generation `u64`.
     RunSearch(u64),
+    SearchServer,
+    ServerSearchDone(Result<usize, String>),
     SelectMailbox(Mailbox),
     ToggleAccount(AccountId),
     ToggleAccountMenu(AccountId),
@@ -343,6 +345,7 @@ pub struct App {
     list_filter: ListFilter,
     show_filters: bool,
     show_help: bool,
+    server_searching: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
     /// Signature editor in settings, and which account it is for.
@@ -427,6 +430,7 @@ impl cosmic::Application for App {
             list_filter: ListFilter::All,
             show_filters: false,
             show_help: false,
+            server_searching: false,
             compose_gen: 0,
             confirm_unsubscribe: None,
             signature_editor: cosmic::iced::widget::text_editor::Content::new(),
@@ -837,6 +841,25 @@ impl cosmic::Application for App {
                 width: self.settings.list_width,
             },
         ));
+        // While searching: look on the server for mail not downloaded yet.
+        let list = if self.search.trim().is_empty() {
+            list
+        } else {
+            list.push(
+                widget::container(
+                    widget::button::standard(if self.server_searching {
+                        fl!("searching-server")
+                    } else {
+                        fl!("search-server")
+                    })
+                    .leading_icon(icon::from_name("edit-find-symbolic"))
+                    .on_press_maybe((!self.server_searching).then_some(Message::SearchServer)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(cosmic::theme::spacing().space_xs),
+            )
+        };
 
         let selected = self
             .selected
@@ -1181,6 +1204,37 @@ impl App {
                 }
             },
             Message::CloseToast(id) => self.toasts.remove(id),
+            Message::SearchServer => {
+                let (Ok(service), query) = (self.service.clone(), self.search.trim().to_owned())
+                else {
+                    return Task::none();
+                };
+                if query.is_empty() {
+                    return Task::none();
+                }
+                self.server_searching = true;
+                return cosmic::task::future(async move {
+                    Message::ServerSearchDone(
+                        service
+                            .server_search(&query)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+            }
+            Message::ServerSearchDone(result) => {
+                self.server_searching = false;
+                self.reload_messages();
+                let text = match result {
+                    Ok(0) => fl!("server-search-none"),
+                    Ok(n) => fl!("server-search-found", count = n),
+                    Err(e) => fl!("server-search-failed", error = e),
+                };
+                return self
+                    .toasts
+                    .push(widget::toaster::Toast::new(text))
+                    .map(cosmic::Action::App);
+            }
             Message::SelectMailbox(mailbox) => {
                 self.active = mailbox;
                 self.search.clear();

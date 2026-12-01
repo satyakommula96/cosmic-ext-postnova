@@ -84,6 +84,13 @@ CREATE TABLE contacts (
     last_seen INTEGER NOT NULL DEFAULT 0
 );
 "#,
+    r#"
+-- Full-text index of message bodies (rowid = messages.id), for search.
+CREATE VIRTUAL TABLE message_text USING fts5(body, tokenize = 'unicode61 remove_diacritics 2');
+CREATE TRIGGER message_text_cleanup AFTER DELETE ON messages BEGIN
+    DELETE FROM message_text WHERE rowid = old.id;
+END;
+"#,
 ];
 
 const ACCOUNT_COLORS: &[[u8; 3]] = &[
@@ -154,6 +161,7 @@ impl Db {
         }
         let db = Self { conn };
         db.backfill_contacts()?;
+        db.backfill_text_index()?;
         Ok(db)
     }
 
@@ -188,6 +196,23 @@ impl Db {
             let to: Vec<Address> = serde_json::from_str(&to).unwrap_or_default();
             let cc: Vec<Address> = serde_json::from_str(&cc).unwrap_or_default();
             note_contacts(&self.conn, &from, &to, &cc, date, sent)?;
+        }
+        Ok(())
+    }
+
+    /// Indexes the text of already downloaded bodies, once.
+    fn backfill_text_index(&self) -> Result<()> {
+        let missing: Vec<(i64, Vec<u8>)> = self
+            .conn
+            .prepare("SELECT message_id, raw FROM bodies WHERE message_id NOT IN (SELECT rowid FROM message_text)")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, raw) in missing {
+            let text = crate::parse::body(id, &raw).text;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO message_text (rowid, body) VALUES (?1, ?2)",
+                params![id, text],
+            )?;
         }
         Ok(())
     }
@@ -631,6 +656,7 @@ impl Db {
         let mut conditions = Vec::new();
         let mut args: Vec<String> = Vec::new();
         for word in query.split_whitespace() {
+            let plain = !matches!(word.split_once(':'), Some(("from" | "to" | "subject", _)));
             let (columns, term): (&[&str], &str) = match word.split_once(':') {
                 Some(("from", t)) => (&["m.from_addr"], t),
                 Some(("to", t)) => (&["m.to_addr", "m.cc_addr"], t),
@@ -660,6 +686,15 @@ impl Db {
                 .iter()
                 .map(|c| format!("{c} LIKE ?{n} ESCAPE '\\'"))
                 .collect();
+            let mut any = any;
+            if plain {
+                // Plain words also match message text, as a word prefix.
+                args.push(format!("\"{}\"*", term.replace('"', "\"\"")));
+                any.push(format!(
+                    "m.id IN (SELECT rowid FROM message_text WHERE message_text MATCH ?{})",
+                    args.len()
+                ));
+            }
             conditions.push(format!("({})", any.join(" OR ")));
         }
         if conditions.is_empty() {
@@ -765,7 +800,11 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn store_body(&self, id: MessageId, raw: &[u8], preview: &str) -> Result<()> {
+    pub fn store_body(&self, id: MessageId, raw: &[u8], preview: &str, text: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO message_text (rowid, body) VALUES (?1, ?2)",
+            params![id, text],
+        )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO bodies (message_id, raw) VALUES (?1, ?2)",
             params![id, raw],
@@ -1075,7 +1114,7 @@ mod tests {
         db.insert_messages(inbox, &[msg(1, 1, true)]).unwrap();
         let (id, uid) = db.missing_bodies(inbox, 10).unwrap()[0];
         assert_eq!(uid, 1);
-        db.store_body(id, b"raw", "Hello").unwrap();
+        db.store_body(id, b"raw", "Hello", "Hello world").unwrap();
         assert!(db.missing_bodies(inbox, 10).unwrap().is_empty());
         assert_eq!(db.raw_body(id).unwrap().as_deref(), Some(&b"raw"[..]));
         assert_eq!(db.message(id).unwrap().preview, "Hello");
@@ -1251,6 +1290,55 @@ mod tests {
             "automated senders never suggested"
         );
         assert!(emails("a").is_empty(), "needs two characters");
+    }
+
+    #[test]
+    fn search_finds_words_in_message_text() {
+        let (mut db, _, inbox) = setup();
+        db.insert_messages(inbox, &[msg(1, 1, false), msg(2, 2, false)])
+            .unwrap();
+        let ids: Vec<_> = db
+            .messages(inbox, 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.uid, m.id))
+            .collect();
+        let id_of = |uid| ids.iter().find(|(u, _)| *u == uid).unwrap().1;
+        db.store_body(
+            id_of(1),
+            b"raw",
+            "",
+            "Debian12 tests are also passing from the cluster",
+        )
+        .unwrap();
+        db.store_body(id_of(2), b"raw", "", "Lunch on Friday?")
+            .unwrap();
+        let uids = |q: &str| -> Vec<u32> {
+            db.search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.uid)
+                .collect()
+        };
+        assert_eq!(uids("cluster"), [1]);
+        assert_eq!(uids("deb"), [1], "word prefixes match");
+        assert_eq!(uids("lunch friday"), [2]);
+        assert!(
+            uids("subject:cluster").is_empty(),
+            "field searches skip the body"
+        );
+        assert!(
+            uids("\"quoted").len() <= 2,
+            "odd input does not break the query"
+        );
+        db.delete_messages(&[id_of(1)]).unwrap();
+        let left: Vec<u32> = db
+            .search("cluster", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.uid)
+            .collect();
+        assert!(left.is_empty(), "index follows deletions");
     }
 
     #[test]
