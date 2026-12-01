@@ -34,7 +34,7 @@ cargo test -p mail-core --test greenmail -- --ignored
 System packages (Debian/Ubuntu/Pop!_OS):
 
 ```sh
-sudo apt install cargo just libxkbcommon-dev libwayland-dev libexpat1-dev libfontconfig-dev libfreetype-dev pkg-config
+sudo apt install cargo just libxkbcommon-dev libwayland-dev libexpat1-dev libfontconfig-dev libfreetype-dev libdbus-1-dev pkg-config
 ```
 
 ```sh
