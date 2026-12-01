@@ -148,6 +148,10 @@ pub struct MessageBody {
     /// How to unsubscribe, from the List-Unsubscribe headers.
     #[serde(default)]
     pub unsubscribe: Option<Unsubscribe>,
+    /// A meeting invitation (a `text/calendar` part), or a cancellation or
+    /// answer to one.
+    #[serde(default)]
+    pub invite: Option<Box<crate::calendar::Invite>>,
 }
 
 /// A mailing list's unsubscribe method, safest first.
@@ -216,6 +220,9 @@ pub struct Outgoing {
     /// HTML version of `text`, sent alongside it when present.
     pub html: Option<String>,
     pub attachments: Vec<OutgoingAttachment>,
+    /// An iCalendar answer to an invitation (`METHOD:REPLY`), sent as a
+    /// `text/calendar` alternative to `text`.
+    pub calendar: Option<String>,
 }
 
 /// A file attached to a message being sent.

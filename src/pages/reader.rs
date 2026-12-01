@@ -9,6 +9,7 @@ use chrono::Local;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget::{self, icon};
+use mail_core::calendar::{Invite, Method, PartStat, When};
 use mail_core::models::{Address, FolderRole, MessageId, MessageSummary};
 use mail_core::service::Destination;
 
@@ -47,6 +48,8 @@ pub struct Html<'a> {
     pub move_menu: bool,
     /// Every collapsed message is listed (no "N older messages" fold).
     pub show_all: bool,
+    /// Invitations answered in this session (or being answered: `None`).
+    pub invite_answers: &'a HashMap<MessageId, Option<PartStat>>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -307,11 +310,16 @@ fn message_panel<'a>(
             .interaction(cosmic::iced::mouse::Interaction::Pointer)
             .into()
     };
+    let invite = match body {
+        Some(BodyState::Loaded(b, ..)) => b.invite.as_ref(),
+        _ => None,
+    };
     widget::container(
-        widget::column::with_capacity(3)
+        widget::column::with_capacity(4)
             .spacing(spacing.space_xs)
             .push(top)
             .push(widget::divider::horizontal::default())
+            .push_maybe(invite.map(|i| invite_card(m.id, i.as_ref(), html)))
             .push(body_view(m.id, &m.from.email, body, html)),
     )
     .padding(spacing.space_s)
@@ -893,6 +901,150 @@ fn text_tools<'a>(id: MessageId) -> Vec<Element<'a, Message>> {
         ),
         html_view::tool("edit-copy-symbolic", fl!("copy-all"), Message::CopyText(id)),
     ]
+}
+
+/// A meeting invitation above the message: what, when, where, who, and
+/// buttons to answer it.
+fn invite_card<'a>(id: MessageId, invite: &'a Invite, ctx: Html<'a>) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let title = if invite.summary.trim().is_empty() {
+        fl!("invite-untitled")
+    } else {
+        invite.summary.clone()
+    };
+    let mut details = widget::column::with_capacity(6)
+        .spacing(spacing.space_xxxs)
+        .push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xs)
+                .align_y(Alignment::Center)
+                .push(icon::from_name("x-office-calendar-symbolic").size(20))
+                .push(widget::text::heading(title)),
+        );
+    if let Some(start) = invite.start {
+        details = details.push(widget::text::body(when_text(start, invite.end)));
+    }
+    if let Some(place) = &invite.location {
+        details = details.push(widget::text::body(fl!(
+            "invite-where",
+            place = place.clone()
+        )));
+    }
+    if let Some(organizer) = &invite.organizer {
+        details = details.push(widget::text::caption(fl!(
+            "invite-organizer",
+            name = organizer.display().to_owned()
+        )));
+    }
+    match invite.method {
+        Method::Request => {
+            let answer = ctx.invite_answers.get(&id);
+            let sending = matches!(answer, Some(None));
+            // What the user said: here, or (sent earlier) in the invitation.
+            let chosen = answer.copied().flatten().or_else(|| {
+                invite
+                    .attendee(ctx.me)
+                    .map(|a| a.status)
+                    .filter(|s| *s != PartStat::NeedsAction)
+            });
+            let button = |label: String, status: PartStat| -> Element<'a, Message> {
+                let message = (!sending).then_some(Message::RespondInvite(id, status));
+                if chosen == Some(status) {
+                    widget::button::suggested(label)
+                        .on_press_maybe(message)
+                        .into()
+                } else {
+                    widget::button::standard(label)
+                        .on_press_maybe(message)
+                        .into()
+                }
+            };
+            let status_text = match (sending, chosen) {
+                (true, _) => Some(fl!("invite-sending")),
+                (_, Some(PartStat::Accepted)) => Some(fl!("invite-you-accepted")),
+                (_, Some(PartStat::Tentative)) => Some(fl!("invite-you-maybe")),
+                (_, Some(PartStat::Declined)) => Some(fl!("invite-you-declined")),
+                _ => None,
+            };
+            details = details.push(
+                widget::flex_row(vec![
+                    button(fl!("invite-accept"), PartStat::Accepted),
+                    button(fl!("invite-maybe"), PartStat::Tentative),
+                    button(fl!("invite-decline"), PartStat::Declined),
+                ])
+                .row_spacing(spacing.space_xxs)
+                .column_spacing(spacing.space_xs),
+            );
+            if let Some(text) = status_text {
+                details = details.push(widget::text::caption(text));
+            }
+        }
+        Method::Cancel => {
+            details = details.push(widget::text::body(fl!("invite-cancelled")));
+        }
+        Method::Reply => {
+            if let Some(a) = invite.attendees.first() {
+                let who = a.address.display().to_owned();
+                details = details.push(widget::text::body(match a.status {
+                    PartStat::Accepted => fl!("invite-they-accepted", name = who),
+                    PartStat::Tentative => fl!("invite-they-maybe", name = who),
+                    PartStat::Declined => fl!("invite-they-declined", name = who),
+                    PartStat::NeedsAction => fl!("invite-they-replied", name = who),
+                }));
+            }
+        }
+        Method::Other => {}
+    }
+    widget::container(details)
+        .padding(spacing.space_s)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Secondary)
+        .into()
+}
+
+/// "Wed Dec 2 2026, 10:00 – 11:00", in the computer's time zone when the
+/// invitation says which zone it means.
+fn when_text(start: When, end: Option<When>) -> String {
+    const DAY: &str = "%a %b %-d %Y";
+    match (start, end) {
+        (When::Day(first), end) => {
+            // An all-day event ends the day before its end date.
+            let last = match end {
+                Some(When::Day(e)) => e.pred_opt().unwrap_or(e),
+                _ => first,
+            };
+            if last <= first {
+                fl!("invite-all-day", day = first.format(DAY).to_string())
+            } else {
+                fl!(
+                    "invite-days",
+                    first = first.format(DAY).to_string(),
+                    last = last.format(DAY).to_string()
+                )
+            }
+        }
+        (When::At(_), end) => {
+            let s = start.local().expect("an exact moment");
+            match end.and_then(|e| e.local()) {
+                Some(e) if e.date_naive() == s.date_naive() => format!(
+                    "{}, {} – {}",
+                    s.format(DAY),
+                    s.format("%H:%M"),
+                    e.format("%H:%M")
+                ),
+                Some(e) => format!(
+                    "{} – {}",
+                    s.format("%a %b %-d %Y, %H:%M"),
+                    e.format("%a %b %-d %Y, %H:%M")
+                ),
+                None => s.format("%a %b %-d %Y, %H:%M").to_string(),
+            }
+        }
+        (When::Unzoned(t), _) => fl!(
+            "invite-their-time",
+            time = t.format("%a %b %-d %Y, %H:%M").to_string()
+        ),
+    }
 }
 
 #[cfg(test)]

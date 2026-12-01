@@ -1160,6 +1160,45 @@ impl MailService {
         }
     }
 
+    /// Answers the meeting invitation in message `id`: an iTIP reply to its
+    /// organizer from the account it arrived in (as the invited address,
+    /// when the account has several). `subject` and `text` are the
+    /// human-readable part, e.g. "Accepted: Design review".
+    pub async fn respond_to_invite(
+        &self,
+        id: MessageId,
+        status: crate::calendar::PartStat,
+        subject: String,
+        text: String,
+    ) -> Result<()> {
+        let body = self
+            .cached_body(id)?
+            .ok_or(Error::NotFound("downloaded message"))?;
+        let invite = body.invite.ok_or(Error::NotFound("invitation"))?;
+        let organizer = invite
+            .organizer
+            .clone()
+            .ok_or(Error::NotFound("meeting organizer"))?;
+        let (account, _, _) = self.locate(id)?;
+        let me = invite
+            .attendee(std::slice::from_ref(&account.config.email))
+            .map(|a| a.address.clone())
+            .unwrap_or_else(|| Address {
+                name: Some(account.config.name.clone()).filter(|n| !n.is_empty()),
+                email: account.config.email.clone(),
+            });
+        let out = Outgoing {
+            to: vec![organizer],
+            subject,
+            text,
+            calendar: Some(invite.reply(&me, status)),
+            ..Default::default()
+        };
+        self.send(account.id, out).await?;
+        tracing::info!(status = status.as_ical(), "answered an invitation");
+        Ok(())
+    }
+
     /// Saves a draft to the account's Drafts folder, replacing the previous
     /// save with the same `draft_id`.
     pub async fn save_draft(

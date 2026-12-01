@@ -20,6 +20,23 @@ pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
 /// the attachments after it.
 fn with_body(builder: lettre::message::MessageBuilder, out: &Outgoing) -> Result<Message> {
     use lettre::message::{Attachment, SinglePart};
+    // An answer to an invitation: the text and its iCalendar form, which
+    // calendar programs act on.
+    if let Some(ics) = &out.calendar {
+        let calendar = SinglePart::builder()
+            .header(
+                ContentType::parse("text/calendar; method=REPLY; charset=utf-8")
+                    .expect("valid MIME type"),
+            )
+            .body(ics.clone());
+        return builder
+            .multipart(
+                MultiPart::alternative()
+                    .singlepart(SinglePart::plain(out.text.clone()))
+                    .singlepart(calendar),
+            )
+            .map_err(|e| Error::Message(e.to_string()));
+    }
     let built = if out.attachments.is_empty() {
         match &out.html {
             Some(html) => builder.multipart(MultiPart::alternative_plain_html(
@@ -157,6 +174,25 @@ fn mailbox(a: &Address) -> Result<Mailbox> {
 mod tests {
     use super::*;
     use crate::config::guess_config;
+
+    #[test]
+    fn invitation_answers_carry_the_calendar_part() {
+        let account = crate::config::guess_config("Bob", "bob@example.org");
+        let out = Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "ada@example.org".into(),
+            }],
+            subject: "Accepted: Design review".into(),
+            text: "Bob has accepted.".into(),
+            calendar: Some("BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n".into()),
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build(&account, &out).unwrap().formatted()).unwrap();
+        assert!(raw.contains("multipart/alternative"));
+        assert!(raw.contains("text/calendar; method=REPLY"));
+        assert!(raw.contains("METHOD:REPLY"));
+    }
 
     #[test]
     fn builds_reply_with_headers() {

@@ -247,6 +247,9 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// Answer the invitation in a message.
+    RespondInvite(MessageId, mail_core::calendar::PartStat),
+    InviteAnswered(MessageId, mail_core::calendar::PartStat, Result<(), String>),
     /// The computer woke up from suspend.
     Resumed,
     SetNotifyFolder(FolderId, bool),
@@ -484,6 +487,8 @@ pub struct App {
     dbus: Option<zbus::Connection>,
     /// Unread count last shown on the app icon.
     badge: Option<u32>,
+    /// Invitations answered this session; `None` while sending.
+    invite_answers: HashMap<MessageId, Option<mail_core::calendar::PartStat>>,
     /// The message rendered ahead (see [`App::render_ahead`]), found for
     /// a (selected, next in list) pair.
     ahead: Option<((MessageId, MessageId), Option<Ahead>)>,
@@ -587,6 +592,7 @@ impl cosmic::Application for App {
             move_targets: HashMap::new(),
             dbus: None,
             badge: None,
+            invite_answers: HashMap::new(),
             ahead: None,
             notified: VecDeque::new(),
         };
@@ -1235,6 +1241,7 @@ impl cosmic::Application for App {
                         logos: self.settings.sender_logos.then_some(&self.logos),
                         move_menu: self.move_menu,
                         show_all: self.show_all_messages,
+                        invite_answers: &self.invite_answers,
                     },
                     self.settings.chat_view,
                 );
@@ -2108,6 +2115,63 @@ impl App {
                     return Task::batch([rewatch, self.sync_all()]);
                 }
             }
+            Message::RespondInvite(id, status) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(BodyState::Loaded(body, ..)) = self.bodies.get(&id) else {
+                    return Task::none();
+                };
+                let Some(invite) = &body.invite else {
+                    return Task::none();
+                };
+                let me = self
+                    .conversation
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| self.accounts.iter().find(|a| a.id == m.account_id))
+                    .map(|a| a.config.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| fl!("invite-someone"));
+                use mail_core::calendar::PartStat;
+                let title = invite.summary.clone();
+                let (subject, text) = match status {
+                    PartStat::Accepted => (
+                        fl!("invite-subject-accepted", title = title.clone()),
+                        fl!("invite-text-accepted", name = me),
+                    ),
+                    PartStat::Tentative => (
+                        fl!("invite-subject-maybe", title = title.clone()),
+                        fl!("invite-text-maybe", name = me),
+                    ),
+                    _ => (
+                        fl!("invite-subject-declined", title = title.clone()),
+                        fl!("invite-text-declined", name = me),
+                    ),
+                };
+                self.invite_answers.insert(id, None);
+                return cosmic::task::future(async move {
+                    let result = service
+                        .respond_to_invite(id, status, subject, text)
+                        .await
+                        .map_err(|e| e.to_string());
+                    Message::InviteAnswered(id, status, result)
+                });
+            }
+            Message::InviteAnswered(id, status, result) => match result {
+                Ok(()) => {
+                    self.invite_answers.insert(id, Some(status));
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("invite-answer-sent")))
+                        .map(cosmic::Action::App);
+                }
+                Err(e) => {
+                    tracing::warn!("answering an invitation failed: {e}");
+                    self.invite_answers.remove(&id);
+                    self.notice = Some(e);
+                }
+            },
             Message::SetNotifyFolder(folder, on) => {
                 self.settings.notify_folders.retain(|f| *f != folder);
                 if on {

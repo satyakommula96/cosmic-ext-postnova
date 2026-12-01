@@ -111,6 +111,7 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             attachments: vec![],
             inline_images: vec![],
             unsubscribe: None,
+            invite: None,
         };
     };
     let attachments = m
@@ -159,7 +160,28 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
         unsubscribe: m.header_raw("List-Unsubscribe").and_then(|list| {
             crate::models::Unsubscribe::from_headers(list, m.header_raw("List-Unsubscribe-Post"))
         }),
+        invite: invite(&m),
     }
+}
+
+/// The meeting in a `text/calendar` part (inline or attached `.ics`).
+fn invite(m: &mail_parser::Message<'_>) -> Option<Box<crate::calendar::Invite>> {
+    m.parts.iter().find_map(|part| {
+        let ctype = part.content_type()?;
+        let calendar = (ctype.ctype().eq_ignore_ascii_case("text")
+            && ctype
+                .subtype()
+                .is_some_and(|s| s.eq_ignore_ascii_case("calendar")))
+            || (ctype.ctype().eq_ignore_ascii_case("application")
+                && ctype
+                    .subtype()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ics")));
+        if !calendar {
+            return None;
+        }
+        let text = String::from_utf8_lossy(part.contents());
+        crate::calendar::Invite::parse(&text).map(Box::new)
+    })
 }
 
 /// Message-IDs compare without angle brackets and case-insensitively.

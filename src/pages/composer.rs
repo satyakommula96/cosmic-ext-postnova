@@ -318,6 +318,7 @@ impl Composer {
                 draft_id: None,
                 html: self.parts().1,
                 attachments: self.attachments.clone(),
+                calendar: None,
             },
         ))
     }
@@ -756,6 +757,7 @@ impl Composer {
                 draft_id: self.saved_at.is_some().then(|| self.draft_id.clone()),
                 html: self.parts().1,
                 attachments: self.attachments.clone(),
+                calendar: None,
             },
         ))
     }
