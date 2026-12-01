@@ -209,6 +209,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "anyrender"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1358,6 +1364,34 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zbus 6.6.0",
+]
+
+[[package]]
+name = "cosmic-mail-applet"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "futures",
+ "libcosmic",
+ "rusqlite",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus 6.6.0",
+]
+
+[[package]]
+name = "cosmic-panel-config"
+version = "1.12.0"
+source = "git+https://github.com/pop-os/cosmic-panel#7e3dc12e50d80181b8f935a33e5896e3a76ec096"
+dependencies = [
+ "anyhow",
+ "cosmic-config 1.0.0 (git+https://github.com/pop-os/libcosmic)",
+ "serde",
+ "smithay-client-toolkit",
+ "tracing",
+ "wayland-protocols-wlr",
+ "xdg-shell-wrapper-config",
 ]
 
 [[package]]
@@ -4162,6 +4196,7 @@ dependencies = [
  "cosmic-config 1.0.0 (git+https://github.com/pop-os/libcosmic.git?rev=12ae9ef3a8b9e36e6fb8459444341b680c2ccc7a)",
  "cosmic-freedesktop-icons",
  "cosmic-launch",
+ "cosmic-panel-config",
  "cosmic-settings-daemon-zbus",
  "cosmic-theme",
  "css-color",
@@ -4189,6 +4224,7 @@ dependencies = [
  "ron",
  "roxmltree 0.21.2",
  "rust-embed",
+ "rustix 1.1.6",
  "serde",
  "slotmap",
  "taffy 0.15.1",
@@ -9210,6 +9246,15 @@ checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "xdg-shell-wrapper-config"
+version = "1.12.0"
+source = "git+https://github.com/pop-os/cosmic-panel#7e3dc12e50d80181b8f935a33e5896e3a76ec096"
+dependencies = [
+ "serde",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

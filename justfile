@@ -9,6 +9,9 @@ desktop-dst := base-dir / 'share' / 'applications' / appid + '.desktop'
 metainfo-dst := base-dir / 'share' / 'metainfo' / appid + '.metainfo.xml'
 icon-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / appid + '.svg'
 symbolic-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'symbolic' / 'apps' / appid + '-symbolic.svg'
+applet := name + '-applet'
+applet-dst := base-dir / 'bin' / applet
+applet-desktop-dst := base-dir / 'share' / 'applications' / appid + '.Applet.desktop'
 
 default: build-release
 
@@ -16,7 +19,7 @@ build-debug *args:
     cargo build {{args}}
 
 build-release *args:
-    cargo build --release {{args}}
+    cargo build --release -p {{name}} -p {{applet}} {{args}}
 
 run *args:
     env RUST_BACKTRACE=full cargo run --release {{args}}
@@ -36,9 +39,11 @@ install:
     install -Dm0644 res/{{appid}}.metainfo.xml {{metainfo-dst}}
     install -Dm0644 res/icons/hicolor/scalable/apps/{{appid}}.svg {{icon-dst}}
     install -Dm0644 res/icons/hicolor/symbolic/apps/{{appid}}-symbolic.svg {{symbolic-dst}}
+    install -Dm0755 {{target-dir}}/{{applet}} {{applet-dst}}
+    install -Dm0644 res/{{appid}}.Applet.desktop {{applet-desktop-dst}}
 
 uninstall:
-    rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}}
+    rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}} {{applet-dst}} {{applet-desktop-dst}}
 
 # Debian package for Pop!_OS / Ubuntu: target/debian/*.deb
 deb:

@@ -18,11 +18,11 @@ arch=$(dpkg --print-architecture)
 out=target/debian
 stage="$out/${name}_${version}_${arch}"
 
-cargo build --profile dist --locked
+cargo build --profile dist --locked -p "$name" -p "$name-applet"
 
 rm -rf "$stage"
 just rootdir="$stage" target-dir=target/dist install
-strip --strip-unneeded "$stage/usr/bin/$name"
+strip --strip-unneeded "$stage/usr/bin/$name" "$stage/usr/bin/$name-applet"
 install -Dm0644 LICENSE "$stage/usr/share/doc/$name/copyright"
 
 installed_kb=$(du -sk "$stage/usr" | cut -f1)
@@ -46,6 +46,9 @@ Description: Email client for the COSMIC desktop
  .
  Passwords are kept in the desktop keyring (Secret Service), so a keyring
  such as gnome-keyring must be running.
+ .
+ Includes a COSMIC panel applet with the unread count (Settings > Desktop >
+ Panel > Applets).
 EOF
 
 dpkg-deb --root-owner-group --build "$stage" "$out/${name}_${version}_${arch}.deb"

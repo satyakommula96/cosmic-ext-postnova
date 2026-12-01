@@ -13,7 +13,9 @@ Closing the window keeps COSMIC Mail checking for new mail (turn this off in Set
 Background, or quit with Ctrl+Q). Launching it again reopens the window. Settings can also add
 a login entry that starts it hidden (`cosmic-mail --background`). The inbox's unread count is
 published for docks that read the Unity launcher API. COSMIC's dock doesn't read it yet
-([pop-os/cosmic-applets#1563](https://github.com/pop-os/cosmic-applets/issues/1563)).
+([pop-os/cosmic-applets#1563](https://github.com/pop-os/cosmic-applets/issues/1563)), so the
+window title carries it, and the **COSMIC Mail panel applet** (`cosmic-mail-applet`, installed with
+the package) shows it in the panel: add it in Settings → Desktop → Panel → Applets.
 
 ## Debugging
 
