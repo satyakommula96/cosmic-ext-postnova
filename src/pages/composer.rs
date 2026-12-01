@@ -40,6 +40,10 @@ pub enum Msg {
     SubmitAddress,
     /// The × on a recipient chip: field and position.
     RemoveAddress(AddressField, usize),
+    /// An address input gained or lost focus.
+    AddressFocus(AddressField, bool),
+    /// Backspace was pressed (anywhere; acted on in an empty address input).
+    Backspace,
     RemoveAttachment(usize),
     ToggleQuote,
     RemoveQuote,
@@ -187,6 +191,11 @@ pub struct Composer {
     pub attachments: Vec<mail_core::models::OutgoingAttachment>,
     /// The address field being typed in, and suggestions for it.
     active_field: Option<AddressField>,
+    /// The address input with keyboard focus.
+    focused: Option<AddressField>,
+    /// When an address input last changed: a Backspace that just deleted
+    /// the last letter must not also remove a recipient.
+    last_typed: Option<std::time::Instant>,
     pub suggestions: Vec<mail_core::models::Address>,
     /// The replied-to or forwarded message, sent below the new text with
     /// its own formatting; shown folded under the editor.
@@ -258,6 +267,8 @@ impl Composer {
             show_emoji: false,
             attachments: Vec::new(),
             active_field: None,
+            focused: None,
+            last_typed: None,
             suggestions: Vec::new(),
             quote: draft.quote,
             show_quote: false,
@@ -401,6 +412,25 @@ impl Composer {
         let (done, _) = split_addresses(text);
         *text = join_addresses(&done, typed);
         self.active_field = Some(field);
+        self.last_typed = Some(std::time::Instant::now());
+    }
+
+    /// Backspace in an empty address input removes its last recipient.
+    fn backspace(&mut self) -> bool {
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+        let Some(field) = self.focused else {
+            return false;
+        };
+        if self.last_typed.is_some_and(|t| t.elapsed() < SETTLE) {
+            return false;
+        }
+        let text = self.field_mut(field);
+        let (mut done, typing) = split_addresses(text);
+        if !typing.is_empty() || done.pop().is_none() {
+            return false;
+        }
+        *text = join_addresses(&done, "");
+        true
     }
 
     /// Recipient chips and the input for the next address.
@@ -427,6 +457,8 @@ impl Composer {
         )
         .on_input(msg)
         .on_submit(|_| Msg::SubmitAddress)
+        .on_focus(Msg::AddressFocus(field, true))
+        .on_unfocus(Msg::AddressFocus(field, false))
         .style(cosmic::theme::TextInput::Inline)
         .width(Length::Fill);
         if done.is_empty() {
@@ -572,11 +604,31 @@ impl Composer {
     }
 
     pub fn update(&mut self, msg: Msg) {
+        // Key and focus events come without the user doing anything to the
+        // message itself: they change no error or draft state on their own.
+        match msg {
+            Msg::Backspace => {
+                if self.backspace() {
+                    self.dirty = true;
+                }
+                return;
+            }
+            Msg::AddressFocus(field, focused) => {
+                if focused {
+                    self.focused = Some(field);
+                } else if self.focused == Some(field) {
+                    self.focused = None;
+                }
+                return;
+            }
+            _ => {}
+        }
         self.error = None;
         let edits = match &msg {
             Msg::Edit(action) => action.is_edit(),
             Msg::Format(_) | Msg::Paragraph(_) | Msg::Emoji(_) => true,
             Msg::Account(_) | Msg::To(_) | Msg::Cc(_) | Msg::Bcc(_) | Msg::Subject(_) => true,
+            Msg::RemoveAddress(..) => true,
             _ => false,
         };
         if edits {
@@ -602,6 +654,8 @@ impl Composer {
             Msg::To(v) => self.type_address(AddressField::To, &v),
             Msg::Cc(v) => self.type_address(AddressField::Cc, &v),
             Msg::Bcc(v) => self.type_address(AddressField::Bcc, &v),
+            // Handled above.
+            Msg::Backspace | Msg::AddressFocus(..) => {}
             Msg::RemoveAddress(field, index) => {
                 let text = self.field_mut(field);
                 let (mut done, typing) = split_addresses(text);
@@ -1059,6 +1113,31 @@ fn human_size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backspace_in_an_empty_address_input_removes_the_last_recipient() {
+        let address = |email: &str| mail_core::models::Address {
+            name: None,
+            email: email.into(),
+        };
+        let draft = compose::Draft {
+            to: vec![address("ada@x.org"), address("bob@y.org")],
+            ..Default::default()
+        };
+        let mut c = Composer::new(String::new(), &[], None, draft);
+        // Not in an address input: nothing happens.
+        c.update(Msg::Backspace);
+        assert_eq!(split_addresses(&c.to).0.len(), 2);
+        c.update(Msg::AddressFocus(AddressField::To, true));
+        c.update(Msg::Backspace);
+        assert_eq!(split_addresses(&c.to).0, ["ada@x.org"]);
+        assert!(c.dirty);
+        // Right after typing (the key deleted a letter): kept.
+        c.update(Msg::To("b".into()));
+        c.update(Msg::To(String::new()));
+        c.update(Msg::Backspace);
+        assert_eq!(split_addresses(&c.to).0, ["ada@x.org"]);
+    }
 
     #[test]
     fn address_fields_split_into_chips_and_typing() {

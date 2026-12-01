@@ -733,6 +733,15 @@ impl cosmic::Application for App {
         ];
         subs.push(cosmic::iced::event::listen_with(
             |event, status, _| match event {
+                // Backspace also when a text input took it: in an empty
+                // recipient input it removes the last recipient.
+                cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                    key:
+                        cosmic::iced::keyboard::Key::Named(
+                            cosmic::iced::keyboard::key::Named::Backspace,
+                        ),
+                    ..
+                }) => Some(Message::Composer(composer::Msg::Backspace)),
                 cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -746,6 +755,7 @@ impl cosmic::Application for App {
                 cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(
                     modifiers,
                 )) => Some(Message::ModifiersChanged(modifiers)),
+
                 _ => None,
             },
         ));
