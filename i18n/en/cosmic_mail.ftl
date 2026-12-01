@@ -180,3 +180,4 @@ hide-quoted = - Hide quoted text -
 save-as = Save as…
 attachment-open-failed = Could not open the attachment ({ $error }).
 attachment-save-failed = Could not save the attachment ({ $error }).
+keyboard-shortcuts = Keyboard shortcuts

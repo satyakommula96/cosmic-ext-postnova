@@ -66,6 +66,70 @@ impl BodyState {
     }
 }
 
+/// A keyboard shortcut's action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    Compose,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Delete,
+    Junk,
+    Star,
+    ToggleRead,
+    Next,
+    Previous,
+    Search,
+    Refresh,
+    Send,
+    Help,
+}
+
+/// Maps a key press to a shortcut. Plain keys only count when no text
+/// field took them; Ctrl+Enter (send) works from inside the composer.
+fn shortcut_for(
+    key: &cosmic::iced::keyboard::Key,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+    captured: bool,
+) -> Option<Shortcut> {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    if modifiers.control() {
+        return match key {
+            Key::Named(Named::Enter) => Some(Shortcut::Send),
+            Key::Character(c) if c.as_str() == "n" => Some(Shortcut::Compose),
+            Key::Character(c) if c.as_str() == "f" => Some(Shortcut::Search),
+            _ => None,
+        };
+    }
+    if captured || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    Some(match key {
+        Key::Named(Named::ArrowDown) => Shortcut::Next,
+        Key::Named(Named::ArrowUp) => Shortcut::Previous,
+        Key::Named(Named::Delete) => Shortcut::Delete,
+        Key::Named(Named::F5) => Shortcut::Refresh,
+        Key::Character(c) => match c.as_str() {
+            "c" => Shortcut::Compose,
+            "r" => Shortcut::Reply,
+            "a" => Shortcut::ReplyAll,
+            "f" => Shortcut::Forward,
+            "e" => Shortcut::Archive,
+            "#" => Shortcut::Delete,
+            "!" => Shortcut::Junk,
+            "s" => Shortcut::Star,
+            "u" => Shortcut::ToggleRead,
+            "j" => Shortcut::Next,
+            "k" => Shortcut::Previous,
+            "/" => Shortcut::Search,
+            "?" => Shortcut::Help,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// Narrows the message list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ListFilter {
@@ -146,6 +210,8 @@ pub enum Message {
     /// Open the previous (-1) or next (+1) conversation in the list.
     Step(i32),
     CloseReader,
+    Shortcut(Shortcut),
+    CloseHelp,
     CopyCode(String),
     LoadImages(MessageId),
     ToggleSimpleView(MessageId),
@@ -239,6 +305,7 @@ pub struct App {
     reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
     list_filter: ListFilter,
     show_filters: bool,
+    show_help: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
 }
@@ -309,6 +376,7 @@ impl cosmic::Application for App {
             reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             list_filter: ListFilter::All,
             show_filters: false,
+            show_help: false,
             compose_gen: 0,
         };
         app.reload();
@@ -329,6 +397,55 @@ impl cosmic::Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if self.show_help {
+            let rows = [
+                ("c, Ctrl+N", fl!("new-message")),
+                (
+                    "r / a / f",
+                    format!(
+                        "{} / {} / {}",
+                        fl!("reply"),
+                        fl!("reply-all"),
+                        fl!("forward")
+                    ),
+                ),
+                ("e", fl!("archive")),
+                ("#, Delete", fl!("delete")),
+                ("!", fl!("junk")),
+                ("s", fl!("flag")),
+                ("u", fl!("mark-unread")),
+                (
+                    "j / k, ↓ / ↑",
+                    format!("{} / {}", fl!("next"), fl!("previous")),
+                ),
+                ("/, Ctrl+F", fl!("search-placeholder")),
+                ("F5", fl!("refresh")),
+                ("Ctrl+Enter", fl!("send")),
+                ("Esc", fl!("close")),
+            ];
+            let mut list = widget::column::with_capacity(rows.len())
+                .spacing(cosmic::theme::spacing().space_xxs);
+            for (keys, what) in rows {
+                list = list.push(
+                    widget::row::with_capacity(2)
+                        .push(
+                            widget::text::body(keys)
+                                .font(cosmic::font::mono())
+                                .width(Length::Fixed(140.0)),
+                        )
+                        .push(widget::text::body(what)),
+                );
+            }
+            return Some(
+                widget::dialog()
+                    .title(fl!("keyboard-shortcuts"))
+                    .control(list)
+                    .primary_action(
+                        widget::button::suggested(fl!("close")).on_press(Message::CloseHelp),
+                    )
+                    .into(),
+            );
+        }
         let id = self.confirm_remove?;
         let email = self
             .accounts
@@ -364,6 +481,21 @@ impl cosmic::Application for App {
                 _ => None,
             }),
         ];
+        subs.push(cosmic::iced::event::listen_with(
+            |event, status, _| match event {
+                cosmic::iced::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    ..
+                }) => shortcut_for(
+                    &key,
+                    modifiers,
+                    status == cosmic::iced::event::Status::Captured,
+                )
+                .map(Message::Shortcut),
+                _ => None,
+            },
+        ));
         if self.resizing.is_some() {
             subs.push(cosmic::iced::event::listen_with(
                 |event, _, _| match event {
@@ -522,6 +654,7 @@ impl cosmic::Application for App {
             .push({
                 let mut search =
                     widget::text_input::search_input(fl!("search-placeholder"), &self.search)
+                        .id(search_id())
                         .on_input(Message::Search)
                         .width(Length::Fill);
                 if !self.search.is_empty() {
@@ -1142,6 +1275,8 @@ impl App {
                 self.settings.compact_list = on;
                 self.settings.save();
             }
+            Message::CloseHelp => self.show_help = false,
+            Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::CloseReader => {
                 self.selected = None;
                 self.clear_reader();
@@ -1697,6 +1832,53 @@ impl App {
 
     /// Starts renders for expanded HTML messages that have none for the
     /// current width, scale and image setting.
+    /// Runs a keyboard shortcut against the open conversation.
+    fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
+        match shortcut {
+            Shortcut::Help => {
+                self.show_help = true;
+                Task::none()
+            }
+            Shortcut::Search => cosmic::widget::text_input::focus(search_id()),
+            _ => match self.shortcut_message(shortcut) {
+                Some(message) => cosmic::Application::update(self, message),
+                None => Task::none(),
+            },
+        }
+    }
+
+    fn shortcut_message(&self, shortcut: Shortcut) -> Option<Message> {
+        let head = self.selected;
+        let summary = || head.and_then(|id| self.messages.iter().find(|m| m.id == id));
+        Some(match shortcut {
+            Shortcut::Compose => Message::Compose(ComposeKind::New),
+            Shortcut::Send => {
+                self.composer.as_ref()?;
+                Message::Composer(composer::Msg::Send)
+            }
+            Shortcut::Refresh => Message::Refresh,
+            Shortcut::Next => Message::Step(1),
+            Shortcut::Previous => Message::Step(-1),
+            Shortcut::Help | Shortcut::Search => return None,
+            // The rest act on the open conversation, not while writing.
+            _ if self.composer.is_some() => return None,
+            Shortcut::Reply => Message::Compose(ComposeKind::Reply(head?, ReplyKind::Sender)),
+            Shortcut::ReplyAll => Message::Compose(ComposeKind::Reply(head?, ReplyKind::All)),
+            Shortcut::Forward => Message::Compose(ComposeKind::Forward(head?)),
+            Shortcut::Archive => Message::Move(head?, Destination::Archive),
+            Shortcut::Delete => Message::Delete(head?),
+            Shortcut::Junk => Message::Move(head?, Destination::Junk),
+            Shortcut::Star => {
+                let m = summary()?;
+                Message::SetFlagged(m.id, !m.flagged)
+            }
+            Shortcut::ToggleRead => {
+                let m = summary()?;
+                Message::SetUnread(m.id, !m.unread)
+            }
+        })
+    }
+
     /// Loads thumbnails for image attachments of open messages.
     fn load_previews(&mut self) -> Task<Message> {
         const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -2063,4 +2245,30 @@ async fn pick_files() -> Result<Vec<mail_core::models::OutgoingAttachment>, Stri
         });
     }
     Ok(files)
+}
+
+/// The search field, so a shortcut can focus it.
+fn search_id() -> widget::Id {
+    widget::Id::new("message-search")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shortcut, shortcut_for};
+    use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
+
+    fn ch(c: &str) -> Key {
+        Key::Character(c.into())
+    }
+
+    #[test]
+    fn shortcuts_respect_text_fields() {
+        assert_eq!(shortcut_for(&ch("r"), Modifiers::empty(), false), Some(Shortcut::Reply));
+        assert_eq!(shortcut_for(&ch("r"), Modifiers::empty(), true), None, "typing in a field");
+        assert_eq!(shortcut_for(&Key::Named(Named::Enter), Modifiers::CTRL, true), Some(Shortcut::Send));
+        assert_eq!(shortcut_for(&ch("f"), Modifiers::CTRL, false), Some(Shortcut::Search));
+        assert_eq!(shortcut_for(&ch("f"), Modifiers::empty(), false), Some(Shortcut::Forward));
+        assert_eq!(shortcut_for(&ch("j"), Modifiers::ALT, false), None);
+        assert_eq!(shortcut_for(&Key::Named(Named::ArrowDown), Modifiers::empty(), false), Some(Shortcut::Next));
+    }
 }
