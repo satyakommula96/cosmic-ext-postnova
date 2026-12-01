@@ -14,4 +14,8 @@ pub enum Event {
     /// folders (Gmail labels), all from one folder. Not sent for the first
     /// sync of a folder, so adding an account does not flood notifications.
     NewMail(AccountId, Vec<MessageSummary>),
+    /// The outbox gained, lost or retried a message.
+    OutboxChanged,
+    /// A message from the outbox was sent (its subject).
+    OutboxSent(AccountId, String),
 }

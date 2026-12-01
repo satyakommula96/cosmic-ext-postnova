@@ -68,6 +68,9 @@ pub struct MailService {
     sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
     secrets: Arc<dyn SecretStore>,
     events: broadcast::Sender<Event>,
+    /// Wakes the outbox sender (a message was queued or is wanted now).
+    outbox_wake: Arc<tokio::sync::Notify>,
+    outbox_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MailService {
@@ -90,6 +93,8 @@ impl MailService {
             sync_locks: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
+            outbox_wake: Arc::default(),
+            outbox_started: Arc::default(),
         }
     }
 
@@ -599,9 +604,137 @@ impl MailService {
         );
     }
 
+    // ---- outbox -----------------------------------------------------------
+
+    /// Keeps `out` in the outbox, sent from `account` at `send_at` (now, for
+    /// a message that could not go out yet).
+    pub fn queue_message(
+        &self,
+        account: AccountId,
+        out: &Outgoing,
+        send_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<i64> {
+        let id = self.db.lock().unwrap().queue(account, out, send_at)?;
+        tracing::info!(id, at = %send_at, "message queued");
+        self.emit(Event::OutboxChanged);
+        self.outbox_wake.notify_one();
+        Ok(id)
+    }
+
+    /// Sends `out` now; when the server cannot be reached, keeps it in the
+    /// outbox to try again. `Ok(true)` when it was queued.
+    pub async fn send_or_queue(&self, account: AccountId, out: Outgoing) -> Result<bool> {
+        match self.send(account, out.clone()).await {
+            Ok(()) => Ok(false),
+            Err(e) if e.is_retryable() => {
+                tracing::info!("could not send now, keeping it in the outbox: {e}");
+                let now = chrono::Utc::now();
+                let id = self.db.lock().unwrap().queue(account, &out, now)?;
+                self.db.lock().unwrap().queue_failed(
+                    id,
+                    &e.to_string(),
+                    now + chrono::Duration::seconds(60),
+                )?;
+                self.emit(Event::OutboxChanged);
+                self.outbox_wake.notify_one();
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Messages waiting to be sent.
+    pub fn outbox(&self) -> Result<Vec<crate::db::Queued>> {
+        self.db.lock().unwrap().outbox()
+    }
+
+    /// Takes a message out of the outbox, returning it (to edit).
+    pub fn unqueue(&self, id: i64) -> Result<Option<crate::db::Queued>> {
+        let db = self.db.lock().unwrap();
+        let item = db.outbox()?.into_iter().find(|q| q.id == id);
+        db.unqueue(id)?;
+        drop(db);
+        self.emit(Event::OutboxChanged);
+        Ok(item)
+    }
+
+    /// Sends a queued message at once (or tries again after a failure).
+    pub fn send_queued_now(&self, id: i64) -> Result<()> {
+        self.db.lock().unwrap().queue_now(id)?;
+        self.outbox_wake.notify_one();
+        Ok(())
+    }
+
+    /// Starts the task that sends due outbox messages, retrying ones that
+    /// could not reach the server. Must be called from within the tokio
+    /// runtime; later calls do nothing.
+    pub fn run_outbox(&self) {
+        use std::sync::atomic::Ordering;
+        if self.outbox_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move { service.outbox_loop().await });
+    }
+
+    async fn outbox_loop(&self) {
+        const LONGEST_WAIT: Duration = Duration::from_secs(60);
+        loop {
+            let now = chrono::Utc::now();
+            let items = self.outbox().unwrap_or_default();
+            for item in items
+                .iter()
+                .filter(|q| q.send_at <= now && q.next_try <= now)
+            {
+                let subject = item.message.subject.clone();
+                match self.send(item.account, item.message.clone()).await {
+                    Ok(()) => {
+                        let _ = self.db.lock().unwrap().unqueue(item.id);
+                        tracing::info!(id = item.id, "queued message sent");
+                        self.emit(Event::OutboxSent(item.account, subject));
+                    }
+                    Err(e) => {
+                        // Network trouble: try again, less and less often.
+                        // A rejection waits for the user (Send now, or edit).
+                        let wait = if e.is_retryable() {
+                            chrono::Duration::seconds((60_i64 << item.attempts.min(6)).min(3600))
+                        } else {
+                            chrono::Duration::days(365 * 100)
+                        };
+                        tracing::warn!(
+                            id = item.id,
+                            retry = e.is_retryable(),
+                            "queued message not sent: {e}"
+                        );
+                        let _ = self.db.lock().unwrap().queue_failed(
+                            item.id,
+                            &e.to_string(),
+                            chrono::Utc::now() + wait,
+                        );
+                    }
+                }
+                self.emit(Event::OutboxChanged);
+            }
+            // Sleep until the next message is due, or something changes.
+            let next = self
+                .outbox()
+                .unwrap_or_default()
+                .iter()
+                .map(|q| q.send_at.max(q.next_try))
+                .min();
+            let wait = next
+                .map(|at| (at - chrono::Utc::now()).to_std().unwrap_or_default())
+                .unwrap_or(LONGEST_WAIT)
+                .min(LONGEST_WAIT);
+            let _ = tokio::time::timeout(wait, self.outbox_wake.notified()).await;
+        }
+    }
+
     /// Restarts every inbox watcher, e.g. after the computer wakes up: an
     /// IDLE connection from before suspend may be silently dead.
     pub fn rewatch_all(&self) {
+        // The network is probably back: try waiting messages too.
+        self.outbox_wake.notify_one();
         for account in self.accounts().unwrap_or_default() {
             self.unwatch(account.id);
             self.watch(account.id);

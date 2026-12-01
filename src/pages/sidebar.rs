@@ -34,6 +34,8 @@ pub struct SidebarData<'a> {
     pub account_menu: Option<AccountId>,
     /// Current sidebar width, to shorten long names to fit.
     pub width: f32,
+    /// Messages waiting in the outbox.
+    pub queued: usize,
 }
 
 const COMBINED: [FolderRole; 6] = [
@@ -174,6 +176,22 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
     .padding([spacing.space_xxs, spacing.space_s])
     .width(Length::Fill)
     .on_press(Message::OpenSettings);
+    // Shown while messages wait to be sent.
+    let outbox = (d.queued > 0).then(|| {
+        widget::button::custom(
+            widget::row::with_capacity(3)
+                .spacing(spacing.space_s)
+                .align_y(Alignment::Center)
+                .push(icon::from_name("mail-folder-outbox-symbolic").size(16))
+                .push(widget::text::body(fl!("outbox")))
+                .push(widget::space::horizontal())
+                .push(widget::text::caption(d.queued.to_string())),
+        )
+        .class(row_class(false))
+        .padding([spacing.space_xxs, spacing.space_s])
+        .width(Length::Fill)
+        .on_press(Message::OpenOutbox)
+    });
     // The app keeps running when its window closes; this ends it.
     let quit = widget::button::custom(
         widget::row::with_capacity(2)
@@ -196,8 +214,9 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
         .push(find)
         .push(widget::scrollable(list.padding([0, spacing.space_s, 0, 0])).height(Length::Fill))
         .push(
-            widget::column::with_capacity(2)
+            widget::column::with_capacity(3)
                 .spacing(spacing.space_xxxs)
+                .push_maybe(outbox)
                 .push(settings)
                 .push(quit),
         )

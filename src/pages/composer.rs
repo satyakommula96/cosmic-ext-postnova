@@ -42,6 +42,12 @@ pub enum Msg {
     RemoveAddress(AddressField, usize),
     /// An address input gained or lost focus.
     AddressFocus(AddressField, bool),
+    /// Show or hide the "Send later" choices.
+    ToggleSendLater,
+    /// The typed date and time for "Send later".
+    SendLaterText(String),
+    /// Send at this time (handled by the app).
+    SendAt(chrono::DateTime<chrono::Local>),
     /// Backspace was pressed (anywhere; acted on in an empty address input).
     Backspace,
     RemoveAttachment(usize),
@@ -115,6 +121,48 @@ fn join_addresses(done: &[String], typing: &str) -> String {
     } else {
         format!("{}, {typing}", done.join(", "))
     }
+}
+
+/// The offered "Send later" times: in an hour, tomorrow morning and next
+/// Monday morning (8:00).
+fn send_later_choices(
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<(String, chrono::DateTime<chrono::Local>)> {
+    use chrono::{Datelike, Duration, TimeZone};
+    let morning = |days: i64| {
+        let day = (now + Duration::days(days)).date_naive();
+        chrono::Local
+            .from_local_datetime(&day.and_hms_opt(8, 0, 0).expect("valid time"))
+            .earliest()
+    };
+    let to_monday = (7 - i64::from(now.weekday().num_days_from_monday())).max(1);
+    let mut out = vec![(fl!("send-in-hour"), now + Duration::hours(1))];
+    out.extend(morning(1).map(|t| (fl!("send-tomorrow"), t)));
+    out.extend(morning(to_monday).map(|t| (fl!("send-monday"), t)));
+    out
+}
+
+/// A typed send time: `YYYY-MM-DD HH:MM`, or `HH:MM` for today (tomorrow
+/// when already past). Only future times count.
+fn parse_send_time(
+    text: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::{Duration, NaiveDateTime, NaiveTime, TimeZone};
+    let text = text.trim();
+    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+        .ok()
+        .or_else(|| {
+            let time = NaiveTime::parse_from_str(text, "%H:%M").ok()?;
+            let today = now.date_naive().and_time(time);
+            Some(if today > now.naive_local() {
+                today
+            } else {
+                today + Duration::days(1)
+            })
+        })?;
+    let at = chrono::Local.from_local_datetime(&naive).earliest()?;
+    (at > now).then_some(at)
 }
 
 /// A toolbar button with an SVG shipped in the binary, drawn in the
@@ -201,6 +249,9 @@ pub struct Composer {
     /// its own formatting; shown folded under the editor.
     quote: Option<compose::Quote>,
     show_quote: bool,
+    /// The "Send later" choices are shown.
+    send_later: bool,
+    send_later_text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +323,8 @@ impl Composer {
             suggestions: Vec::new(),
             quote: draft.quote,
             show_quote: false,
+            send_later: false,
+            send_later_text: String::new(),
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
                 fl!("heading-1"),
@@ -292,6 +345,29 @@ impl Composer {
         let mut composer = Self::build(fl!("edit-draft"), accounts, Some(from), draft, false);
         composer.draft_id = draft_id;
         composer.saved_at = Some(chrono::Local::now());
+        composer
+    }
+
+    /// Reopens a message taken back from the outbox, as it was written
+    /// (signature included, attachments kept).
+    pub fn from_outgoing(accounts: &[Account], from: AccountId, out: Outgoing) -> Self {
+        let draft = Draft {
+            to: out.to,
+            cc: out.cc,
+            bcc: out.bcc,
+            subject: out.subject,
+            body: out.text,
+            in_reply_to: out.in_reply_to,
+            references: out.references,
+            quote: None,
+        };
+        let mut composer = Self::build(fl!("edit-scheduled"), accounts, Some(from), draft, false);
+        if let Some(id) = out.draft_id {
+            // Its saved draft is replaced by the next save, and removed when sent.
+            composer.draft_id = id;
+            composer.saved_at = Some(chrono::Local::now());
+        }
+        composer.attachments = out.attachments;
         composer
     }
 
@@ -657,6 +733,10 @@ impl Composer {
             Msg::Bcc(v) => self.type_address(AddressField::Bcc, &v),
             // Handled above.
             Msg::Backspace | Msg::AddressFocus(..) => {}
+            Msg::ToggleSendLater => self.send_later = !self.send_later,
+            Msg::SendLaterText(text) => self.send_later_text = text,
+            // Handled by the app.
+            Msg::SendAt(_) => {}
             Msg::RemoveAddress(field, index) => {
                 let text = self.field_mut(field);
                 let (mut done, typing) = split_addresses(text);
@@ -760,6 +840,40 @@ impl Composer {
                 calendar: None,
             },
         ))
+    }
+
+    /// "Send later" choices: common times, or a typed one.
+    fn send_later_view(&self) -> Element<'_, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let now = chrono::Local::now();
+        let mut choices: Vec<Element<'_, Msg>> = send_later_choices(now)
+            .into_iter()
+            .map(|(label, at)| {
+                widget::button::standard(format!("{label} · {}", at.format("%a %H:%M")))
+                    .on_press(Msg::SendAt(at))
+                    .into()
+            })
+            .collect();
+        let typed = parse_send_time(&self.send_later_text, now);
+        choices.push(
+            widget::text_input(fl!("send-later-placeholder"), &self.send_later_text)
+                .on_input(Msg::SendLaterText)
+                .on_submit_maybe(typed.map(|at| move |_| Msg::SendAt(at)))
+                .width(Length::Fixed(180.0))
+                .into(),
+        );
+        choices.push(
+            widget::button::suggested(fl!("schedule"))
+                .on_press_maybe(typed.map(Msg::SendAt))
+                .into(),
+        );
+        widget::container(
+            widget::flex_row(choices)
+                .row_spacing(spacing.space_xxs)
+                .column_spacing(spacing.space_xs),
+        )
+        .padding([spacing.space_xs, spacing.space_m])
+        .into()
     }
 
     /// The quoted original under the editor: a folded bar that shows the
@@ -1007,6 +1121,10 @@ impl Composer {
             );
         }
 
+        let send_later = widget::button::icon(icon::from_name("appointment-new-symbolic"))
+            .tooltip(fl!("send-later"))
+            .selected(self.send_later)
+            .on_press_maybe((!self.sending).then_some(Msg::ToggleSendLater));
         let send = if self.sending {
             widget::button::suggested(fl!("sending"))
         } else {
@@ -1014,11 +1132,12 @@ impl Composer {
                 .leading_icon(icon::from_name("mail-send-symbolic"))
                 .on_press(Msg::Send)
         };
-        let footer = widget::row::with_capacity(3)
+        let footer = widget::row::with_capacity(4)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
             .padding([spacing.space_s, spacing.space_m])
             .push(send)
+            .push(send_later)
             .push(
                 widget::button::icon(icon::from_name("mail-attachment-symbolic"))
                     .tooltip(fl!("attach-files"))
@@ -1076,6 +1195,9 @@ impl Composer {
             card = card
                 .push(divider())
                 .push(widget::container(chips).padding([spacing.space_xs, spacing.space_m]));
+        }
+        if self.send_later {
+            card = card.push(divider()).push(self.send_later_view());
         }
         card = card.push(divider()).push(footer);
 
@@ -1139,6 +1261,34 @@ mod tests {
         c.update(Msg::To(String::new()));
         c.update(Msg::Backspace);
         assert_eq!(split_addresses(&c.to).0, ["ada@x.org"]);
+    }
+
+    #[test]
+    fn send_later_times() {
+        use chrono::TimeZone;
+        // Wednesday afternoon.
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 2, 15, 0, 0)
+            .unwrap();
+        let choices = send_later_choices(now);
+        let at = |i: usize| choices[i].1.format("%Y-%m-%d %H:%M").to_string();
+        assert_eq!(at(0), "2026-12-02 16:00");
+        assert_eq!(at(1), "2026-12-03 08:00");
+        assert_eq!(at(2), "2026-12-07 08:00", "next Monday");
+        let typed =
+            |t: &str| parse_send_time(t, now).map(|d| d.format("%Y-%m-%d %H:%M").to_string());
+        assert_eq!(
+            typed("2026-12-24 09:30").as_deref(),
+            Some("2026-12-24 09:30")
+        );
+        assert_eq!(typed("17:15").as_deref(), Some("2026-12-02 17:15"));
+        assert_eq!(
+            typed("09:00").as_deref(),
+            Some("2026-12-03 09:00"),
+            "past times are tomorrow"
+        );
+        assert_eq!(typed("2020-01-01 10:00"), None, "not in the past");
+        assert_eq!(typed("soon"), None);
     }
 
     #[test]

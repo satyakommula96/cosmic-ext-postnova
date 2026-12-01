@@ -24,4 +24,20 @@ pub enum Error {
     Timeout,
 }
 
+impl Error {
+    /// Worth trying again later: the server could not be reached or asked
+    /// to retry. Rejections (a bad address, a refused login) are not.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Timeout => true,
+            Self::Smtp(e) => {
+                e.is_transient()
+                    || e.is_timeout()
+                    || !(e.is_permanent() || e.is_client() || e.is_response() || e.is_tls())
+            }
+            _ => false,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

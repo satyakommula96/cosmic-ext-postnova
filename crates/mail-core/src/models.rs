@@ -204,7 +204,8 @@ impl Unsubscribe {
 }
 
 /// A message to send.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Outgoing {
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
@@ -226,10 +227,11 @@ pub struct Outgoing {
 }
 
 /// A file attached to a message being sent.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingAttachment {
     pub name: String,
     pub mime_type: String,
+    #[serde(with = "base64_bytes")]
     pub data: std::sync::Arc<Vec<u8>>,
 }
 
@@ -301,5 +303,28 @@ mod tests {
             None,
             "plain http is ignored"
         );
+    }
+}
+
+/// Attachment bytes as base64 in stored (JSON) messages.
+mod base64_bytes {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        data: &std::sync::Arc<Vec<u8>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(data.as_slice()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<std::sync::Arc<Vec<u8>>, D::Error> {
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map(std::sync::Arc::new)
+            .map_err(serde::de::Error::custom)
     }
 }

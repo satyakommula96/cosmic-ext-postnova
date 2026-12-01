@@ -103,7 +103,33 @@ UPDATE folders SET modseq = NULL;
 ALTER TABLE messages ADD COLUMN labels TEXT NOT NULL DEFAULT '[]';
 UPDATE folders SET modseq = NULL;
 "#,
+    r#"
+-- Messages waiting to be sent: scheduled, or kept while offline.
+CREATE TABLE outbox (
+    id         INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    send_at    INTEGER NOT NULL,
+    next_try   INTEGER NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    message    TEXT NOT NULL
+);
+"#,
 ];
+
+/// A message in the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub id: i64,
+    pub account: AccountId,
+    /// When it is to be sent (scheduled, or when it was first tried).
+    pub send_at: DateTime<Utc>,
+    /// The next attempt, after a failure.
+    pub next_try: DateTime<Utc>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub message: crate::models::Outgoing,
+}
 
 /// Colours offered for accounts; new ones take the next in turn.
 pub const ACCOUNT_COLORS: &[[u8; 3]] = &[
@@ -718,6 +744,68 @@ impl Db {
     /// Messages matching every word of `query`, newest first, one copy
     /// each. Words match sender, recipients, subject or preview; `from:`,
     /// `to:` and `subject:` narrow a word to one field.
+    /// Keeps `out` to send from `account` at `send_at`.
+    pub fn queue(
+        &self,
+        account: AccountId,
+        out: &crate::models::Outgoing,
+        send_at: DateTime<Utc>,
+    ) -> Result<i64> {
+        let message =
+            serde_json::to_string(out).map_err(|e| crate::error::Error::Message(e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO outbox (account_id, send_at, next_try, message) VALUES (?1, ?2, ?2, ?3)",
+            params![account, send_at.timestamp(), message],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Everything waiting to be sent, soonest first.
+    pub fn outbox(&self) -> Result<Vec<Queued>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, send_at, next_try, attempts, last_error, message
+             FROM outbox ORDER BY send_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let message: String = r.get(6)?;
+            Ok(Queued {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                send_at: DateTime::from_timestamp(r.get(2)?, 0).unwrap_or_default(),
+                next_try: DateTime::from_timestamp(r.get(3)?, 0).unwrap_or_default(),
+                attempts: r.get(4)?,
+                last_error: r.get(5)?,
+                message: serde_json::from_str(&message).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn unqueue(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Notes a failed attempt; the next one is at `next_try`.
+    pub fn queue_failed(&self, id: i64, error: &str, next_try: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = attempts + 1, last_error = ?2, next_try = ?3 WHERE id = ?1",
+            params![id, error, next_try.timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// Sends a queued message at the next chance.
+    pub fn queue_now(&self, id: i64) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "UPDATE outbox SET send_at = MIN(send_at, ?2), next_try = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
         let q = crate::search::Query::parse(query);
         let mut conditions: Vec<String> = Vec::new();
@@ -1597,6 +1685,43 @@ mod tests {
         assert_eq!(uids(&format!("before:{year_ago}")), [1]);
         assert_eq!(uids(&format!("after:{year_ago}")), [2, 3]);
         assert!(uids("").is_empty());
+    }
+
+    #[test]
+    fn outbox_keeps_messages_until_sent() {
+        let (db, account, _) = setup();
+        let out = crate::models::Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "ada@example.org".into(),
+            }],
+            subject: "Later".into(),
+            text: "Hello".into(),
+            attachments: vec![crate::models::OutgoingAttachment {
+                name: "a.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                data: std::sync::Arc::new(vec![0, 1, 2, 255]),
+            }],
+            ..Default::default()
+        };
+        let at = Utc::now() + chrono::Duration::hours(1);
+        let id = db.queue(account.id, &out, at).unwrap();
+        let queued = db.outbox().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].message, out, "the message comes back whole");
+        assert_eq!(queued[0].send_at.timestamp(), at.timestamp());
+        db.queue_failed(id, "no network", at + chrono::Duration::minutes(1))
+            .unwrap();
+        let failed = &db.outbox().unwrap()[0];
+        assert_eq!(
+            (failed.attempts, failed.last_error.as_deref()),
+            (1, Some("no network"))
+        );
+        db.queue_now(id).unwrap();
+        let now = &db.outbox().unwrap()[0];
+        assert!(now.send_at <= Utc::now() && now.next_try <= Utc::now());
+        db.unqueue(id).unwrap();
+        assert!(db.outbox().unwrap().is_empty());
     }
 
     #[test]

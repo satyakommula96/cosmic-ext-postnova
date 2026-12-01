@@ -247,6 +247,10 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    OpenOutbox,
+    OutboxSendNow(i64),
+    OutboxEdit(i64),
+    OutboxCancel(i64),
     /// Answer the invitation in a message.
     RespondInvite(MessageId, mail_core::calendar::PartStat),
     InviteAnswered(MessageId, mail_core::calendar::PartStat, Result<(), String>),
@@ -289,8 +293,9 @@ pub enum Message {
     OpenLink(String),
     Compose(ComposeKind),
     Composer(composer::Msg),
-    /// The result of sending the outbox message of this generation.
-    Sent(u64, Result<AccountId, String>),
+    /// The result of sending the outbox message of this generation: its
+    /// account, and whether it was kept for later (no connection).
+    Sent(u64, Result<(AccountId, bool), String>),
     /// The undo window of an outbox message closed: send it.
     SendNow(u64),
     UndoSend(u64),
@@ -487,6 +492,9 @@ pub struct App {
     dbus: Option<zbus::Connection>,
     /// Unread count last shown on the app icon.
     badge: Option<u32>,
+    /// Messages waiting in the outbox (scheduled, or kept while offline).
+    queued: Vec<mail_core::db::Queued>,
+    outbox_open: bool,
     /// Invitations answered this session; `None` while sending.
     invite_answers: HashMap<MessageId, Option<mail_core::calendar::PartStat>>,
     /// The message rendered ahead (see [`App::render_ahead`]), found for
@@ -593,10 +601,13 @@ impl cosmic::Application for App {
             dbus: None,
             badge: None,
             invite_answers: HashMap::new(),
+            queued: Vec::new(),
+            outbox_open: false,
             ahead: None,
             notified: VecDeque::new(),
         };
         app.reload();
+        app.reload_outbox();
         tracing::info!(
             accounts = app.accounts.len(),
             hidden = flags.hidden,
@@ -610,6 +621,7 @@ impl cosmic::Application for App {
         let watch = match app.service.clone() {
             Ok(service) => cosmic::task::future(async move {
                 service.watch_all();
+                service.run_outbox();
                 Message::Done(Ok(()))
             }),
             Err(_) => Task::none(),
@@ -855,6 +867,12 @@ impl cosmic::Application for App {
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
         if !self.core.window.show_context {
             return None;
+        }
+        if self.outbox_open && self.form.is_none() {
+            return Some(
+                context_drawer::context_drawer(self.outbox_view(), Message::CloseDrawer)
+                    .title(fl!("outbox")),
+            );
         }
         if self.settings_open && self.form.is_none() {
             let section = widget::settings::section()
@@ -1263,6 +1281,7 @@ impl cosmic::Application for App {
                 filter: &self.folder_filter,
                 account_menu: self.account_menu,
                 width: self.settings.sidebar_width,
+                queued: self.queued.len(),
             })
         };
 
@@ -1344,6 +1363,7 @@ impl cosmic::Application for App {
         } else if self.core.window.show_context {
             self.form = None;
             self.settings_open = false;
+            self.outbox_open = false;
             self.core.window.show_context = false;
         } else if self.composer.as_ref().is_some_and(Composer::is_blank) {
             self.composer = None;
@@ -1384,6 +1404,19 @@ impl App {
                             .find(|a| a.id == id)
                             .map(|a| a.config.email.clone());
                         self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
+                    }
+                    Event::OutboxChanged => self.reload_outbox(),
+                    Event::OutboxSent(account, subject) => {
+                        self.reload_outbox();
+                        let toast = self
+                            .toasts
+                            .push(widget::toaster::Toast::new(fl!(
+                                "scheduled-sent",
+                                subject = subject
+                            )))
+                            .map(cosmic::Action::App);
+                        let sync = cosmic::Application::update(self, Message::SyncAccount(account));
+                        return Task::batch([toast, sync]);
                     }
                     Event::MailboxChanged(_) => {
                         self.reload();
@@ -1547,6 +1580,76 @@ impl App {
                 return Task::batch([toast, send]);
             }
             Message::SendNow(generation) => return self.send_outgoing(generation),
+            Message::Composer(composer::Msg::SendAt(at)) => {
+                let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone())
+                else {
+                    return Task::none();
+                };
+                let (account, out) = match composer.outgoing() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        composer.error = Some(e);
+                        return Task::none();
+                    }
+                };
+                if let Err(e) = service.queue_message(account, &out, at.with_timezone(&chrono::Utc))
+                {
+                    composer.error = Some(e.to_string());
+                    return Task::none();
+                }
+                self.composer = None;
+                self.reload_outbox();
+                return self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!(
+                        "scheduled-for",
+                        when = at.format("%a %b %-d, %H:%M").to_string()
+                    )))
+                    .map(cosmic::Action::App);
+            }
+            Message::OpenOutbox => {
+                self.reload_outbox();
+                self.form = None;
+                self.settings_open = false;
+                self.outbox_open = true;
+                self.core.window.show_context = true;
+            }
+            Message::OutboxSendNow(id) => {
+                if let Ok(service) = &self.service
+                    && let Err(e) = service.send_queued_now(id)
+                {
+                    self.notice = Some(e.to_string());
+                }
+            }
+            Message::OutboxCancel(id) => {
+                if let Ok(service) = &self.service
+                    && let Err(e) = service.unqueue(id)
+                {
+                    self.notice = Some(e.to_string());
+                }
+                self.reload_outbox();
+            }
+            Message::OutboxEdit(id) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                match service.unqueue(id) {
+                    Ok(Some(item)) => {
+                        let save = self.save_replaced_composer();
+                        self.composer = Some(Composer::from_outgoing(
+                            &self.accounts,
+                            item.account,
+                            item.message,
+                        ));
+                        self.outbox_open = false;
+                        self.core.window.show_context = false;
+                        self.reload_outbox();
+                        return save;
+                    }
+                    Ok(None) => self.reload_outbox(),
+                    Err(e) => self.notice = Some(e.to_string()),
+                }
+            }
             Message::UndoSend(generation) => {
                 let Some(index) = self
                     .outbox
@@ -1608,14 +1711,19 @@ impl App {
                 let outgoing = self.outbox.remove(index);
                 let quit = self.quit_when_sent && self.outbox.is_empty();
                 match result {
-                    Ok(account) => {
-                        tracing::info!(account, "message sent");
+                    Ok((account, queued)) => {
+                        tracing::info!(account, queued, "message sent or queued");
                         if quit {
                             return cosmic::iced::exit();
                         }
+                        let text = if queued {
+                            fl!("sent-when-online")
+                        } else {
+                            fl!("message-sent")
+                        };
                         let toast = self
                             .toasts
-                            .push(widget::toaster::Toast::new(fl!("message-sent")))
+                            .push(widget::toaster::Toast::new(text))
                             .map(cosmic::Action::App);
                         // Picks up the copy in Sent so the conversation shows it.
                         return Task::batch([
@@ -2089,6 +2197,7 @@ impl App {
             Message::Quit => return self.quit(),
             Message::OpenSettings => {
                 self.load_signature_editor();
+                self.outbox_open = false;
                 self.form = None;
                 self.settings_open = true;
                 self.core.window.show_context = true;
@@ -2371,6 +2480,7 @@ impl App {
             Message::CloseDrawer => {
                 self.form = None;
                 self.settings_open = false;
+                self.outbox_open = false;
                 self.core.window.show_context = false;
             }
             Message::Form(msg) => {
@@ -3303,7 +3413,11 @@ impl App {
         outgoing.sending = true;
         outgoing.composer.sending = true;
         cosmic::task::future(async move {
-            let result = service.send(account, message).await.map(|()| account);
+            // No connection: kept in the outbox and sent when back online.
+            let result = service
+                .send_or_queue(account, message)
+                .await
+                .map(|queued| (account, queued));
             Message::Sent(generation, result.map_err(|e| e.to_string()))
         })
     }
@@ -3434,6 +3548,81 @@ impl App {
     }
 
     /// Shows the inboxes' unread count on the app icon when it changes.
+    fn reload_outbox(&mut self) {
+        if let Ok(service) = &self.service {
+            self.queued = service.outbox().unwrap_or_default();
+        }
+        if self.queued.is_empty() && self.outbox_open {
+            self.outbox_open = false;
+            self.core.window.show_context = false;
+        }
+    }
+
+    /// The outbox panel: each waiting message with when it goes out (or
+    /// why it has not), and Send now / Edit / Cancel.
+    fn outbox_view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        if self.queued.is_empty() {
+            return widget::text::body(fl!("outbox-empty")).into();
+        }
+        let now = chrono::Utc::now();
+        let mut list = widget::column::with_capacity(self.queued.len()).spacing(spacing.space_s);
+        for item in &self.queued {
+            let m = &item.message;
+            let subject = if m.subject.trim().is_empty() {
+                fl!("outbox-no-subject")
+            } else {
+                m.subject.clone()
+            };
+            let who =
+                m.to.iter()
+                    .chain(&m.cc)
+                    .map(|a| a.display().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            let status = match &item.last_error {
+                Some(error) if item.send_at <= now => fl!("outbox-waiting", error = error.clone()),
+                _ => fl!(
+                    "outbox-sends-at",
+                    when = item
+                        .send_at
+                        .with_timezone(&chrono::Local)
+                        .format("%a %b %-d, %H:%M")
+                        .to_string()
+                ),
+            };
+            let id = item.id;
+            list = list.push(
+                widget::container(
+                    widget::column::with_capacity(4)
+                        .spacing(spacing.space_xxs)
+                        .push(widget::text::heading(subject))
+                        .push(widget::text::caption(fl!("outbox-to", who = who)))
+                        .push(widget::text::body(status))
+                        .push(
+                            widget::flex_row(vec![
+                                widget::button::suggested(fl!("send-now"))
+                                    .on_press(Message::OutboxSendNow(id))
+                                    .into(),
+                                widget::button::standard(fl!("edit"))
+                                    .on_press(Message::OutboxEdit(id))
+                                    .into(),
+                                widget::button::destructive(fl!("cancel"))
+                                    .on_press(Message::OutboxCancel(id))
+                                    .into(),
+                            ])
+                            .row_spacing(spacing.space_xxs)
+                            .column_spacing(spacing.space_xs),
+                        ),
+                )
+                .padding(spacing.space_s)
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::Card),
+            );
+        }
+        list.into()
+    }
+
     /// Inbox unread count, on the window title and the app icon, when it
     /// changes.
     fn update_badge(&mut self) -> Task<Message> {
