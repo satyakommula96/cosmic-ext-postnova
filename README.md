@@ -26,6 +26,9 @@ RUST_LOG=debug cargo run             # everything, including libraries
 cargo run -- --test-notification     # check desktop notifications work
 ```
 
+Test coverage: `just coverage` (needs `cargo install cargo-llvm-cov`) opens an HTML report; CI
+shows a summary on each run and uploads `lcov.info` as the `coverage-lcov` artifact.
+
 ## Testing against a real server
 
 ```sh

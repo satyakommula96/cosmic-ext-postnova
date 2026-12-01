@@ -26,6 +26,10 @@ check:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# Test coverage (needs cargo-llvm-cov): summary here, HTML report opened
+coverage:
+    cargo llvm-cov --workspace --html --open
+
 install:
     install -Dm0755 {{target-dir}}/{{name}} {{bin-dst}}
     install -Dm0644 res/{{appid}}.desktop {{desktop-dst}}
