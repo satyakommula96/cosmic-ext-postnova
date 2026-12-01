@@ -1370,10 +1370,12 @@ dependencies = [
 name = "cosmic-mail-applet"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs",
  "futures",
  "libcosmic",
  "rusqlite",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

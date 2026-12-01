@@ -34,14 +34,10 @@ fn main() -> cosmic::iced::Result {
     let requested = i18n_embed::DesktopLanguageRequester::requested_languages();
     i18n::init(&requested);
 
-    // Started at login: no window until the app is opened.
-    let hidden = std::env::args().any(|a| a == background::FLAG);
-    // Opened as the mail handler: `cosmic-mail mailto:…` (the desktop
-    // entry's %u).
-    let mailto = std::env::args().skip(1).find(|a| {
-        a.get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
-    });
+    // `--background` (login), `--refresh`, `--compose`, `--open <id>`, or a
+    // `mailto:` link (the desktop entry's %u).
+    let flags = app::Flags::from_args(std::env::args().skip(1));
+    let hidden = flags.without_window();
     let settings = cosmic::app::Settings::default()
         .size(background::WINDOW_SIZE)
         .size_limits(
@@ -54,5 +50,5 @@ fn main() -> cosmic::iced::Result {
         .no_main_window(hidden);
 
     // A second launch shows the running instance's window instead.
-    cosmic::app::run_single_instance::<app::App>(settings, app::Flags { hidden, mailto })
+    cosmic::app::run_single_instance::<app::App>(settings, flags)
 }

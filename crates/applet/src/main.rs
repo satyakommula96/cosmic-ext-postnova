@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! COSMIC panel applet: a mail icon with the inboxes' unread count, which
-//! opens COSMIC Mail when clicked.
+//! COSMIC panel applet: COSMIC Mail's icon with the inboxes' unread count.
+//! Clicking it shows the newest unread messages (click one to read it) and
+//! New message, Check for new mail and Open COSMIC Mail.
 //!
-//! The count is read from COSMIC Mail's database (read-only) at start and
-//! every half minute, and follows the app at once through the launcher
-//! badge signal it sends (`com.canonical.Unity.LauncherEntry`).
+//! The mail comes from COSMIC Mail's database (read-only), read at start,
+//! every half minute and when the popup opens; the count also follows the
+//! app at once through the launcher badge signal it sends
+//! (`com.canonical.Unity.LauncherEntry`). Actions start `cosmic-mail` with
+//! an option, which a running app receives (it is a single-instance app).
 
 use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::{Core, Task};
-use cosmic::iced::{Alignment, Subscription};
+use cosmic::iced::window::Id;
+use cosmic::iced::{Alignment, Length, Rectangle, Subscription};
+use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget;
 use futures::StreamExt;
 
 const APP_ID: &str = "io.github.satyakommula96.CosmicMail.Applet";
 const MAIL_ID: &str = "io.github.satyakommula96.CosmicMail";
 const REFRESH: Duration = Duration::from_secs(30);
+/// Unread messages listed in the popup.
+const RECENT: usize = 5;
+/// COSMIC Mail's own symbolic icon (an envelope): the icon theme's mail
+/// status icons are plain circles in COSMIC's theme.
+const ICON: &[u8] = include_bytes!(
+    "../../../res/icons/hicolor/symbolic/apps/io.github.satyakommula96.CosmicMail-symbolic.svg"
+);
 
 fn main() -> cosmic::iced::Result {
     tracing_subscriber::fmt()
@@ -29,18 +41,38 @@ fn main() -> cosmic::iced::Result {
     cosmic::applet::run::<Applet>(())
 }
 
+/// An unread message, for the popup.
+#[derive(Debug, Clone, PartialEq)]
+struct Unread {
+    id: i64,
+    from: String,
+    subject: String,
+    date: chrono::DateTime<chrono::Local>,
+}
+
+/// What the database says.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Mail {
+    count: u32,
+    recent: Vec<Unread>,
+}
+
 struct Applet {
     core: Core,
-    unread: u32,
+    mail: Mail,
+    popup: Option<Id>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
-    /// The count from the database.
+    /// Read the database again.
     Refresh,
     /// The count COSMIC Mail just announced.
     Count(u32),
-    Open,
+    Surface(cosmic::surface::Action<Message>),
+    PopupClosed(Id),
+    /// Run `cosmic-mail` with these options, closing the popup.
+    Launch(Vec<String>),
 }
 
 impl cosmic::Application for Applet {
@@ -58,60 +90,121 @@ impl cosmic::Application for Applet {
     }
 
     fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
-        let unread = inbox_unread().unwrap_or(0);
-        (Self { core, unread }, Task::none())
+        let mail = read_mail().unwrap_or_default();
+        (
+            Self {
+                core,
+                mail,
+                popup: None,
+            },
+            Task::none(),
+        )
+    }
+
+    fn on_close_requested(&self, id: Id) -> Option<Message> {
+        Some(Message::PopupClosed(id))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Refresh => {
-                if let Some(n) = inbox_unread() {
-                    self.unread = n;
+                if let Some(mail) = read_mail() {
+                    self.mail = mail;
                 }
             }
             Message::Count(n) => {
                 tracing::debug!(n, "COSMIC Mail announced its unread count");
-                self.unread = n;
+                // The list catches up when it is next read.
+                if n != self.mail.count {
+                    self.mail.count = n;
+                    if let Some(mail) = read_mail() {
+                        self.mail = mail;
+                    }
+                }
             }
-            Message::Open => open_mail(),
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
+            }
+            Message::PopupClosed(id) => {
+                if self.popup == Some(id) {
+                    self.popup = None;
+                }
+            }
+            Message::Launch(args) => {
+                launch(&args);
+                if let Some(id) = self.popup.take() {
+                    return self.update(Message::Surface(destroy_popup(id)));
+                }
+            }
         }
         Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
         let applet = &self.core.applet;
-        let button: Element<'_, Message> = if self.unread == 0 {
-            applet
-                .icon_button("mail-read-symbolic")
-                .on_press(Message::Open)
-                .into()
-        } else {
-            let (size, _) = applet.suggested_size(true);
-            let (h_pad, _) = applet.suggested_padding(true);
-            widget::button::custom(
-                widget::row::with_capacity(2)
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .push(
-                        widget::icon::from_name("mail-unread-symbolic")
-                            .symbolic(true)
-                            .size(size),
-                    )
-                    .push(applet.text(count_label(self.unread))),
-            )
-            .padding([0, h_pad])
+        let (size, _) = applet.suggested_size(true);
+        let (h_pad, v_pad) = applet.suggested_padding(true);
+        let mut icon = widget::icon::from_svg_bytes(ICON);
+        icon.symbolic = true;
+        let mut content = widget::row::with_capacity(2)
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .push(widget::icon(icon).size(size));
+        if self.mail.count > 0 {
+            content = content.push(applet.text(count_label(self.mail.count)));
+        }
+        let popup = self.popup;
+        let button = widget::button::custom(content)
+            .padding([v_pad, h_pad])
             .class(cosmic::theme::Button::AppletIcon)
-            .on_press(Message::Open)
-            .into()
-        };
-        let tip = if self.unread == 0 {
+            .on_press_with_rectangle(move |offset, bounds| match popup {
+                Some(id) => Message::Surface(destroy_popup(id)),
+                None => Message::Surface(app_popup::<Applet>(
+                    |_| Default::default(),
+                    move |state: &mut Applet| {
+                        // Fresh mail when the popup opens.
+                        if let Some(mail) = read_mail() {
+                            state.mail = mail;
+                        }
+                        let id = Id::unique();
+                        state.popup = Some(id);
+                        let mut settings = state.core.applet.get_popup_settings(
+                            state
+                                .core
+                                .main_window_id()
+                                .expect("the panel button's window"),
+                            id,
+                            None,
+                            None,
+                            None,
+                        );
+                        settings.positioner.anchor_rect = Rectangle {
+                            x: (bounds.x - offset.x) as i32,
+                            y: (bounds.y - offset.y) as i32,
+                            width: bounds.width as i32,
+                            height: bounds.height as i32,
+                        };
+                        settings
+                    },
+                    Some(Box::new(|state: &Applet| {
+                        Element::from(state.core.applet.popup_container(state.popup_view()))
+                            .map(cosmic::Action::App)
+                    })),
+                )),
+            });
+        let tip = if self.mail.count == 0 {
             "COSMIC Mail".to_owned()
         } else {
-            format!("COSMIC Mail: {} unread", self.unread)
+            format!("COSMIC Mail: {} unread", self.mail.count)
         };
         applet
-            .applet_tooltip(button, tip, false, |_| Message::Refresh, None)
+            .applet_tooltip(button, tip, self.popup.is_some(), Message::Surface, None)
             .into()
+    }
+
+    fn view_window(&self, _id: Id) -> Element<'_, Message> {
+        // Popups are drawn by their own view (see `view`).
+        widget::space::horizontal().into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -126,6 +219,92 @@ impl cosmic::Application for Applet {
     }
 }
 
+impl Applet {
+    /// The popup: newest unread messages, then actions.
+    fn popup_view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let launch =
+            |args: &[&str]| Message::Launch(args.iter().map(|a| (*a).to_owned()).collect());
+        let menu_item = |icon: &'static str, label: &'static str, message: Message| {
+            widget::button::custom(
+                widget::row::with_capacity(2)
+                    .spacing(spacing.space_xs)
+                    .align_y(Alignment::Center)
+                    .push(widget::icon::from_name(icon).size(16))
+                    .push(widget::text::body(label)),
+            )
+            .class(cosmic::theme::Button::MenuItem)
+            .padding([spacing.space_xxs, spacing.space_s])
+            .width(Length::Fill)
+            .on_press(message)
+        };
+        let heading = match self.mail.count {
+            0 => "No unread mail".to_owned(),
+            1 => "1 unread message".to_owned(),
+            n => format!("{n} unread messages"),
+        };
+        let mut column = widget::column::with_capacity(RECENT + 6)
+            .spacing(spacing.space_xxxs)
+            .padding([spacing.space_xs, 0])
+            .width(Length::Fixed(340.0))
+            .push(
+                widget::container(widget::text::heading(heading))
+                    .padding([spacing.space_xxs, spacing.space_s]),
+            );
+        for m in &self.mail.recent {
+            column = column.push(
+                widget::button::custom(
+                    widget::column::with_capacity(2)
+                        .push(
+                            widget::row::with_capacity(2)
+                                .spacing(spacing.space_xs)
+                                .push(
+                                    widget::text::body(m.from.clone())
+                                        .font(cosmic::font::semibold())
+                                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                                        .width(Length::Fill),
+                                )
+                                .push(widget::text::caption(when(m.date))),
+                        )
+                        .push(
+                            widget::text::caption(m.subject.clone())
+                                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        ),
+                )
+                .class(cosmic::theme::Button::MenuItem)
+                .padding([spacing.space_xxs, spacing.space_s])
+                .width(Length::Fill)
+                .on_press(launch(&["--open", &m.id.to_string()])),
+            );
+        }
+        if self.mail.count as usize > self.mail.recent.len() && !self.mail.recent.is_empty() {
+            let more = self.mail.count as usize - self.mail.recent.len();
+            column = column.push(
+                widget::container(widget::text::caption(format!("and {more} more")))
+                    .padding([0, spacing.space_s]),
+            );
+        }
+        column
+            .push(widget::divider::horizontal::light())
+            .push(menu_item(
+                "mail-message-new-symbolic",
+                "New message",
+                launch(&["--compose"]),
+            ))
+            .push(menu_item(
+                "view-refresh-symbolic",
+                "Check for new mail",
+                launch(&["--refresh"]),
+            ))
+            .push(menu_item(
+                "mail-folder-inbox-symbolic",
+                "Open COSMIC Mail",
+                launch(&[]),
+            ))
+            .into()
+    }
+}
+
 /// "3", or "99+" for many.
 fn count_label(n: u32) -> String {
     if n > 99 {
@@ -135,9 +314,18 @@ fn count_label(n: u32) -> String {
     }
 }
 
-/// Unread messages in the inboxes, from COSMIC Mail's database. `None`
-/// when it cannot be read (not set up yet).
-fn inbox_unread() -> Option<u32> {
+/// "14:05" today, else "Mon 3".
+fn when(date: chrono::DateTime<chrono::Local>) -> String {
+    if date.date_naive() == chrono::Local::now().date_naive() {
+        date.format("%H:%M").to_string()
+    } else {
+        date.format("%a %-d").to_string()
+    }
+}
+
+/// Unread inbox mail from COSMIC Mail's database. `None` when it cannot be
+/// read (not set up yet).
+fn read_mail() -> Option<Mail> {
     let path = dirs::data_dir()?.join("cosmic-mail").join("mail.sqlite3");
     let conn = rusqlite::Connection::open_with_flags(
         path,
@@ -145,20 +333,50 @@ fn inbox_unread() -> Option<u32> {
     )
     .ok()?;
     conn.busy_timeout(Duration::from_secs(2)).ok()?;
-    conn.query_row(
-        "SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
-         WHERE f.role = 'inbox' AND m.unread",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(|e| tracing::debug!("could not read the unread count: {e}"))
-    .ok()
+    mail_in(&conn)
+        .map_err(|e| tracing::debug!("could not read unread mail: {e}"))
+        .ok()
 }
 
-/// Opens COSMIC Mail, or brings its window up when it is already running
-/// (it is a single-instance app).
-fn open_mail() {
-    match std::process::Command::new("cosmic-mail").spawn() {
+fn mail_in(conn: &rusqlite::Connection) -> rusqlite::Result<Mail> {
+    const INBOX_UNREAD: &str = "FROM messages m JOIN folders f ON f.id = m.folder_id
+                                WHERE f.role = 'inbox' AND m.unread";
+    let count: u32 =
+        conn.query_row(&format!("SELECT COUNT(*) {INBOX_UNREAD}"), [], |r| r.get(0))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.id, m.from_addr, m.subject, m.date {INBOX_UNREAD} ORDER BY m.date DESC LIMIT {RECENT}"
+    ))?;
+    let recent = stmt
+        .query_map([], |r| {
+            let from: String = r.get(1)?;
+            let date: i64 = r.get(3)?;
+            Ok(Unread {
+                id: r.get(0)?,
+                from: sender(&from),
+                subject: r.get(2)?,
+                date: chrono::DateTime::from_timestamp(date, 0)
+                    .unwrap_or_default()
+                    .with_timezone(&chrono::Local),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Mail { count, recent })
+}
+
+/// The name in a stored address (`{"name": …, "email": …}`), or its email.
+fn sender(json: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value["name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| value["email"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Starts `cosmic-mail` with `args`; it hands them to a running app.
+fn launch(args: &[String]) {
+    match std::process::Command::new("cosmic-mail").args(args).spawn() {
         // Reaped off the UI thread; the launch hands over and exits.
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
@@ -213,11 +431,39 @@ async fn listen() -> zbus::Result<futures::stream::BoxStream<'static, u32>> {
 
 #[cfg(test)]
 mod tests {
-    use super::count_label;
+    use super::*;
 
     #[test]
     fn counts_are_short() {
         assert_eq!(count_label(7), "7");
         assert_eq!(count_label(120), "99+");
+    }
+
+    #[test]
+    fn reads_unread_inbox_mail() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE folders (id INTEGER PRIMARY KEY, role TEXT);
+               CREATE TABLE messages (id INTEGER PRIMARY KEY, folder_id INTEGER, from_addr TEXT,
+                                      subject TEXT, date INTEGER, unread INTEGER);
+               INSERT INTO folders VALUES (1, 'inbox'), (2, NULL);
+               INSERT INTO messages VALUES
+                 (10, 1, '{"name":"Ada Lovelace","email":"ada@x.org"}', 'Old', 100, 1),
+                 (11, 1, '{"name":null,"email":"bob@y.org"}', 'New', 200, 1),
+                 (12, 1, '{"name":"Read","email":"r@x.org"}', 'Seen', 300, 0),
+                 (13, 2, '{"name":"Label","email":"l@x.org"}', 'Elsewhere', 400, 1);"#,
+        )
+        .unwrap();
+        let mail = mail_in(&conn).unwrap();
+        assert_eq!(mail.count, 2);
+        let list: Vec<(i64, &str, &str)> = mail
+            .recent
+            .iter()
+            .map(|m| (m.id, m.from.as_str(), m.subject.as_str()))
+            .collect();
+        assert_eq!(
+            list,
+            [(11, "bob@y.org", "New"), (10, "Ada Lovelace", "Old")]
+        );
     }
 }

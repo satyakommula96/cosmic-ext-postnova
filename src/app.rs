@@ -194,29 +194,85 @@ pub struct Flags {
     /// A `mailto:` link to write a message to (the app is the desktop's
     /// mail handler).
     pub mailto: Option<String>,
+    /// `--compose`: start a new message.
+    pub compose: bool,
+    /// `--open <id>`: show this message (from the panel applet).
+    pub open: Option<MessageId>,
+    /// `--refresh`: check for new mail, without showing the window.
+    pub refresh: bool,
+    /// `open` as typed, handed to a running instance.
+    open_arg: Option<String>,
+}
+
+impl Flags {
+    /// Reads the command line: `--background`, `--compose`, `--open <id>`,
+    /// `--refresh`, or a `mailto:` link.
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut flags = Self::default();
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                crate::background::FLAG => flags.hidden = true,
+                "--compose" => flags.compose = true,
+                "--refresh" => flags.refresh = true,
+                "--open" => {
+                    flags.open_arg = args.next();
+                    flags.open = flags.open_arg.as_deref().and_then(|id| id.parse().ok());
+                }
+                a if a
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) =>
+                {
+                    flags.mailto = Some(arg);
+                }
+                _ => {}
+            }
+        }
+        flags
+    }
+
+    /// Starts without a window: login start, or just a mail check.
+    pub fn without_window(&self) -> bool {
+        (self.hidden || self.refresh)
+            && self.mailto.is_none()
+            && !self.compose
+            && self.open.is_none()
+    }
 }
 
 /// Action sent to an already running instance by a hidden start: it has
 /// nothing to show, so the running instance ignores it.
 const HIDDEN_ACTION: &str = "background";
-/// Action sent to an already running instance for a `mailto:` link, which
-/// is the action's argument.
+/// Action sent to an already running instance for a new message, with a
+/// `mailto:` link as its argument when there is one.
 const COMPOSE_ACTION: &str = "compose";
+/// Action to show a message; its id is the argument.
+const OPEN_ACTION: &str = "open";
+/// Action to check for new mail.
+const REFRESH_ACTION: &str = "refresh";
 
 impl cosmic::app::CosmicFlags for Flags {
     type SubCommand = &'static str;
     type Args = Vec<String>;
 
     fn action(&self) -> Option<&Self::SubCommand> {
-        if self.mailto.is_some() {
+        if self.mailto.is_some() || self.compose {
             Some(&COMPOSE_ACTION)
+        } else if self.open.is_some() {
+            Some(&OPEN_ACTION)
+        } else if self.refresh {
+            Some(&REFRESH_ACTION)
         } else {
             self.hidden.then_some(&HIDDEN_ACTION)
         }
     }
 
     fn args(&self) -> Vec<&str> {
-        self.mailto.as_deref().into_iter().collect()
+        match (&self.mailto, &self.open_arg) {
+            (Some(url), _) => vec![url.as_str()],
+            (None, Some(id)) if !self.compose => vec![id.as_str()],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -637,7 +693,7 @@ impl cosmic::Application for App {
         app.reload_outbox();
         tracing::info!(
             accounts = app.accounts.len(),
-            hidden = flags.hidden,
+            hidden = flags.without_window(),
             "app ready"
         );
         let title = match app.core.main_window_id() {
@@ -653,9 +709,11 @@ impl cosmic::Application for App {
             }),
             Err(_) => Task::none(),
         };
-        let mailto = match &flags.mailto {
-            Some(url) => app.compose_mailto(url),
-            None => Task::none(),
+        let mailto = match (&flags.mailto, flags.open) {
+            (Some(url), _) => app.compose_mailto(url),
+            (None, Some(id)) => app.open_from_outside(id),
+            _ if flags.compose => app.compose_new(),
+            _ => Task::none(),
         };
         (app, Task::batch([title, sync, watch, mailto]))
     }
@@ -890,9 +948,17 @@ impl cosmic::Application for App {
             Details::ActivateAction { action, args } if action == COMPOSE_ACTION => {
                 match args.first() {
                     Some(url) => self.compose_mailto(url),
+                    None => self.compose_new(),
+                }
+            }
+            // `Args` are strings: the id is sent as one (see `Flags::args`).
+            Details::ActivateAction { action, args } if action == OPEN_ACTION => {
+                match args.first().and_then(|id| id.parse().ok()) {
+                    Some(id) => self.open_from_outside(id),
                     None => self.show_window(),
                 }
             }
+            Details::ActivateAction { action, .. } if action == REFRESH_ACTION => self.sync_all(),
             Details::Open { url } => {
                 match url
                     .iter()
@@ -3608,6 +3674,30 @@ impl App {
         }
     }
 
+    /// A new, empty message, showing the window.
+    fn compose_new(&mut self) -> Task<Message> {
+        let show = self.show_window();
+        let compose = cosmic::Application::update(self, Message::Compose(ComposeKind::New));
+        Task::batch([show, compose])
+    }
+
+    /// Shows message `id` (from the panel applet), in the folder it is in.
+    fn open_from_outside(&mut self, id: MessageId) -> Task<Message> {
+        let summary = self
+            .service
+            .as_ref()
+            .ok()
+            .and_then(|s| s.conversation(id).ok())
+            .and_then(|c| c.into_iter().find(|m| m.id == id));
+        match summary {
+            Some(m) => cosmic::Application::update(
+                self,
+                Message::NotificationClicked(m.account_id, m.folder_id, Some(id)),
+            ),
+            None => self.show_window(),
+        }
+    }
+
     /// Opens the composer for a `mailto:` link, showing the window.
     fn compose_mailto(&mut self, url: &str) -> Task<Message> {
         let Some(draft) = mail_core::compose::from_mailto(url) else {
@@ -4285,6 +4375,27 @@ fn search_id() -> widget::Id {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_line_flags() {
+        use cosmic::app::CosmicFlags;
+        let parse = |args: &[&str]| super::Flags::from_args(args.iter().map(|a| a.to_string()));
+        let open = parse(&["--open", "42"]);
+        assert_eq!(open.open, Some(42));
+        assert_eq!(open.action(), Some(&"open"));
+        assert_eq!(open.args(), ["42"]);
+        assert!(!open.without_window());
+        let refresh = parse(&["--refresh"]);
+        assert!(refresh.without_window());
+        assert_eq!(refresh.action(), Some(&"refresh"));
+        let compose = parse(&["--compose"]);
+        assert_eq!(compose.action(), Some(&"compose"));
+        assert!(compose.args().is_empty());
+        let mailto = parse(&["MAILTO:a@b.org"]);
+        assert_eq!(mailto.args(), ["MAILTO:a@b.org"]);
+        assert!(parse(&["--background"]).without_window());
+        assert_eq!(parse(&[]).action(), None);
+    }
+
     use super::{Shortcut, shortcut_for};
     use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
 

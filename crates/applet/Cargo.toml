@@ -11,6 +11,8 @@ rust-version.workspace = true
 dirs = "7.0.0"
 futures = "0.3.34"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.154"
+chrono.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
