@@ -34,6 +34,10 @@ pub enum Msg {
     Ignore,
     /// Open the file picker (handled by the app).
     Attach,
+    /// Take the n-th address suggestion.
+    Suggestion(usize),
+    /// Enter in an address field takes the top suggestion.
+    SubmitAddress,
     RemoveAttachment(usize),
 }
 
@@ -69,6 +73,20 @@ fn field_row<'a>(name: String, input: Element<'a, Msg>) -> widget::Row<'a, Msg, 
         .padding([spacing.space_xxs, spacing.space_m])
         .push(widget::text::body(name).width(Length::Fixed(64.0)))
         .push(input)
+}
+
+/// An address field: Enter takes the top suggestion.
+fn address_input<'a>(
+    placeholder: String,
+    value: &'a str,
+    msg: fn(String) -> Msg,
+) -> Element<'a, Msg> {
+    widget::text_input(placeholder, value)
+        .on_input(msg)
+        .on_submit(|_| Msg::SubmitAddress)
+        .style(cosmic::theme::TextInput::Inline)
+        .width(Length::Fill)
+        .into()
 }
 
 fn input<'a>(placeholder: String, value: &'a str, msg: fn(String) -> Msg) -> Element<'a, Msg> {
@@ -119,6 +137,16 @@ pub struct Composer {
     show_emoji: bool,
     paragraph_labels: Vec<String>,
     pub attachments: Vec<mail_core::models::OutgoingAttachment>,
+    /// The address field being typed in, and suggestions for it.
+    active_field: Option<AddressField>,
+    pub suggestions: Vec<mail_core::models::Address>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressField {
+    To,
+    Cc,
+    Bcc,
 }
 
 impl Composer {
@@ -157,6 +185,8 @@ impl Composer {
             preview: None,
             show_emoji: false,
             attachments: Vec::new(),
+            active_field: None,
+            suggestions: Vec::new(),
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
                 fl!("heading-1"),
@@ -283,6 +313,88 @@ impl Composer {
         }
     }
 
+    fn field_mut(&mut self, field: AddressField) -> &mut String {
+        match field {
+            AddressField::To => &mut self.to,
+            AddressField::Cc => &mut self.cc,
+            AddressField::Bcc => &mut self.bcc,
+        }
+    }
+
+    /// The partly typed address in the active field, to look up.
+    pub fn address_query(&self) -> Option<String> {
+        let text = match self.active_field? {
+            AddressField::To => &self.to,
+            AddressField::Cc => &self.cc,
+            AddressField::Bcc => &self.bcc,
+        };
+        let token = text.rsplit([',', ';']).next().unwrap_or("").trim();
+        (token.chars().count() >= 2).then(|| token.to_owned())
+    }
+
+    /// Everyone already in To, Cc or Bcc (lowercase), to leave out of suggestions.
+    pub fn chosen_addresses(&self) -> Vec<String> {
+        [&self.to, &self.cc, &self.bcc]
+            .iter()
+            .flat_map(|f| compose::parse_addresses(f).unwrap_or_default())
+            .map(|a| a.email.to_lowercase())
+            .collect()
+    }
+
+    /// Replaces the partly typed address with the chosen suggestion.
+    fn take_suggestion(&mut self, index: usize) {
+        let (Some(field), Some(address)) =
+            (self.active_field, self.suggestions.get(index).cloned())
+        else {
+            return;
+        };
+        let text = self.field_mut(field);
+        let keep = text
+            .rfind([',', ';'])
+            .map(|i| text[..=i].to_owned())
+            .unwrap_or_default();
+        let prefix = if keep.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", keep.trim_end())
+        };
+        *text = format!("{prefix}{}, ", compose::format_address(&address));
+        self.suggestions.clear();
+        self.dirty = true;
+    }
+
+    /// Suggestions shown under `field`, if it is the one being typed in.
+    fn suggestion_list(&self, field: AddressField) -> Option<Element<'_, Msg>> {
+        if self.active_field != Some(field) || self.suggestions.is_empty() {
+            return None;
+        }
+        let spacing = cosmic::theme::spacing();
+        let mut list = widget::column::with_capacity(self.suggestions.len()).spacing(2);
+        for (i, a) in self.suggestions.iter().enumerate() {
+            let label = match a.name.as_deref().filter(|n| !n.is_empty()) {
+                Some(name) => format!("{name}  <{}>", a.email),
+                None => a.email.clone(),
+            };
+            list = list.push(
+                widget::button::custom(widget::text::body(label))
+                    .class(cosmic::theme::Button::MenuItem)
+                    .padding([spacing.space_xxs, spacing.space_s])
+                    .width(Length::Fill)
+                    .on_press(Msg::Suggestion(i)),
+            );
+        }
+        Some(
+            widget::container(list)
+                .padding([
+                    spacing.space_xxs,
+                    spacing.space_m,
+                    spacing.space_xxs,
+                    64 + spacing.space_m + spacing.space_s,
+                ])
+                .into(),
+        )
+    }
+
     /// Adds files, refusing any that would push the total over the limit.
     pub fn add_attachments(&mut self, files: Vec<mail_core::models::OutgoingAttachment>) {
         let mut total: usize = self.attachments.iter().map(|a| a.data.len()).sum();
@@ -315,9 +427,20 @@ impl Composer {
         }
         match msg {
             Msg::Account(i) => self.account = i,
-            Msg::To(v) => self.to = v,
-            Msg::Cc(v) => self.cc = v,
-            Msg::Bcc(v) => self.bcc = v,
+            Msg::To(v) => {
+                self.to = v;
+                self.active_field = Some(AddressField::To);
+            }
+            Msg::Cc(v) => {
+                self.cc = v;
+                self.active_field = Some(AddressField::Cc);
+            }
+            Msg::Bcc(v) => {
+                self.bcc = v;
+                self.active_field = Some(AddressField::Bcc);
+            }
+            Msg::Suggestion(i) => self.take_suggestion(i),
+            Msg::SubmitAddress => self.take_suggestion(0),
             Msg::ShowCc => self.show_cc = true,
             Msg::Subject(v) => self.subject = v,
             Msg::Edit(action) => self.body.perform(action),
@@ -503,22 +626,31 @@ impl Composer {
                 ))
                 .push(divider());
         }
-        let mut to_row = field_row(fl!("to"), input(fl!("recipients"), &self.to, Msg::To));
+        let mut to_row = field_row(
+            fl!("to"),
+            address_input(fl!("recipients"), &self.to, Msg::To),
+        );
         if !self.show_cc {
             to_row = to_row.push(widget::button::text(fl!("cc-bcc")).on_press(Msg::ShowCc));
         }
-        card = card.push(to_row).push(divider());
+        card = card.push(to_row);
+        if let Some(list) = self.suggestion_list(AddressField::To) {
+            card = card.push(list);
+        }
+        card = card.push(divider());
         if self.show_cc {
             card = card
                 .push(field_row(
                     fl!("cc"),
-                    input(String::new(), &self.cc, Msg::Cc),
+                    address_input(String::new(), &self.cc, Msg::Cc),
                 ))
+                .push_maybe(self.suggestion_list(AddressField::Cc))
                 .push(divider())
                 .push(field_row(
                     fl!("bcc"),
-                    input(String::new(), &self.bcc, Msg::Bcc),
+                    address_input(String::new(), &self.bcc, Msg::Bcc),
                 ))
+                .push_maybe(self.suggestion_list(AddressField::Bcc))
                 .push(divider());
         }
         card = card

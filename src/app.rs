@@ -1060,8 +1060,28 @@ impl App {
                 }
             }
             Message::Composer(msg) => {
+                let address_edit = matches!(
+                    msg,
+                    composer::Msg::To(_) | composer::Msg::Cc(_) | composer::Msg::Bcc(_)
+                );
                 if let Some(composer) = &mut self.composer {
                     composer.update(msg);
+                    if address_edit {
+                        // Suggest people as an address is typed.
+                        composer.suggestions = match (composer.address_query(), &self.service) {
+                            (Some(query), Ok(service)) => {
+                                let chosen = composer.chosen_addresses();
+                                service
+                                    .contacts(&query, 8)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|a| !chosen.contains(&a.email.to_lowercase()))
+                                    .take(6)
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                    }
                     if composer.dirty {
                         // Save once typing pauses.
                         self.compose_gen += 1;

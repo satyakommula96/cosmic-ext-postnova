@@ -74,6 +74,16 @@ CREATE INDEX messages_by_lower_id ON messages (lower(message_id));
 DELETE FROM messages;
 UPDATE folders SET uid_validity = NULL, uid_next = NULL, modseq = NULL, message_count = NULL;
 "#,
+    r#"
+-- People seen in mail, for address autocomplete. Filled as mail arrives;
+-- existing mail is backfilled once by Db::open.
+CREATE TABLE contacts (
+    email     TEXT PRIMARY KEY,
+    name      TEXT,
+    score     INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER NOT NULL DEFAULT 0
+);
+"#,
 ];
 
 const ACCOUNT_COLORS: &[[u8; 3]] = &[
@@ -142,7 +152,74 @@ impl Db {
                 i + 1
             ))?;
         }
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.backfill_contacts()?;
+        Ok(db)
+    }
+
+    /// Fills the contacts table from cached mail the first time it is empty.
+    fn backfill_contacts(&self) -> Result<()> {
+        let empty: bool =
+            self.conn
+                .query_row("SELECT NOT EXISTS (SELECT 1 FROM contacts)", [], |r| {
+                    r.get(0)
+                })?;
+        let has_mail: bool =
+            self.conn
+                .query_row("SELECT EXISTS (SELECT 1 FROM messages)", [], |r| r.get(0))?;
+        if !empty || !has_mail {
+            return Ok(());
+        }
+        let rows: Vec<(String, String, String, i64, bool)> = self
+            .conn
+            .prepare(
+                "SELECT m.from_addr, m.to_addr, m.cc_addr, m.date, COALESCE(f.role, '') = 'sent'
+                 FROM messages m JOIN folders f ON f.id = m.folder_id",
+            )?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (from, to, cc, date, sent) in rows {
+            let from: Address = serde_json::from_str(&from).unwrap_or(Address {
+                name: None,
+                email: String::new(),
+            });
+            let to: Vec<Address> = serde_json::from_str(&to).unwrap_or_default();
+            let cc: Vec<Address> = serde_json::from_str(&cc).unwrap_or_default();
+            note_contacts(&self.conn, &from, &to, &cc, date, sent)?;
+        }
+        Ok(())
+    }
+
+    /// Address suggestions for `query`: prefix matches first, then people
+    /// you write to most, then the most recent.
+    pub fn contacts(&self, query: &str, limit: usize) -> Result<Vec<Address>> {
+        let q = query.trim().to_lowercase();
+        if q.len() < 2 {
+            return Ok(vec![]);
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let mut stmt = self.conn.prepare(
+            "SELECT name, email FROM contacts
+             WHERE lower(email) LIKE ?1 ESCAPE '\\' OR lower(COALESCE(name, '')) LIKE ?1 ESCAPE '\\'
+             ORDER BY (lower(email) LIKE ?2 ESCAPE '\\' OR lower(COALESCE(name, '')) LIKE ?2 ESCAPE '\\') DESC,
+                      score DESC, last_seen DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![format!("%{escaped}%"), format!("{escaped}%"), limit as i64],
+            |r| {
+                Ok(Address {
+                    name: r.get(0)?,
+                    email: r.get(1)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- accounts -------------------------------------------------------
@@ -392,6 +469,12 @@ impl Db {
                 ],
             )?;
             let row = tx.last_insert_rowid();
+            let sent: bool = tx.query_row(
+                "SELECT COALESCE(role, '') = 'sent' FROM folders WHERE id = ?1",
+                [folder_id],
+                |r| r.get(0),
+            )?;
+            note_contacts(&tx, &m.from, &m.to, &m.cc, m.date.timestamp(), sent)?;
             for r in &m.references {
                 tx.execute(
                     "INSERT INTO refs (message_id, ref) VALUES (?1, ?2)",
@@ -706,6 +789,63 @@ fn folder_from_row(r: &Row<'_>) -> rusqlite::Result<Folder> {
         role: role.as_deref().and_then(FolderRole::parse),
         unread: r.get(5)?,
     })
+}
+
+/// Records the people on a message. Recipients of mail you sent count
+/// most; automated senders are never suggested.
+fn note_contacts(
+    conn: &rusqlite::Connection,
+    from: &Address,
+    to: &[Address],
+    cc: &[Address],
+    date: i64,
+    sent: bool,
+) -> Result<()> {
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO contacts (email, name, score, last_seen) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (email) DO UPDATE SET
+           score = score + excluded.score,
+           last_seen = max(last_seen, excluded.last_seen),
+           name = COALESCE(excluded.name, name)",
+    )?;
+    let people: Vec<(&Address, i64)> = if sent {
+        to.iter().chain(cc).map(|a| (a, 3)).collect()
+    } else {
+        std::iter::once((from, 1))
+            .chain(cc.iter().map(|a| (a, 1)))
+            .collect()
+    };
+    for (a, weight) in people {
+        let email = a.email.trim().to_lowercase();
+        if email.is_empty() || !email.contains('@') || is_automated(&email) {
+            continue;
+        }
+        let name = a
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.contains('@'));
+        upsert.execute(params![email, name, weight, date])?;
+    }
+    Ok(())
+}
+
+fn is_automated(email: &str) -> bool {
+    let local = email.split('@').next().unwrap_or("");
+    [
+        "noreply",
+        "no-reply",
+        "no_reply",
+        "donotreply",
+        "do-not-reply",
+        "notification",
+        "notifications",
+        "mailer-daemon",
+        "bounce",
+        "postmaster",
+    ]
+    .iter()
+    .any(|p| local.contains(p))
 }
 
 /// Picks the conversation for a new message: any conversation it references,
@@ -1049,6 +1189,60 @@ mod tests {
         assert_eq!(subjects("100%"), ["100% off_sale"]);
         assert!(subjects("off%sale").is_empty(), "wildcards are literal");
         assert!(subjects("   ").is_empty());
+    }
+
+    #[test]
+    fn contacts_rank_people_you_write_to() {
+        let (mut db, account, inbox) = setup();
+        let sent = db
+            .folder_by_role(account.id, FolderRole::Sent)
+            .unwrap()
+            .unwrap()
+            .id;
+        let person = |name: &str, email: &str| Address {
+            name: Some(name.into()),
+            email: email.into(),
+        };
+        let received = |uid, from: Address| NewMessage {
+            from,
+            ..msg(uid, 1, false)
+        };
+        db.insert_messages(
+            inbox,
+            &[
+                received(1, person("Adam Smith", "adam@x.org")),
+                received(2, person("Ada Lovelace", "ada@x.org")),
+                received(3, person("Alerts", "noreply@x.org")),
+            ],
+        )
+        .unwrap();
+        db.insert_messages(
+            sent,
+            &[NewMessage {
+                to: vec![person("Ada Lovelace", "ada@x.org")],
+                ..msg(4, 1, false)
+            }],
+        )
+        .unwrap();
+
+        let emails = |q: &str| -> Vec<String> {
+            db.contacts(q, 5)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.email)
+                .collect()
+        };
+        assert_eq!(
+            emails("ad"),
+            ["ada@x.org", "adam@x.org"],
+            "people you write to first"
+        );
+        assert_eq!(emails("lovel"), ["ada@x.org"], "matches names too");
+        assert!(
+            emails("noreply").is_empty(),
+            "automated senders never suggested"
+        );
+        assert!(emails("a").is_empty(), "needs two characters");
     }
 
     #[test]

@@ -143,6 +143,11 @@ impl MailService {
         self.db.lock().unwrap().starred_count()
     }
 
+    /// Address suggestions for the composer.
+    pub fn contacts(&self, query: &str, limit: usize) -> Result<Vec<Address>> {
+        self.db.lock().unwrap().contacts(query, limit)
+    }
+
     /// Local search across all accounts (see [`Db::search`]).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
         self.db.lock().unwrap().search(query, limit)
