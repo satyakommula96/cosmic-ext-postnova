@@ -177,3 +177,6 @@ fit-width = Fit width
 actual-size = 100%
 show-quoted = - Show quoted text -
 hide-quoted = - Hide quoted text -
+save-as = Save as…
+attachment-open-failed = Could not open the attachment ({ $error }).
+attachment-save-failed = Could not save the attachment ({ $error }).

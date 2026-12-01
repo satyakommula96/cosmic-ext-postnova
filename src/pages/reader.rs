@@ -34,6 +34,8 @@ pub struct Html<'a> {
     pub show_quoted: &'a HashSet<MessageId>,
     /// The open conversation has more than one message.
     pub in_thread: bool,
+    /// Thumbnails of image attachments, by (message, attachment index).
+    pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -454,13 +456,17 @@ fn body_view<'a>(
             }
             if !body.attachments.is_empty() {
                 col = col.push(widget::text::heading(fl!("attachments")));
-                for a in &body.attachments {
-                    col = col.push(widget::text::caption(format!(
-                        "📎 {} ({})",
-                        a.name,
-                        human_size(a.size)
-                    )));
-                }
+                let cards: Vec<Element<'a, Message>> = body
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| attachment_card(id, i, a, html.previews.get(&(id, i))))
+                    .collect();
+                col = col.push(
+                    widget::flex_row(cards)
+                        .row_spacing(spacing.space_xs)
+                        .column_spacing(spacing.space_xs),
+                );
             }
             col.into()
         }
@@ -606,6 +612,58 @@ fn chat_text(text: &str) -> String {
         lines.push(line);
     }
     lines.join("\n").trim().to_owned()
+}
+
+/// An attachment: thumbnail for images, name, size, Open and Save.
+fn attachment_card<'a>(
+    id: MessageId,
+    index: usize,
+    a: &'a mail_core::models::Attachment,
+    preview: Option<&'a widget::image::Handle>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let mut column = widget::column::with_capacity(3)
+        .spacing(spacing.space_xxs)
+        .width(Length::Fixed(220.0));
+    if let Some(handle) = preview {
+        column = column.push(
+            widget::container(
+                widget::image(handle.clone()).content_fit(cosmic::iced::ContentFit::Cover),
+            )
+            .height(Length::Fixed(120.0))
+            .width(Length::Fill)
+            .clip(true),
+        );
+    }
+    column = column
+        .push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xxs)
+                .align_y(Alignment::Center)
+                .push(icon::from_name("mail-attachment-symbolic").size(16))
+                .push(widget::text::body(a.name.as_str()).width(Length::Fill)),
+        )
+        .push(widget::text::caption(format!(
+            "{} · {}",
+            human_size(a.size),
+            a.mime_type
+        )))
+        .push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xxs)
+                .push(
+                    widget::button::standard(fl!("open"))
+                        .on_press(Message::OpenAttachment(id, index)),
+                )
+                .push(
+                    widget::button::text(fl!("save-as"))
+                        .on_press(Message::SaveAttachment(id, index)),
+                ),
+        );
+    widget::container(column)
+        .padding(spacing.space_xs)
+        .class(cosmic::theme::Container::Card)
+        .into()
 }
 
 #[cfg(test)]

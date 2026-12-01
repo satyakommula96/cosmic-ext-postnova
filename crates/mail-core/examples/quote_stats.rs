@@ -3,7 +3,11 @@
 fn main() {
     let conn = rusqlite::Connection::open(mail_core::service::default_db_path()).unwrap();
     let mut stmt = conn.prepare("SELECT message_id, raw FROM bodies").unwrap();
-    let rows: Vec<(i64, Vec<u8>)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    let rows: Vec<(i64, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
     let (mut html, mut stripped, mut before, mut after) = (0, 0, 0usize, 0usize);
     for (id, raw) in rows {
         let body = mail_core::parse::body(id, &raw);

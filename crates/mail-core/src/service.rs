@@ -153,6 +153,17 @@ impl MailService {
         self.db.lock().unwrap().conversation(id)
     }
 
+    /// An attachment's (file name, MIME type, bytes), from the cached message.
+    pub fn attachment(&self, id: MessageId, index: usize) -> Result<(String, String, Vec<u8>)> {
+        let raw = self
+            .db
+            .lock()
+            .unwrap()
+            .raw_body(id)?
+            .ok_or(Error::NotFound("downloaded message"))?;
+        parse::attachment(&raw, index).ok_or(Error::NotFound("attachment"))
+    }
+
     /// The parsed body if it is already cached.
     pub fn cached_body(&self, id: MessageId) -> Result<Option<MessageBody>> {
         Ok(self

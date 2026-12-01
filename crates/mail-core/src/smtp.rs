@@ -244,6 +244,8 @@ mod tests {
         let parsed = crate::parse::body(1, raw.as_bytes());
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].name, "report.pdf");
+        let (name, mime, data) = crate::parse::attachment(raw.as_bytes(), 0).unwrap();
+        assert_eq!((name.as_str(), mime.as_str(), data.as_slice()), ("report.pdf", "application/pdf", &b"%PDF-1.4 test"[..]));
         assert!(parsed.text.contains("See attached"));
         assert_eq!(
             crate::models::guess_mime("Q3.XLSX"),

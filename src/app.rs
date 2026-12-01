@@ -151,6 +151,9 @@ pub enum Message {
     ToggleSimpleView(MessageId),
     ToggleActualSize(MessageId),
     ToggleQuoted(MessageId),
+    OpenAttachment(MessageId, usize),
+    SaveAttachment(MessageId, usize),
+    PreviewLoaded(MessageId, usize, Vec<u8>),
     PageHover(MessageId, cosmic::iced::Point),
     PageClick(MessageId),
     PageRendered(MessageId, Result<mail_render::Page, String>),
@@ -217,6 +220,9 @@ pub struct App {
     fit_width: HashSet<MessageId>,
     /// Replies in a conversation whose quoted history is shown.
     show_quoted: HashSet<MessageId>,
+    /// Thumbnails of image attachments, and which have been requested.
+    previews: HashMap<(MessageId, usize), widget::image::Handle>,
+    previews_requested: HashSet<(MessageId, usize)>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     window_width: f32,
@@ -290,6 +296,8 @@ impl cosmic::Application for App {
             simple_view: HashSet::new(),
             fit_width: HashSet::new(),
             show_quoted: HashSet::new(),
+            previews: HashMap::new(),
+            previews_requested: HashSet::new(),
             hover: None,
             window_width: 1280.0,
             resizing: None,
@@ -389,7 +397,8 @@ impl cosmic::Application for App {
         let task = self.update_inner(message);
         // Render (or re-render) open HTML messages whose inputs changed.
         let render = self.render_missing();
-        Task::batch([task, render])
+        let previews = self.load_previews();
+        Task::batch([task, render, previews])
     }
 
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
@@ -600,6 +609,7 @@ impl cosmic::Application for App {
                         fit_width: &self.fit_width,
                         show_quoted: &self.show_quoted,
                         in_thread: self.conversation.len() > 1,
+                        previews: &self.previews,
                     },
                     self.settings.chat_view,
                 );
@@ -922,6 +932,75 @@ impl App {
             Message::LoadImages(id) => {
                 tracing::info!(message = id, "remote images allowed for this message");
                 self.remote_allowed.insert(id);
+            }
+            Message::OpenAttachment(id, index) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    let result = async {
+                        let (name, _, data) =
+                            service.attachment(id, index).map_err(|e| e.to_string())?;
+                        // A private folder per message keeps names from clashing.
+                        let dir = dirs::cache_dir()
+                            .unwrap_or_else(std::env::temp_dir)
+                            .join("cosmic-mail")
+                            .join("attachments")
+                            .join(id.to_string());
+                        tokio::fs::create_dir_all(&dir)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let path = dir.join(&name);
+                        tokio::fs::write(&path, &data)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        open::that_detached(&path).map_err(|e| e.to_string())
+                    }
+                    .await;
+                    Message::Done(result.map_err(|e| fl!("attachment-open-failed", error = e)))
+                });
+            }
+            Message::SaveAttachment(id, index) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    let result = async {
+                        let (name, _, data) =
+                            service.attachment(id, index).map_err(|e| e.to_string())?;
+                        let response = match cosmic::dialog::file_chooser::save::Dialog::new()
+                            .title(fl!("save-as"))
+                            .file_name(name)
+                            .save_file()
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(cosmic::dialog::file_chooser::Error::Cancelled) => return Ok(None),
+                            Err(e) => return Err(e.to_string()),
+                        };
+                        let Some(path) = response.url().and_then(|u| u.to_file_path().ok()) else {
+                            return Ok(None);
+                        };
+                        tokio::fs::write(&path, &data)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(Some(path))
+                    }
+                    .await;
+                    match result {
+                        Ok(Some(path)) => {
+                            tracing::info!("attachment saved");
+                            let _ = path;
+                            Message::Done(Ok(()))
+                        }
+                        Ok(None) => Message::Done(Ok(())),
+                        Err(e) => Message::Done(Err(fl!("attachment-save-failed", error = e))),
+                    }
+                });
+            }
+            Message::PreviewLoaded(id, index, bytes) => {
+                self.previews
+                    .insert((id, index), widget::image::Handle::from_bytes(bytes));
             }
             Message::ToggleQuoted(id) => {
                 if !self.show_quoted.remove(&id) {
@@ -1618,6 +1697,38 @@ impl App {
 
     /// Starts renders for expanded HTML messages that have none for the
     /// current width, scale and image setting.
+    /// Loads thumbnails for image attachments of open messages.
+    fn load_previews(&mut self) -> Task<Message> {
+        const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        let mut wanted = Vec::new();
+        for id in self.conversation.iter().map(|m| m.id) {
+            let Some(BodyState::Loaded(body, ..)) = self.bodies.get(&id) else {
+                continue;
+            };
+            for (i, a) in body.attachments.iter().enumerate() {
+                let key = (id, i);
+                if a.mime_type.starts_with("image/")
+                    && a.size <= MAX_PREVIEW_BYTES
+                    && self.previews_requested.insert(key)
+                {
+                    wanted.push(key);
+                }
+            }
+        }
+        Task::batch(wanted.into_iter().map(|(id, i)| {
+            let service = service.clone();
+            cosmic::task::future(async move {
+                match service.attachment(id, i) {
+                    Ok((_, _, bytes)) => Message::PreviewLoaded(id, i, bytes),
+                    Err(e) => Message::Done(Err(e.to_string())),
+                }
+            })
+        }))
+    }
+
     /// Re-measures the reader width once it has been stable for a moment.
     fn settle_width_later(&mut self) -> Task<Message> {
         self.width_gen += 1;

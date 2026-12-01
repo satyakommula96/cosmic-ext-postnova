@@ -151,6 +151,45 @@ pub fn normalize_id(id: &str) -> String {
     id.trim().trim_matches(['<', '>']).to_ascii_lowercase()
 }
 
+/// The `index`-th attachment of a raw message: (file name, MIME type, bytes).
+pub fn attachment(raw: &[u8], index: usize) -> Option<(String, String, Vec<u8>)> {
+    let m = MessageParser::default().parse(raw)?;
+    let part = m.attachments().nth(index)?;
+    let mime = part
+        .content_type()
+        .map(|c| match c.subtype() {
+            Some(sub) => format!("{}/{sub}", c.ctype()),
+            None => c.ctype().to_owned(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".into());
+    Some((
+        safe_file_name(part.attachment_name().unwrap_or("attachment")),
+        mime,
+        part.contents().to_vec(),
+    ))
+}
+
+/// A file name that cannot escape the folder it is saved in.
+pub fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim().to_owned();
+    if cleaned.is_empty() {
+        "attachment".into()
+    } else {
+        cleaned.chars().take(200).collect()
+    }
+}
+
 /// A one-line summary of a message's text, skipping quoted replies.
 pub fn preview(text: &str) -> String {
     let mut out = String::new();
@@ -265,6 +304,20 @@ pub fn verification_code(subject: &str, preview: &str) -> Option<String> {
                 && t.chars().all(|c| c.is_ascii_digit())
                 && !looks_like_year(t)
         })
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::safe_file_name;
+
+    #[test]
+    fn file_names_cannot_escape() {
+        assert_eq!(safe_file_name("../../.bashrc"), "bashrc");
+        assert_eq!(safe_file_name("C:\\Windows\\evil.exe"), "evil.exe");
+        assert_eq!(safe_file_name("report: Q3?.pdf"), "report_ Q3_.pdf");
+        assert_eq!(safe_file_name(".."), "attachment");
+        assert_eq!(safe_file_name("photo.jpg"), "photo.jpg");
+    }
 }
 
 #[cfg(test)]
