@@ -244,3 +244,6 @@ older-messages = { $count ->
     [one] 1 older message
    *[other] { $count } older messages
 }
+quoted-message = Quoted message
+quoted-with-formatting = Quoted message, sent with its original formatting
+remove-quote = Remove

@@ -1225,13 +1225,16 @@ impl App {
             }
             Message::EditDraft(summary, result) => match result {
                 Ok(body) => {
+                    let (text, quote) =
+                        mail_core::compose::split_saved(&body.text, body.html.as_deref());
                     let draft = mail_core::compose::Draft {
                         to: summary.to.clone(),
                         cc: summary.cc.clone(),
                         subject: summary.subject.clone(),
-                        body: body.text,
+                        body: text,
                         in_reply_to: None,
                         references: vec![],
+                        quote,
                     };
                     let id = summary.message_id.clone().unwrap_or_default();
                     self.composer = Some(Composer::from_saved(
@@ -2380,24 +2383,24 @@ impl App {
 
     /// Opens the composer, prefilled for a reply or forward.
     fn open_composer(&mut self, kind: ComposeKind) {
-        let original = |id: MessageId| -> Option<(MessageSummary, String)> {
+        let original = |id: MessageId| -> Option<(MessageSummary, String, Option<String>)> {
             let m = self
                 .conversation
                 .iter()
                 .chain(&self.messages)
                 .find(|m| m.id == id)?
                 .clone();
-            let text = match self.bodies.get(&id) {
-                Some(BodyState::Loaded(body, ..)) => body.text.clone(),
+            let (text, html) = match self.bodies.get(&id) {
+                Some(BodyState::Loaded(body, ..)) => (body.text.clone(), body.html.clone()),
                 _ => self
                     .service
                     .as_ref()
                     .ok()
                     .and_then(|s| s.cached_body(id).ok().flatten())
-                    .map(|b| b.text)
-                    .unwrap_or_else(|| m.preview.clone()),
+                    .map(|b| (b.text, b.html))
+                    .unwrap_or_else(|| (m.preview.clone(), None)),
             };
-            Some((m, text))
+            Some((m, text, html))
         };
         // Reply to the newest message of the open conversation.
         let latest = |id: MessageId| {
@@ -2418,7 +2421,7 @@ impl App {
                 mail_core::compose::Draft::default(),
             ),
             ComposeKind::Reply(id, how) => {
-                let Some((m, text)) = original(latest(id)) else {
+                let Some((m, text, html)) = original(latest(id)) else {
                     return;
                 };
                 let me = self
@@ -2435,17 +2438,17 @@ impl App {
                 (
                     title,
                     Some(m.account_id),
-                    mail_core::compose::reply(&m, &text, &me, how),
+                    mail_core::compose::reply(&m, &text, html.as_deref(), &me, how),
                 )
             }
             ComposeKind::Forward(id) => {
-                let Some((m, text)) = original(latest(id)) else {
+                let Some((m, text, html)) = original(latest(id)) else {
                     return;
                 };
                 (
                     fl!("forwarding"),
                     Some(m.account_id),
-                    mail_core::compose::forward(&m, &text),
+                    mail_core::compose::forward(&m, &text, html.as_deref()),
                 )
             }
         };

@@ -39,6 +39,8 @@ pub enum Msg {
     /// Enter in an address field takes the top suggestion.
     SubmitAddress,
     RemoveAttachment(usize),
+    ToggleQuote,
+    RemoveQuote,
 }
 
 /// Most providers refuse messages larger than this.
@@ -142,6 +144,10 @@ pub struct Composer {
     /// The address field being typed in, and suggestions for it.
     active_field: Option<AddressField>,
     pub suggestions: Vec<mail_core::models::Address>,
+    /// The replied-to or forwarded message, sent below the new text with
+    /// its own formatting; shown folded under the editor.
+    quote: Option<compose::Quote>,
+    show_quote: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +214,8 @@ impl Composer {
             attachments: Vec::new(),
             active_field: None,
             suggestions: Vec::new(),
+            quote: draft.quote,
+            show_quote: false,
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
                 fl!("heading-1"),
@@ -248,20 +256,20 @@ impl Composer {
                 cc: field(fl!("cc"), &self.cc)?,
                 bcc: field(fl!("bcc"), &self.bcc)?,
                 subject: self.subject.trim().to_owned(),
-                text: self.body.text(),
+                text: self.parts().0,
                 in_reply_to: self.in_reply_to.clone(),
                 references: self.references.clone(),
                 draft_id: None,
-                html: self.html(),
+                html: self.parts().1,
                 attachments: self.attachments.clone(),
             },
         ))
     }
 
-    /// HTML for formatted messages; plain messages stay plain text.
-    fn html(&self) -> Option<String> {
-        let text = self.body.text();
-        compose::has_formatting(&text).then(|| compose::markdown_to_html(&text))
+    /// The plain text and, for formatted text or an HTML original, the
+    /// HTML to send: the new text followed by the quoted message.
+    fn parts(&self) -> (String, Option<String>) {
+        compose::assemble(&self.body.text(), self.quote.as_ref())
     }
 
     fn paste(&mut self, text: &str) {
@@ -499,6 +507,11 @@ impl Composer {
             }
             Msg::ToggleEmoji => self.show_emoji = !self.show_emoji,
             Msg::Ignore | Msg::Attach => {}
+            Msg::ToggleQuote => self.show_quote = !self.show_quote,
+            Msg::RemoveQuote => {
+                self.quote = None;
+                self.dirty = true;
+            }
             Msg::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
                     self.attachments.remove(i);
@@ -542,14 +555,66 @@ impl Composer {
                 cc,
                 bcc,
                 subject: self.subject.trim().to_owned(),
-                text: self.body.text(),
+                text: self.parts().0,
                 in_reply_to: self.in_reply_to.clone(),
                 references: self.references.clone(),
                 draft_id: self.saved_at.is_some().then(|| self.draft_id.clone()),
-                html: self.html(),
+                html: self.parts().1,
                 attachments: self.attachments.clone(),
             },
         ))
+    }
+
+    /// The quoted original under the editor: a folded bar that shows the
+    /// quote's text when opened, and a button to leave it out.
+    fn quote_view<'a>(&'a self, quote: &'a compose::Quote) -> Element<'a, Msg> {
+        let spacing = cosmic::theme::spacing();
+        let first_line = quote
+            .text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        let bar = widget::row::with_capacity(4)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(
+                widget::button::icon(icon::from_name(if self.show_quote {
+                    "pan-down-symbolic"
+                } else {
+                    "pan-end-symbolic"
+                }))
+                .extra_small()
+                .on_press(Msg::ToggleQuote),
+            )
+            .push(
+                widget::column::with_capacity(2)
+                    .push(widget::text::caption_heading(if quote.html.is_some() {
+                        fl!("quoted-with-formatting")
+                    } else {
+                        fl!("quoted-message")
+                    }))
+                    .push(
+                        widget::text::caption(first_line)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .width(Length::Fill),
+            )
+            .push(widget::button::text(fl!("remove-quote")).on_press(Msg::RemoveQuote));
+        let mut column = widget::column::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .push(bar);
+        if self.show_quote {
+            column = column.push(
+                widget::scrollable(widget::text::caption(quote.text.as_str()))
+                    .height(Length::Shrink),
+            );
+        }
+        widget::container(column)
+            .padding([spacing.space_xs, spacing.space_m])
+            .width(Length::Fill)
+            .max_height(260.0)
+            .class(cosmic::theme::Container::Secondary)
+            .into()
     }
 
     fn toolbar(&self) -> Element<'_, Msg> {
@@ -727,6 +792,9 @@ impl Composer {
                     .height(Length::Fill),
             ),
         };
+        if let Some(quote) = &self.quote {
+            card = card.push(self.quote_view(quote));
+        }
         if let Some(error) = &self.error {
             card = card.push(
                 widget::container(widget::warning(error.as_str())).padding([0, spacing.space_m]),

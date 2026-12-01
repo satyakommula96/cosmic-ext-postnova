@@ -20,6 +20,19 @@ pub struct Draft {
     pub in_reply_to: Option<String>,
     /// Conversation chain, oldest first, without angle brackets.
     pub references: Vec<String>,
+    /// The replied-to or forwarded message, added below the new text.
+    pub quote: Option<Quote>,
+}
+
+/// The original message under a reply or forward.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quote {
+    /// For the plain-text part: attribution and `> ` quoted lines (reply)
+    /// or the forwarded header and text.
+    pub text: String,
+    /// For the HTML part: the original's own HTML, styles included, under
+    /// an attribution, so it keeps its formatting. `None` for plain mail.
+    pub html: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +41,16 @@ pub enum ReplyKind {
     All,
 }
 
-/// A reply to `original`, quoting `text`. `me` is the replying account's
-/// address, left out of Reply All recipients.
-pub fn reply(original: &MessageSummary, text: &str, me: &str, kind: ReplyKind) -> Draft {
+/// A reply to `original`, quoting `text` (and `html`, when the original has
+/// it). `me` is the replying account's address, left out of Reply All
+/// recipients.
+pub fn reply(
+    original: &MessageSummary,
+    text: &str,
+    html: Option<&str>,
+    me: &str,
+    kind: ReplyKind,
+) -> Draft {
     let to = vec![original.from.clone()];
     let cc = match kind {
         ReplyKind::Sender => vec![],
@@ -70,40 +90,68 @@ pub fn reply(original: &MessageSummary, text: &str, me: &str, kind: ReplyKind) -
             }
         })
         .collect();
+    let attribution = format!("On {when}, {} wrote:", original.from.display());
+    let html = html.map(|h| {
+        format!(
+            "<div class=\"cosmic-mail-quote\"><p>{}</p>\
+             <blockquote type=\"cite\" style=\"margin:0 0 0 0.8ex;border-left:2px solid #cccccc;padding-left:1ex\">{}</blockquote></div>",
+            escape_html(&attribution),
+            embeddable_html(h)
+        )
+    });
     Draft {
         to,
         cc,
         subject: prefixed("Re:", &original.subject),
-        body: format!(
-            "\n\nOn {when}, {} wrote:\n{quoted}",
-            original.from.display()
-        ),
+        body: String::new(),
         in_reply_to: original.message_id.clone(),
         references,
+        quote: Some(Quote {
+            text: format!("{attribution}\n{quoted}"),
+            html,
+        }),
     }
 }
 
 /// A forward of `original` with its text inline.
-pub fn forward(original: &MessageSummary, text: &str) -> Draft {
+pub fn forward(original: &MessageSummary, text: &str, html: Option<&str>) -> Draft {
     let list = |a: &[Address]| a.iter().map(format_address).collect::<Vec<_>>().join(", ");
     let when = original
         .date
         .with_timezone(&Local)
         .format("%a, %b %-d, %Y at %H:%M");
-    let mut header = format!(
-        "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {when}\nSubject: {}\n",
-        format_address(&original.from),
-        original.subject
-    );
+    let mut lines = vec![
+        ("From", format_address(&original.from)),
+        ("Date", when.to_string()),
+        ("Subject", original.subject.clone()),
+    ];
     if !original.to.is_empty() {
-        header.push_str(&format!("To: {}\n", list(&original.to)));
+        lines.push(("To", list(&original.to)));
     }
     if !original.cc.is_empty() {
-        header.push_str(&format!("Cc: {}\n", list(&original.cc)));
+        lines.push(("Cc", list(&original.cc)));
     }
+    const MARK: &str = "---------- Forwarded message ----------";
+    let mut header = format!("{MARK}\n");
+    for (k, v) in &lines {
+        header.push_str(&format!("{k}: {v}\n"));
+    }
+    let html = html.map(|h| {
+        let rows: String = lines
+            .iter()
+            .map(|(k, v)| format!("{k}: {}<br>", escape_html(v)))
+            .collect();
+        format!(
+            "<div class=\"cosmic-mail-quote\"><p>{MARK}<br>{rows}</p>{}</div>",
+            embeddable_html(h)
+        )
+    });
     Draft {
         subject: prefixed("Fwd:", &original.subject),
-        body: format!("{header}\n{text}"),
+        quote: Some(Quote {
+            text: format!("{header}\n{text}"),
+            html,
+        }),
         ..Default::default()
     }
 }
@@ -180,6 +228,114 @@ pub fn place_signature(body: &str, previous: &str, signature: &str) -> String {
         }
         None => format!("{}{block}", body.trim_end_matches('\n')),
     }
+}
+
+/// The parts of a message: plain text, and HTML when the new text is
+/// formatted or the quoted original is HTML.
+pub fn assemble(body: &str, quote: Option<&Quote>) -> (String, Option<String>) {
+    let mut text = body.trim_end().to_owned();
+    if let Some(q) = quote {
+        text.push_str("\n\n");
+        text.push_str(&q.text);
+    }
+    let quote_html = quote.and_then(|q| q.html.as_deref());
+    let html = if has_formatting(body) || quote_html.is_some() {
+        let mine = if has_formatting(body) {
+            markdown_to_html(body)
+        } else {
+            plain_to_html(body)
+        };
+        Some(match quote_html {
+            Some(q) => format!("{mine}<br>{q}"),
+            None => mine,
+        })
+    } else {
+        None
+    };
+    (text, html)
+}
+
+/// Splits a saved draft back into the new text and the quote that
+/// [`assemble`] added, so reopening it keeps the quote's formatting.
+pub fn split_saved(text: &str, html: Option<&str>) -> (String, Option<Quote>) {
+    const QUOTE_DIV: &str = "<div class=\"cosmic-mail-quote\">";
+    // Where the quote starts in the text: a forward header, or the last
+    // "On …, … wrote:" line.
+    let forward_at = text.find(&format!(
+        "\n\n{}",
+        "---------- Forwarded message ----------"
+    ));
+    let reply_at = text
+        .match_indices("\n\nOn ")
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            text[i + 2..]
+                .lines()
+                .next()
+                .is_some_and(|l| l.trim_end().ends_with("wrote:"))
+        })
+        .last();
+    let Some(at) = forward_at.or(reply_at) else {
+        return (text.to_owned(), None);
+    };
+    let quote_html = html.and_then(|h| {
+        let start = h.find(QUOTE_DIV)?;
+        let mut q = &h[start..];
+        for tail in ["</html>", "</body>"] {
+            if let Some(end) = q.to_ascii_lowercase().rfind(tail) {
+                q = &q[..end];
+            }
+        }
+        Some(q.trim_end().to_owned())
+    });
+    (
+        text[..at].to_owned(),
+        Some(Quote {
+            text: text[at + 2..].to_owned(),
+            html: quote_html,
+        }),
+    )
+}
+
+/// Plain text as simple HTML: escaped, line breaks kept.
+fn plain_to_html(text: &str) -> String {
+    let body = escape_html(text.trim_end()).replace('\n', "<br>\n");
+    format!("<div style=\"white-space:pre-wrap\">{body}</div>")
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// An email's HTML ready to nest inside another message: its `<style>`
+/// blocks (from the head) followed by the content of its `<body>`.
+fn embeddable_html(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut styles = String::new();
+    let mut from = 0;
+    while let Some(start) = lower[from..].find("<style").map(|i| i + from) {
+        let Some(end) = lower[start..].find("</style>").map(|i| i + start + 8) else {
+            break;
+        };
+        // Only head styles: body styles come along with the body.
+        let body_start = lower.find("<body").unwrap_or(usize::MAX);
+        if start < body_start {
+            styles.push_str(&html[start..end]);
+        }
+        from = end;
+    }
+    let body = match lower.find("<body") {
+        Some(open) => {
+            let content_start = lower[open..].find('>').map_or(open, |i| open + i + 1);
+            let content_end = lower.rfind("</body>").filter(|&e| e >= content_start);
+            &html[content_start..content_end.unwrap_or(html.len())]
+        }
+        None => html,
+    };
+    format!("{styles}{body}")
 }
 
 /// Whether text uses any Markdown formatting worth sending as HTML.
@@ -284,22 +440,93 @@ mod tests {
         let d = reply(
             &original(),
             "Hello\n\nBye",
+            None,
             "me@example.com",
             ReplyKind::Sender,
         );
         assert_eq!(d.to, vec![original().from]);
         assert!(d.cc.is_empty());
         assert_eq!(d.subject, "Re: Plans");
-        assert!(d.body.contains("Ada wrote:\n> Hello\n>\n> Bye\n"));
+        let quote = d.quote.as_ref().unwrap();
+        assert!(quote.text.contains("Ada wrote:\n> Hello\n>\n> Bye\n"));
+        assert!(d.body.is_empty() && quote.html.is_none());
         assert_eq!(d.in_reply_to.as_deref(), Some("m2@example.org"));
         assert_eq!(d.references, ["m1@example.org", "m2@example.org"]);
     }
 
     #[test]
     fn reply_all_skips_me_and_duplicates() {
-        let d = reply(&original(), "", "ME@example.com", ReplyKind::All);
+        let d = reply(&original(), "", None, "ME@example.com", ReplyKind::All);
         let cc: Vec<_> = d.cc.iter().map(|a| a.email.as_str()).collect();
         assert_eq!(cc, ["bob@example.org"]);
+    }
+
+    #[test]
+    fn html_replies_keep_the_original_styles() {
+        let original_html = "<html><head><style>.x{color:red}</style></head>\
+                             <body class=\"b\"><p class=\"x\">Hi &amp; bye</p></body></html>";
+        let d = reply(
+            &original(),
+            "Hi & bye",
+            Some(original_html),
+            "me@example.com",
+            ReplyKind::Sender,
+        );
+        let quote = d.quote.as_ref().unwrap();
+        let html = quote.html.as_deref().unwrap();
+        assert!(html.contains("<style>.x{color:red}</style><p class=\"x\">Hi &amp; bye</p>"));
+        assert!(html.contains("<blockquote type=\"cite\""));
+        assert!(!html.contains("<body") && !html.contains("<head"));
+
+        let (text, html) = assemble("Thanks <3\nSee you", d.quote.as_ref());
+        assert!(text.starts_with("Thanks <3\nSee you\n\nOn "));
+        assert!(text.contains("> Hi & bye"));
+        let html = html.unwrap();
+        assert!(
+            html.starts_with("<div style=\"white-space:pre-wrap\">Thanks &lt;3<br>\nSee you</div>")
+        );
+        assert!(html.contains("color:red"));
+    }
+
+    #[test]
+    fn saved_drafts_split_back_into_text_and_quote() {
+        let d = reply(
+            &original(),
+            "Hi",
+            Some("<p>Hi</p>"),
+            "me@example.com",
+            ReplyKind::Sender,
+        );
+        let (text, html) = assemble("Sounds good\n\n-- \nSatya", d.quote.as_ref());
+        let (body, quote) = split_saved(&text, html.as_deref());
+        assert_eq!(body, "Sounds good\n\n-- \nSatya");
+        assert_eq!(quote, d.quote);
+        // No quote: unchanged.
+        assert_eq!(
+            split_saved("Just text", None),
+            ("Just text".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn plain_replies_stay_plain() {
+        let d = reply(
+            &original(),
+            "Hello",
+            None,
+            "me@example.com",
+            ReplyKind::Sender,
+        );
+        let (text, html) = assemble("Sure", d.quote.as_ref());
+        assert!(text.starts_with("Sure\n\nOn "));
+        assert!(html.is_none());
+        assert_eq!(
+            assemble("**Sure**", None)
+                .1
+                .as_deref()
+                .map(|h| h.contains("<strong>")),
+            Some(true)
+        );
     }
 
     #[test]
@@ -312,10 +539,11 @@ mod tests {
 
     #[test]
     fn forward_includes_headers() {
-        let d = forward(&original(), "Body");
+        let d = forward(&original(), "Body", None);
         assert_eq!(d.subject, "Fwd: Plans");
-        assert!(d.body.contains("From: Ada <ada@example.org>"));
-        assert!(d.body.ends_with("\nBody"));
+        let quote = d.quote.unwrap();
+        assert!(quote.text.contains("From: Ada <ada@example.org>"));
+        assert!(quote.text.ends_with("\nBody"));
         assert!(d.to.is_empty() && d.in_reply_to.is_none());
     }
 
