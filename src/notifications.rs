@@ -2,9 +2,11 @@
 
 //! New-mail notifications through the desktop's notification service
 //! (`org.freedesktop.Notifications`, provided by cosmic-notifications on
-//! COSMIC). Clicking one opens the message.
+//! COSMIC). Clicking one opens the message; single-message notifications
+//! also offer Mark as read and Archive without opening the app.
 
 use mail_core::models::{Account, AccountId, MessageId, MessageSummary};
+use mail_core::service::Destination;
 use notify_rust::{Hint, Notification, Timeout};
 
 use crate::app::{APP_ID, Message};
@@ -13,6 +15,8 @@ use crate::fl;
 /// More than this many new messages are summarised in one notification.
 const MAX_SEPARATE: usize = 3;
 const BODY_CHARS: usize = 120;
+const ACTION_ARCHIVE: &str = "archive";
+const ACTION_READ: &str = "read";
 
 /// Shows notifications for `messages`; each task resolves when its
 /// notification is clicked or dismissed.
@@ -47,15 +51,14 @@ fn show(
 ) -> cosmic::app::Task<Message> {
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let handle = build(&summary, &body).show()?;
-            let mut clicked = false;
-            handle.wait_for_action(|action| clicked = action == "default");
-            Ok::<_, notify_rust::error::Error>(clicked)
+            let handle = build(&summary, &body, message.is_some()).show()?;
+            let mut chosen = String::new();
+            handle.wait_for_action(|action| chosen = action.to_owned());
+            Ok::<_, notify_rust::error::Error>(chosen)
         })
         .await;
         match result {
-            Ok(Ok(true)) => Message::NotificationClicked(account, message),
-            Ok(Ok(false)) => Message::Done(Ok(())),
+            Ok(Ok(action)) => action_message(account, message, &action),
             Ok(Err(e)) => {
                 tracing::warn!("could not show notification: {e}");
                 Message::Done(Ok(()))
@@ -68,7 +71,18 @@ fn show(
     })
 }
 
-fn build(summary: &str, body: &str) -> Notification {
+/// Maps the action the user picked on a notification to an app message.
+fn action_message(account: AccountId, message: Option<MessageId>, action: &str) -> Message {
+    tracing::debug!(account, ?message, action, "notification action");
+    match (action, message) {
+        ("default", _) => Message::NotificationClicked(account, message),
+        (ACTION_ARCHIVE, Some(id)) => Message::Move(id, Destination::Archive),
+        (ACTION_READ, Some(id)) => Message::SetUnread(id, false),
+        _ => Message::Done(Ok(())),
+    }
+}
+
+fn build(summary: &str, body: &str, single: bool) -> Notification {
     let mut n = Notification::new();
     n.appname(&fl!("app-title"))
         .icon(APP_ID)
@@ -78,6 +92,10 @@ fn build(summary: &str, body: &str) -> Notification {
         .hint(Hint::Category("email.arrived".into()))
         .hint(Hint::DesktopEntry(APP_ID.into()))
         .timeout(Timeout::Default);
+    if single {
+        n.action(ACTION_READ, &fl!("mark-read"))
+            .action(ACTION_ARCHIVE, &fl!("archive"));
+    }
     n
 }
 
@@ -90,7 +108,8 @@ pub fn test() -> Result<(), notify_rust::error::Error> {
     );
     let handle = build(
         "Ada Lovelace",
-        "Test notification from COSMIC Mail\nClick to check actions work.",
+        "Test notification from COSMIC Mail\nClick or pick an action to check they work.",
+        true,
     )
     .show()?;
     println!("shown (id {}); waiting for click or dismiss…", handle.id());
@@ -103,4 +122,34 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actions_map_to_messages() {
+        assert!(matches!(
+            action_message(1, Some(7), "default"),
+            Message::NotificationClicked(1, Some(7))
+        ));
+        assert!(matches!(
+            action_message(1, Some(7), ACTION_ARCHIVE),
+            Message::Move(7, Destination::Archive)
+        ));
+        assert!(matches!(
+            action_message(1, Some(7), ACTION_READ),
+            Message::SetUnread(7, false)
+        ));
+        // Dismissed, or an action without a message: nothing to do.
+        assert!(matches!(
+            action_message(1, Some(7), "__closed"),
+            Message::Done(Ok(()))
+        ));
+        assert!(matches!(
+            action_message(1, None, ACTION_READ),
+            Message::Done(Ok(()))
+        ));
+    }
 }
