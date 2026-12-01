@@ -719,49 +719,92 @@ impl Db {
     /// each. Words match sender, recipients, subject or preview; `from:`,
     /// `to:` and `subject:` narrow a word to one field.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MessageSummary>> {
-        let mut conditions = Vec::new();
-        let mut args: Vec<String> = Vec::new();
-        for word in query.split_whitespace() {
-            let plain = !matches!(word.split_once(':'), Some(("from" | "to" | "subject", _)));
-            let (columns, term): (&[&str], &str) = match word.split_once(':') {
-                Some(("from", t)) => (&["m.from_addr"], t),
-                Some(("to", t)) => (&["m.to_addr", "m.cc_addr"], t),
-                Some(("subject", t)) => (&["m.subject"], t),
-                _ => (
-                    &[
-                        "m.subject",
-                        "m.from_addr",
-                        "m.to_addr",
-                        "m.cc_addr",
-                        "m.preview",
-                    ],
-                    word,
-                ),
-            };
-            if term.is_empty() {
-                continue;
-            }
-            args.push(format!(
+        let q = crate::search::Query::parse(query);
+        let mut conditions: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let arg = |args: &mut Vec<rusqlite::types::Value>, v: rusqlite::types::Value| {
+            args.push(v);
+            args.len()
+        };
+        let like = |t: &str| {
+            rusqlite::types::Value::Text(format!(
                 "%{}%",
-                term.replace('\\', "\\\\")
+                t.replace('\\', "\\\\")
                     .replace('%', "\\%")
                     .replace('_', "\\_")
+            ))
+        };
+        // A term in any of `columns`; plain words also match message
+        // text, as a word prefix.
+        let matches =
+            |args: &mut Vec<rusqlite::types::Value>, columns: &[&str], term: &str, text: bool| {
+                let n = arg(args, like(term));
+                let mut any: Vec<String> = columns
+                    .iter()
+                    .map(|c| format!("{c} LIKE ?{n} ESCAPE '\\'"))
+                    .collect();
+                if text {
+                    let n = arg(
+                        args,
+                        rusqlite::types::Value::Text(format!("\"{}\"*", term.replace('"', "\"\""))),
+                    );
+                    any.push(format!(
+                        "m.id IN (SELECT rowid FROM message_text WHERE message_text MATCH ?{n})"
+                    ));
+                }
+                format!("({})", any.join(" OR "))
+            };
+        const ANYWHERE: &[&str] = &[
+            "m.subject",
+            "m.from_addr",
+            "m.to_addr",
+            "m.cc_addr",
+            "m.preview",
+        ];
+        for w in &q.words {
+            conditions.push(matches(&mut args, ANYWHERE, w, true));
+        }
+        for w in &q.without {
+            let c = matches(&mut args, ANYWHERE, w, true);
+            conditions.push(format!("NOT {c}"));
+        }
+        for v in &q.from {
+            conditions.push(matches(&mut args, &["m.from_addr"], v, false));
+        }
+        for v in &q.to {
+            conditions.push(matches(&mut args, &["m.to_addr", "m.cc_addr"], v, false));
+        }
+        for v in &q.cc {
+            conditions.push(matches(&mut args, &["m.cc_addr"], v, false));
+        }
+        for v in &q.subject {
+            conditions.push(matches(&mut args, &["m.subject"], v, false));
+        }
+        if q.has_attachment {
+            conditions.push("m.has_attachments".into());
+        }
+        match q.unread {
+            Some(true) => conditions.push("m.unread".into()),
+            Some(false) => conditions.push("NOT m.unread".into()),
+            None => {}
+        }
+        if q.starred {
+            conditions.push("m.flagged".into());
+        }
+        if let Some(ts) = q.before_ts() {
+            let n = arg(&mut args, ts.into());
+            conditions.push(format!("m.date < ?{n}"));
+        }
+        if let Some(ts) = q.after_ts() {
+            let n = arg(&mut args, ts.into());
+            conditions.push(format!("m.date >= ?{n}"));
+        }
+        if let Some(folder) = &q.folder {
+            // A role (`in:sent`) or a folder name or path (`in:jira`).
+            let n = arg(&mut args, folder.clone().into());
+            conditions.push(format!(
+                "(f.role = ?{n} OR lower(f.name) = ?{n} OR lower(f.path) = ?{n})"
             ));
-            let n = args.len();
-            let any: Vec<String> = columns
-                .iter()
-                .map(|c| format!("{c} LIKE ?{n} ESCAPE '\\'"))
-                .collect();
-            let mut any = any;
-            if plain {
-                // Plain words also match message text, as a word prefix.
-                args.push(format!("\"{}\"*", term.replace('"', "\"\"")));
-                any.push(format!(
-                    "m.id IN (SELECT rowid FROM message_text WHERE message_text MATCH ?{})",
-                    args.len()
-                ));
-            }
-            conditions.push(format!("({})", any.join(" OR ")));
         }
         if conditions.is_empty() {
             return Ok(vec![]);
@@ -1503,6 +1546,57 @@ mod tests {
             .map(|m| m.uid)
             .collect();
         assert!(left.is_empty(), "index follows deletions");
+    }
+
+    #[test]
+    fn search_operators() {
+        let (mut db, account, inbox) = setup();
+        let projects = db
+            .folders(account.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == "Projects")
+            .unwrap()
+            .id;
+        let mut old = msg(1, 24 * 400, false);
+        old.subject = "Quarterly report".into();
+        old.has_attachments = true;
+        let mut starred = msg(2, 2, true);
+        starred.flagged = true;
+        starred.from = Address {
+            name: Some("Bob Builder".into()),
+            email: "bob@example.org".into(),
+        };
+        starred.to = vec![Address {
+            name: None,
+            email: "team@example.org".into(),
+        }];
+        db.insert_messages(inbox, &[old, starred]).unwrap();
+        db.insert_messages(projects, &[msg(3, 1, false)]).unwrap();
+        let uids = |q: &str| -> Vec<u32> {
+            let mut u: Vec<u32> = db
+                .search(q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.uid)
+                .collect();
+            u.sort_unstable();
+            u
+        };
+        assert_eq!(uids("from:bob"), [2]);
+        assert_eq!(uids(r#"from:"Bob Builder""#), [2]);
+        assert_eq!(uids("to:team"), [2]);
+        assert_eq!(uids("subject:quarterly has:attachment"), [1]);
+        assert_eq!(uids("is:unread"), [2]);
+        assert_eq!(uids("is:read"), [1, 3]);
+        assert_eq!(uids("is:read message"), [3]);
+        assert_eq!(uids("is:starred"), [2]);
+        assert_eq!(uids("in:projects"), [3]);
+        assert_eq!(uids("in:inbox -quarterly"), [2]);
+        let year_ago = (Utc::now() - chrono::Duration::days(365)).format("%Y-%m-%d");
+        assert_eq!(uids(&format!("before:{year_ago}")), [1]);
+        assert_eq!(uids(&format!("after:{year_ago}")), [2, 3]);
+        assert!(uids("").is_empty());
     }
 
     #[test]

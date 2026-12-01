@@ -659,6 +659,16 @@ impl cosmic::Application for App {
                     format!("{} / {}", fl!("next"), fl!("previous")),
                 ),
                 ("/, Ctrl+F", fl!("search-placeholder")),
+                ("from:  to:  cc:  subject:", fl!("search-help-fields")),
+                (
+                    "has:attachment  is:unread  is:starred",
+                    fl!("search-help-state"),
+                ),
+                (
+                    "before:2024-05-01  after:  in:folder",
+                    fl!("search-help-when"),
+                ),
+                ("-word  \"exact phrase\"", fl!("search-help-words")),
                 ("F5", fl!("refresh")),
                 ("Ctrl+A, Ctrl/Shift+click", fl!("select-all")),
                 ("Ctrl+Enter", fl!("send")),

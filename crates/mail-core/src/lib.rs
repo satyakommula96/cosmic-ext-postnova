@@ -15,6 +15,7 @@ pub mod imap;
 pub mod models;
 pub mod oauth;
 pub mod parse;
+pub mod search;
 pub mod secrets;
 pub mod service;
 pub mod smtp;

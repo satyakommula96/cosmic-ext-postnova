@@ -149,15 +149,22 @@ impl MailService {
     pub async fn server_search(&self, query: &str) -> Result<usize> {
         const PER_FOLDER: usize = 25;
         let mut added = 0;
+        // `in:` picks the folder; otherwise Inbox, Sent and Archive.
+        let wanted = crate::search::Query::parse(query).folder;
         for account in self.accounts()? {
             let folders: Vec<Folder> = self
                 .folders(account.id)?
                 .into_iter()
-                .filter(|f| {
-                    matches!(
+                .filter(|f| match &wanted {
+                    Some(name) => {
+                        f.role.is_some_and(|r| r.as_str() == name)
+                            || f.name.to_lowercase() == *name
+                            || f.path.to_lowercase() == *name
+                    }
+                    None => matches!(
                         f.role,
                         Some(FolderRole::Inbox | FolderRole::Sent | FolderRole::Archive)
-                    )
+                    ),
                 })
                 .collect();
             let mut session = match self.session(&account).await {

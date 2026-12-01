@@ -481,21 +481,12 @@ pub async fn search_and_cache(
     limit: usize,
 ) -> Result<usize> {
     let gmail = is_gmail(db, folder);
-    let words: Vec<String> = query
-        .split_whitespace()
-        .filter(|w| !w.contains(':'))
-        .map(|w| w.replace(['"', '\\'], ""))
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.is_empty() {
+    // Words and operators (see `search`); nothing is asked when the query
+    // would not narrow the folder down.
+    let Some(criteria) = crate::search::Query::parse(query).imap_criteria(gmail) else {
         return Ok(0);
-    }
-    let criteria = words
-        .iter()
-        .map(|w| format!("TEXT \"{w}\""))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let charset = if query.is_ascii() {
+    };
+    let charset = if criteria.is_ascii() {
         ""
     } else {
         "CHARSET UTF-8 "
