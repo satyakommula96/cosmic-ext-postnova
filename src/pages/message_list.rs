@@ -14,19 +14,23 @@ use crate::fl;
 const AVATAR: f32 = 36.0;
 /// How the list is drawn.
 #[derive(Debug, Clone, Copy)]
-pub struct ListStyle {
+pub struct ListStyle<'a> {
     /// One line per message, full width.
     pub compact: bool,
     /// Width of the list column, to fit text on one line.
     pub width: f32,
     /// Selection mode: checkboxes instead of avatars; clicks pick.
     pub selecting: bool,
+    /// The open folder's path; its Gmail label is not shown on cards.
+    pub folder_label: Option<&'a str>,
 }
 
 /// Approximate width of one character of body and caption text, used to
 /// cut the subject and preview to a single line.
 const BODY_CHAR_PX: f32 = 7.4;
 const CAPTION_CHAR_PX: f32 = 6.2;
+/// Gmail labels shown on a card; more would crowd out the preview.
+const MAX_LABELS: usize = 2;
 
 pub fn view<'a>(
     messages: &'a [MessageSummary],
@@ -35,12 +39,13 @@ pub fn view<'a>(
     accounts: &'a [Account],
     show_account: bool,
     searching: bool,
-    style: ListStyle,
+    style: ListStyle<'a>,
 ) -> Element<'a, Message> {
     let ListStyle {
         compact,
         width,
         selecting,
+        folder_label,
     } = style;
     let spacing = cosmic::theme::spacing();
 
@@ -61,10 +66,17 @@ pub fn view<'a>(
             .map(Account::title);
         let highlighted = selected == Some(m.id) || picked.contains(&m.id);
         let check = selecting.then(|| picked.contains(&m.id));
+        let labels: Vec<&str> = m
+            .labels
+            .iter()
+            .map(String::as_str)
+            .filter(|l| Some(*l) != folder_label)
+            .take(MAX_LABELS)
+            .collect();
         if compact {
-            compact_row(m, highlighted, account, check)
+            compact_row(m, highlighted, account, check, labels)
         } else {
-            card(m, highlighted, account, width, check)
+            card(m, highlighted, account, width, check, labels)
         }
     });
 
@@ -83,6 +95,7 @@ fn card<'a>(
     account: Option<&'a str>,
     width: f32,
     check: Option<bool>,
+    labels: Vec<&str>,
 ) -> Element<'a, Message> {
     // Text room beside the avatar, minus card and list padding.
     let room = (width - AVATAR - 64.0).max(80.0);
@@ -135,6 +148,9 @@ fn card<'a>(
     if let Some(chip) = code_chip(m) {
         bottom = bottom.push(chip);
     }
+    for label in labels {
+        bottom = bottom.push(label_chip(label));
+    }
     bottom = bottom.push(
         widget::text::caption(truncate(&m.preview, preview_chars))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
@@ -174,6 +190,7 @@ fn compact_row<'a>(
     selected: bool,
     account: Option<&'a str>,
     check: Option<bool>,
+    labels: Vec<&str>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let strong = |t: String| {
@@ -208,6 +225,9 @@ fn compact_row<'a>(
         .push(widget::container(strong(subject)).width(Length::FillPortion(2)));
     if let Some(chip) = code_chip(m) {
         row = row.push(chip);
+    }
+    for label in labels {
+        row = row.push(label_chip(label));
     }
     row = row.push(
         widget::container(widget::text::caption(truncate(&m.preview, 90)))
@@ -324,6 +344,43 @@ fn card_style(selected: bool, card: bool) -> cosmic::theme::Button {
         pressed: Box::new(move |_, t| style(true, t)),
     }
 }
+
+/// A Gmail label as a small tinted pill, coloured by its name.
+fn label_chip<'a>(label: &str) -> Element<'a, Message> {
+    let hue = label
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let [r, g, b] = LABEL_COLORS[hue as usize % LABEL_COLORS.len()];
+    let color = Color::from_rgb8(r, g, b);
+    // Nested labels ("Clients/Acme") show their last part.
+    let name = label.rsplit('/').next().unwrap_or(label);
+    widget::container(
+        widget::text::caption(truncate(name, 16))
+            .class(cosmic::theme::Text::Color(color))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+    )
+    .padding([0, 6])
+    .class(cosmic::theme::Container::custom(move |_| {
+        cosmic::iced::widget::container::Style {
+            background: Some(Color { a: 0.14, ..color }.into()),
+            border: cosmic::iced::Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
+const LABEL_COLORS: [[u8; 3]; 6] = [
+    [0x1a, 0x73, 0xe8],
+    [0x18, 0x80, 0x38],
+    [0xc5, 0x22, 0x1f],
+    [0x8e, 0x24, 0xaa],
+    [0xe3, 0x74, 0x00],
+    [0x00, 0x7b, 0x83],
+];
 
 /// Replied and attachment icons, when either applies.
 fn markers<'a>(m: &MessageSummary) -> Option<Element<'a, Message>> {

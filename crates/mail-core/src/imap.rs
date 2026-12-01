@@ -25,6 +25,35 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIAL_WINDOW: u32 = 300;
 /// Only the headers the cache uses; full Gmail headers are 5-10 KB each.
 const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
+/// [`HEADER_QUERY`] plus Gmail's labels.
+const GMAIL_HEADER_QUERY: &str = "(UID FLAGS X-GM-LABELS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
+
+/// Whether the folder's account is on Gmail, which has labels.
+fn is_gmail(db: &std::sync::Mutex<Db>, folder: &Folder) -> bool {
+    db.lock()
+        .unwrap()
+        .account(folder.account_id)
+        .is_ok_and(|a| {
+            let host = a.config.imap.host.to_ascii_lowercase();
+            host.ends_with("gmail.com") || host.ends_with("googlemail.com")
+        })
+}
+
+fn header_query(gmail: bool) -> &'static str {
+    if gmail {
+        GMAIL_HEADER_QUERY
+    } else {
+        HEADER_QUERY
+    }
+}
+
+fn flags_query(gmail: bool) -> &'static str {
+    if gmail {
+        "(UID FLAGS X-GM-LABELS)"
+    } else {
+        "(UID FLAGS)"
+    }
+}
 /// Bodies larger than this are not downloaded ahead of time.
 const PREFETCH_MAX_BYTES: u32 = 512 * 1024;
 
@@ -280,6 +309,7 @@ pub async fn sync_folder(
     folder: &Folder,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
+    let gmail = is_gmail(db, folder);
     let mailbox = session.examine(&folder.path).await?;
     drain(session);
     if let Some(v) = mailbox.uid_validity {
@@ -304,13 +334,13 @@ pub async fn sync_folder(
             .min()
             .unwrap_or(max);
         let fetches: Vec<_> = session
-            .uid_fetch(format!("{lowest}:{max}"), "(UID FLAGS)")
+            .uid_fetch(format!("{lowest}:{max}"), flags_query(gmail))
             .await?
             .try_collect()
             .await?;
         let flags: Vec<(u32, Flags)> = fetches
             .iter()
-            .filter_map(|f| Some((f.uid?, flag_state(f.flags()))))
+            .filter_map(|f| Some((f.uid?, flag_state(f))))
             .collect();
         let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
         // Messages inside our window that the cache lacks (e.g. a failed
@@ -337,7 +367,7 @@ pub async fn sync_folder(
                 "refetching missing headers"
             );
             let fetches: Vec<_> = session
-                .uid_fetch(uid_set(&missing), HEADER_QUERY)
+                .uid_fetch(uid_set(&missing), header_query(gmail))
                 .await?
                 .try_collect()
                 .await?;
@@ -350,7 +380,7 @@ pub async fn sync_folder(
     let fetches: Vec<_> = match known_max {
         Some(max) => {
             session
-                .uid_fetch(format!("{}:*", max + 1), HEADER_QUERY)
+                .uid_fetch(format!("{}:*", max + 1), header_query(gmail))
                 .await?
                 .try_collect()
                 .await?
@@ -358,7 +388,7 @@ pub async fn sync_folder(
         None => {
             let start = mailbox.exists.saturating_sub(INITIAL_WINDOW - 1).max(1);
             session
-                .fetch(format!("{start}:*"), HEADER_QUERY)
+                .fetch(format!("{start}:*"), header_query(gmail))
                 .await?
                 .try_collect()
                 .await?
@@ -416,11 +446,12 @@ pub async fn sync_flags_since(
     let Some((lowest, max)) = window else {
         return Ok(0);
     };
+    let gmail = is_gmail(db, folder);
     session.examine(&folder.path).await?;
     let fetches: Vec<_> = session
         .uid_fetch(
             format!("{lowest}:{max}"),
-            format!("(UID FLAGS) (CHANGEDSINCE {since})"),
+            format!("{} (CHANGEDSINCE {since})", flags_query(gmail)),
         )
         .await?
         .try_collect()
@@ -428,7 +459,7 @@ pub async fn sync_flags_since(
     drain(session);
     let flags: Vec<(u32, Flags)> = fetches
         .iter()
-        .filter_map(|f| Some((f.uid?, flag_state(f.flags()))))
+        .filter_map(|f| Some((f.uid?, flag_state(f))))
         .collect();
     db.lock().unwrap().update_flags(folder.id, &flags)?;
     tracing::debug!(
@@ -449,6 +480,7 @@ pub async fn search_and_cache(
     query: &str,
     limit: usize,
 ) -> Result<usize> {
+    let gmail = is_gmail(db, folder);
     let words: Vec<String> = query
         .split_whitespace()
         .filter(|w| !w.contains(':'))
@@ -479,7 +511,7 @@ pub async fn search_and_cache(
         return Ok(0);
     }
     let fetches: Vec<_> = session
-        .uid_fetch(uid_set(&missing), HEADER_QUERY)
+        .uid_fetch(uid_set(&missing), header_query(gmail))
         .await?
         .try_collect()
         .await?;
@@ -624,7 +656,7 @@ pub async fn delete_by_message_id(
 
 fn header_from_fetch(f: &async_imap::types::Fetch) -> Option<NewMessage> {
     let uid = f.uid?;
-    let flags = flag_state(f.flags());
+    let flags = flag_state(f);
     let date = f.internal_date().map(|d| d.with_timezone(&Utc));
     let mut message = parse::headers(
         uid,
@@ -634,6 +666,7 @@ fn header_from_fetch(f: &async_imap::types::Fetch) -> Option<NewMessage> {
         flags.flagged,
     );
     message.answered = flags.answered;
+    message.labels = flags.labels.unwrap_or_default();
     Some(message)
 }
 
@@ -729,12 +762,13 @@ pub async fn create_folder(session: &mut Session, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
+fn flag_state(fetch: &async_imap::types::Fetch) -> Flags {
     let mut state = Flags {
         unread: true,
+        labels: fetch.gmail_labels().map(|labels| user_labels(labels)),
         ..Flags::default()
     };
-    for f in flags {
+    for f in fetch.flags() {
         match f {
             Flag::Seen => state.unread = false,
             Flag::Flagged => state.flagged = true,
@@ -743,6 +777,16 @@ fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
         }
     }
     state
+}
+
+/// Gmail labels worth showing: system ones (`\\Inbox`, `\\Important`, …)
+/// are left out, the rest decoded from modified UTF-7.
+fn user_labels(labels: &[std::borrow::Cow<'_, str>]) -> Vec<String> {
+    labels
+        .iter()
+        .filter(|l| !l.starts_with('\\') && !l.is_empty())
+        .map(|l| decode_utf7(l))
+        .collect()
 }
 
 /// The library queues untagged responses on a bounded channel; empty it so a

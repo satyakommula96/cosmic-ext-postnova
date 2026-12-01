@@ -123,6 +123,8 @@ pub struct MessageSummary {
     /// Replied to (`\Answered`).
     pub answered: bool,
     pub has_attachments: bool,
+    /// Gmail labels (user labels only).
+    pub labels: Vec<String>,
     /// Messages in this message's conversation (1 when not threaded).
     pub thread_count: u32,
 }

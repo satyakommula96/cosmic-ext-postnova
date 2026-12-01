@@ -97,6 +97,7 @@ pub fn headers(
         flagged,
         answered: false,
         has_attachments,
+        labels: Vec::new(),
     }
 }
 

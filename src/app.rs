@@ -878,6 +878,16 @@ impl cosmic::Application for App {
                 .padding(spacing.space_xs),
             );
         }
+        // The open folder's own Gmail label is not repeated on every card.
+        let folder_label = match self.active {
+            Mailbox::Folder(id) => self
+                .folders
+                .values()
+                .flatten()
+                .find(|f| f.id == id)
+                .map(|f| f.path.as_str()),
+            _ => None,
+        };
         let list = list.push(message_list::view(
             &self.messages,
             self.selected,
@@ -889,6 +899,7 @@ impl cosmic::Application for App {
                 compact: self.settings.compact_list,
                 width: self.settings.list_width,
                 selecting: self.selecting,
+                folder_label,
             },
         ));
         // While searching: look on the server for mail not downloaded yet.

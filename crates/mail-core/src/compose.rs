@@ -274,6 +274,7 @@ mod tests {
             thread_key: Some("m1@example.org".into()),
             answered: false,
             has_attachments: false,
+            labels: vec![],
             thread_count: 2,
         }
     }

@@ -98,6 +98,11 @@ ALTER TABLE messages ADD COLUMN answered INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
 UPDATE folders SET modseq = NULL;
 "#,
+    r#"
+-- Gmail labels (JSON list) shown as chips; read again on the next sync.
+ALTER TABLE messages ADD COLUMN labels TEXT NOT NULL DEFAULT '[]';
+UPDATE folders SET modseq = NULL;
+"#,
 ];
 
 /// Colours offered for accounts; new ones take the next in turn.
@@ -131,14 +136,18 @@ pub struct NewMessage {
     /// Likely has attachments (a `multipart/mixed` message); corrected
     /// when the body is downloaded.
     pub has_attachments: bool,
+    /// Gmail labels (user labels only).
+    pub labels: Vec<String>,
 }
 
 /// A message's IMAP flags as the cache keeps them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Flags {
     pub unread: bool,
     pub flagged: bool,
     pub answered: bool,
+    /// Gmail labels; `None` on other servers (left unchanged).
+    pub labels: Option<Vec<String>>,
 }
 
 /// A folder's server state, as reported by STATUS.
@@ -525,8 +534,8 @@ impl Db {
                 .optional()?;
             if let Some(id) = existing {
                 tx.execute(
-                    "UPDATE messages SET unread = ?2, flagged = ?3, answered = ?4 WHERE id = ?1",
-                    params![id, m.unread, m.flagged, m.answered],
+                    "UPDATE messages SET unread = ?2, flagged = ?3, answered = ?4, labels = ?5 WHERE id = ?1",
+                    params![id, m.unread, m.flagged, m.answered, to_json(&m.labels)],
                 )?;
                 continue;
             }
@@ -534,8 +543,8 @@ impl Db {
             tx.execute(
                 "INSERT INTO messages
                    (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged, thread_key,
-                    answered, has_attachments)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    answered, has_attachments, labels)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     folder_id,
                     m.uid,
@@ -550,6 +559,7 @@ impl Db {
                     thread_key,
                     m.answered,
                     m.has_attachments,
+                    to_json(&m.labels),
                 ],
             )?;
             let row = tx.last_insert_rowid();
@@ -575,11 +585,15 @@ impl Db {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "UPDATE messages SET unread = ?3, flagged = ?4, answered = ?5
+                "UPDATE messages SET unread = ?3, flagged = ?4, answered = ?5,
+                        labels = COALESCE(?6, labels)
                  WHERE folder_id = ?1 AND uid = ?2",
             )?;
             for (uid, f) in flags {
-                stmt.execute(params![folder_id, uid, f.unread, f.flagged, f.answered])?;
+                let labels = f.labels.as_ref().map(to_json);
+                stmt.execute(params![
+                    folder_id, uid, f.unread, f.flagged, f.answered, labels
+                ])?;
             }
         }
         tx.commit()?;
@@ -1038,7 +1052,7 @@ fn resolve_thread(
 const SUMMARY_COLUMNS: &str =
     "m.id, f.account_id, m.folder_id, m.uid, m.from_addr, m.to_addr, m.cc_addr,
      m.subject, m.preview, m.date, m.unread, m.flagged, m.message_id, m.thread_key,
-     m.answered, m.has_attachments";
+     m.answered, m.has_attachments, m.labels";
 
 /// Reads [`SUMMARY_COLUMNS`] followed by thread size and "any unread".
 fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
@@ -1058,13 +1072,14 @@ fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         subject: r.get(7)?,
         preview: r.get(8)?,
         date: Utc.timestamp_opt(date, 0).single().unwrap_or_default(),
-        unread: r.get::<_, bool>(10)? || r.get::<_, bool>(17)?,
+        unread: r.get::<_, bool>(10)? || r.get::<_, bool>(18)?,
         flagged: r.get(11)?,
         message_id: r.get(12)?,
         thread_key: r.get(13)?,
         answered: r.get(14)?,
         has_attachments: r.get(15)?,
-        thread_count: r.get(16)?,
+        labels: serde_json::from_str(&json(16)?).unwrap_or_default(),
+        thread_count: r.get(17)?,
     })
 }
 
@@ -1108,6 +1123,7 @@ mod tests {
             flagged: false,
             answered: false,
             has_attachments: false,
+            labels: vec![],
         }
     }
 
@@ -1218,6 +1234,7 @@ mod tests {
                     unread: false,
                     flagged: true,
                     answered: true,
+                    labels: Some(vec!["Work".into()]),
                 },
             )],
         )
@@ -1228,6 +1245,7 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!(!left[0].unread && left[0].flagged);
         assert!(left[0].answered);
+        assert_eq!(left[0].labels, ["Work"]);
     }
 
     #[test]
