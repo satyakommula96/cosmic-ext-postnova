@@ -688,7 +688,7 @@ impl cosmic::Application for App {
                         .push(self.accounts.iter().fold(
                             widget::settings::section().title(fl!("accounts")),
                             |section, account| {
-                                section.add(widget::settings::item(
+                                section.add(widget::settings::flex_item(
                                     format!("{} — {}", account.title(), account.config.email),
                                     widget::button::standard(fl!("edit"))
                                         .on_press(Message::EditAccount(account.id)),
@@ -758,7 +758,7 @@ impl cosmic::Application for App {
                             let trusted = self.settings.trusted_image_senders.len()
                                 + self.settings.trusted_image_domains.len();
                             widget::settings::section().title(fl!("remote-images")).add(
-                                widget::settings::item(
+                                widget::settings::flex_item(
                                     fl!("trusted-senders", count = trusted),
                                     widget::button::standard(fl!("forget-all")).on_press_maybe(
                                         (trusted > 0).then_some(Message::ForgetTrustedImages),
