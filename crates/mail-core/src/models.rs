@@ -129,6 +129,58 @@ pub struct MessageBody {
     /// Images referenced from the HTML as `cid:` (content id, MIME type, bytes).
     #[serde(default)]
     pub inline_images: Vec<(String, String, Vec<u8>)>,
+    /// How to unsubscribe, from the List-Unsubscribe headers.
+    #[serde(default)]
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// A mailing list's unsubscribe method, safest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unsubscribe {
+    /// RFC 8058: one POST, no page to open.
+    OneClick(String),
+    /// Send a message to this address.
+    Mail(String),
+    /// Only a web page.
+    Web(String),
+}
+
+impl Unsubscribe {
+    /// Reads `List-Unsubscribe` (`<mailto:…>, <https://…>`) and
+    /// `List-Unsubscribe-Post`.
+    pub fn from_headers(list: &str, post: Option<&str>) -> Option<Self> {
+        let links: Vec<&str> = list
+            .split(',')
+            .filter_map(|p| {
+                let p = p.trim();
+                p.strip_prefix('<')
+                    .and_then(|p| p.strip_suffix('>'))
+                    .or(Some(p).filter(|p| !p.is_empty()))
+            })
+            .map(str::trim)
+            .collect();
+        let web = links
+            .iter()
+            .find(|l| l.to_ascii_lowercase().starts_with("https://"));
+        let mail = links
+            .iter()
+            .find(|l| l.to_ascii_lowercase().starts_with("mailto:"));
+        let one_click = post.is_some_and(|p| {
+            p.to_ascii_lowercase()
+                .replace(' ', "")
+                .contains("list-unsubscribe=one-click")
+        });
+        match (web, mail) {
+            (Some(url), _) if one_click => Some(Self::OneClick((*url).to_owned())),
+            (_, Some(to)) => Some(Self::Mail(
+                to[7..].split('?').next().unwrap_or("").trim().to_owned(),
+            ))
+            .filter(|u| matches!(u, Self::Mail(a) if a.contains('@'))),
+            (Some(url), None) => Some(Self::Web((*url).to_owned())),
+            _ => None,
+        }
+        .or_else(|| web.map(|u| Self::Web((*u).to_owned())))
+    }
 }
 
 /// A message to send.
@@ -199,5 +251,32 @@ pub fn guess_mime(name: &str) -> &'static str {
         "mp3" => "audio/mpeg",
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unsubscribe;
+
+    #[test]
+    fn unsubscribe_prefers_one_click_then_mail_then_web() {
+        let list = "<mailto:leave@list.example?subject=unsub>, <https://list.example/u/123>";
+        assert_eq!(
+            Unsubscribe::from_headers(list, Some("List-Unsubscribe=One-Click")),
+            Some(Unsubscribe::OneClick("https://list.example/u/123".into()))
+        );
+        assert_eq!(
+            Unsubscribe::from_headers(list, None),
+            Some(Unsubscribe::Mail("leave@list.example".into()))
+        );
+        assert_eq!(
+            Unsubscribe::from_headers("<https://list.example/u/1>", None),
+            Some(Unsubscribe::Web("https://list.example/u/1".into()))
+        );
+        assert_eq!(
+            Unsubscribe::from_headers("<http://insecure.example/u>", None),
+            None,
+            "plain http is ignored"
+        );
     }
 }

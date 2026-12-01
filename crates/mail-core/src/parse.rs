@@ -98,6 +98,7 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             html: None,
             attachments: vec![],
             inline_images: vec![],
+            unsubscribe: None,
         };
     };
     let attachments = m
@@ -143,6 +144,9 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             .flatten(),
         attachments,
         inline_images,
+        unsubscribe: m.header_raw("List-Unsubscribe").and_then(|list| {
+            crate::models::Unsubscribe::from_headers(list, m.header_raw("List-Unsubscribe-Post"))
+        }),
     }
 }
 

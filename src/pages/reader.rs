@@ -263,7 +263,9 @@ fn message_panel<'a>(
 
     let mut column = widget::column::with_capacity(4).spacing(spacing.space_xs);
     if open {
-        let top = sender_header(m, &date, html);
+        let can_unsubscribe =
+            matches!(body, Some(BodyState::Loaded(b, ..)) if b.unsubscribe.is_some());
+        let top = sender_header(m, &date, html, can_unsubscribe);
         let top: Element<'a, Message> = if latest {
             top
         } else {
@@ -311,7 +313,12 @@ fn message_panel<'a>(
 
 /// Avatar, sender, address and a short "to me, Ada and 3 others" line that
 /// expands into the full To and Cc lists.
-fn sender_header<'a>(m: &'a MessageSummary, date: &str, ctx: Html<'a>) -> Element<'a, Message> {
+fn sender_header<'a>(
+    m: &'a MessageSummary,
+    date: &str,
+    ctx: Html<'a>,
+    can_unsubscribe: bool,
+) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let is_me = |a: &Address| ctx.me.iter().any(|me| me.eq_ignore_ascii_case(&a.email));
     let name = |a: &Address| {
@@ -322,11 +329,15 @@ fn sender_header<'a>(m: &'a MessageSummary, date: &str, ctx: Html<'a>) -> Elemen
         }
     };
 
-    let top = widget::row::with_capacity(2)
+    let mut top = widget::row::with_capacity(3)
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
-        .push(widget::text::heading(m.from.display()).width(Length::Fill))
-        .push(widget::text::caption(date.to_owned()));
+        .push(widget::text::heading(m.from.display()).width(Length::Fill));
+    if can_unsubscribe {
+        top = top
+            .push(widget::button::text(fl!("unsubscribe")).on_press(Message::AskUnsubscribe(m.id)));
+    }
+    let top = top.push(widget::text::caption(date.to_owned()));
 
     let everyone: Vec<&Address> = m.to.iter().chain(&m.cc).collect();
     let open = ctx.recipients_open.contains(&m.id);

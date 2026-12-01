@@ -947,6 +947,54 @@ impl MailService {
         Ok((account, folder, message.uid))
     }
 
+    /// Unsubscribes using the message's List-Unsubscribe method. Web-only
+    /// links are returned for the caller to open in a browser.
+    pub async fn unsubscribe(&self, id: MessageId) -> Result<Option<String>> {
+        let body = self
+            .cached_body(id)?
+            .ok_or(Error::NotFound("downloaded message"))?;
+        match body
+            .unsubscribe
+            .ok_or(Error::NotFound("unsubscribe link"))?
+        {
+            crate::models::Unsubscribe::OneClick(url) => {
+                let http = crate::http::client()
+                    .ok_or_else(|| Error::Tls("could not set up HTTPS".into()))?;
+                let response = http
+                    .post(&url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body("List-Unsubscribe=One-Click")
+                    .send()
+                    .await
+                    .map_err(|e| Error::Message(format!("unsubscribe request failed: {e}")))?;
+                if !response.status().is_success() {
+                    return Err(Error::Message(format!(
+                        "unsubscribe was refused ({})",
+                        response.status()
+                    )));
+                }
+                tracing::info!("unsubscribed with one click");
+                Ok(None)
+            }
+            crate::models::Unsubscribe::Mail(to) => {
+                let account = self.db.lock().unwrap().message(id)?.account_id;
+                let out = Outgoing {
+                    to: vec![Address {
+                        name: None,
+                        email: to,
+                    }],
+                    subject: "unsubscribe".into(),
+                    text: "unsubscribe".into(),
+                    ..Default::default()
+                };
+                self.send(account, out).await?;
+                tracing::info!("unsubscribed by email");
+                Ok(None)
+            }
+            crate::models::Unsubscribe::Web(url) => Ok(Some(url)),
+        }
+    }
+
     /// Saves a draft to the account's Drafts folder, replacing the previous
     /// save with the same `draft_id`.
     pub async fn save_draft(

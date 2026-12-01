@@ -236,6 +236,9 @@ pub enum Message {
     ToggleSimpleView(MessageId),
     ToggleActualSize(MessageId),
     ToggleQuoted(MessageId),
+    AskUnsubscribe(MessageId),
+    Unsubscribe(MessageId),
+    Unsubscribed(Result<Option<String>, String>),
     Undo(u64),
     CommitPending(u64),
     /// A click in the message list (Ctrl/Shift pick several).
@@ -343,6 +346,7 @@ pub struct App {
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
     /// Signature editor in settings, and which account it is for.
+    confirm_unsubscribe: Option<MessageId>,
     signature_editor: cosmic::iced::widget::text_editor::Content,
     signature_account: usize,
     account_labels: Vec<String>,
@@ -424,6 +428,7 @@ impl cosmic::Application for App {
             show_filters: false,
             show_help: false,
             compose_gen: 0,
+            confirm_unsubscribe: None,
             signature_editor: cosmic::iced::widget::text_editor::Content::new(),
             signature_account: 0,
             account_labels: Vec::new(),
@@ -452,6 +457,27 @@ impl cosmic::Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(id) = self.confirm_unsubscribe {
+            let sender = self
+                .conversation
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.from.display().to_owned())
+                .unwrap_or_default();
+            return Some(
+                widget::dialog()
+                    .title(fl!("unsubscribe-title", sender = sender))
+                    .body(fl!("unsubscribe-body"))
+                    .primary_action(
+                        widget::button::destructive(fl!("unsubscribe"))
+                            .on_press(Message::Unsubscribe(id)),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CancelDialog),
+                    )
+                    .into(),
+            );
+        }
         if self.show_help {
             let rows = [
                 ("c, Ctrl+N", fl!("new-message")),
@@ -1253,6 +1279,29 @@ impl App {
                 self.previews
                     .insert((id, index), widget::image::Handle::from_bytes(bytes));
             }
+            Message::AskUnsubscribe(id) => self.confirm_unsubscribe = Some(id),
+            Message::Unsubscribe(id) => {
+                self.confirm_unsubscribe = None;
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    Message::Unsubscribed(service.unsubscribe(id).await.map_err(|e| e.to_string()))
+                });
+            }
+            Message::Unsubscribed(result) => match result {
+                Ok(Some(url)) => {
+                    // Only a web page: the sender's site finishes it.
+                    return cosmic::Application::update(self, Message::OpenLink(url));
+                }
+                Ok(None) => {
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("unsubscribed")))
+                        .map(cosmic::Action::App);
+                }
+                Err(e) => self.notice = Some(fl!("unsubscribe-failed", error = e)),
+            },
             Message::ToggleQuoted(id) => {
                 if !self.show_quoted.remove(&id) {
                     self.show_quoted.insert(id);
@@ -1837,7 +1886,10 @@ impl App {
                 }
             }
             Message::AskRemoveAccount(id) => self.confirm_remove = Some(id),
-            Message::CancelDialog => self.confirm_remove = None,
+            Message::CancelDialog => {
+                self.confirm_remove = None;
+                self.confirm_unsubscribe = None;
+            }
             Message::RemoveAccount(id) => {
                 self.confirm_remove = None;
                 if let Ok(service) = &self.service {
