@@ -32,9 +32,8 @@ pub const TILE_HEIGHT: u32 = 4096;
 /// Pixel memory a page may use; very tall pages are painted at a lower
 /// scale to stay within it.
 const MAX_PIXEL_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
-/// Emails wider than the pane are laid out at their own width, up to this,
-/// and shown scaled down.
-const MAX_WIDTH: f32 = 1_400.0;
+/// Widest canvas painted for content that overflows the pane.
+const MAX_WIDTH: f32 = 4_000.0;
 /// Documents kept for link lookups.
 const KEEP_DOCUMENTS: usize = 6;
 /// Remote image limits.
@@ -251,6 +250,11 @@ fn render(
         doc.resolve(0.0);
     }
 
+    // Columns too narrow for their unbreakable content get widened.
+    if widen_squeezed_columns(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Let allowed downloads arrive before painting.
     if options.allow_remote {
         let deadline = Instant::now() + REMOTE_WAIT;
@@ -262,12 +266,29 @@ fn render(
     doc.handle_messages();
     doc.resolve(0.0);
 
-    // Fixed-width layouts (tables) wider than the pane: lay out at their
-    // natural width instead of clipping them.
+    // Content wider than the pane (fixed-width tables, expanded scroll
+    // areas): keep the page laid out at the pane width, as a browser would,
+    // and paint a wider canvas so the overflow can be scrolled to.
     let mut physical_width = physical_width;
     let natural = natural_width(&doc);
     if natural > width as f32 + 1.0 {
         let wider = natural.min(MAX_WIDTH).ceil();
+        let root = doc.root_element().id;
+        let style = doc
+            .root_element()
+            .element_data()
+            .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        doc.mutate()
+            .set_attribute(root, name, &format!("{style};width:{width}px !important"));
         physical_width = (wider * scale).round() as u32;
         doc.set_viewport(Viewport::new(
             physical_width,
@@ -399,6 +420,112 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     }
     drop(mutator);
     tracing::debug!(count = targets.len(), "expanded scroll areas");
+    targets.len()
+}
+
+/// Table cells whose content overflows them, e.g. `white-space: nowrap`
+/// text in a column given `width: 250px`. Browsers widen such columns to
+/// fit (a column is never narrower than its content); Blitz keeps the
+/// width set on the first row as a fixed track, so the text runs under the
+/// next cell. The first-row cell that sets the column gets `width: auto`,
+/// which lets the column grow to its content. Returns how many changed.
+fn widen_squeezed_columns(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
+    };
+    let is_cell = |t: &Option<String>| matches!(t.as_deref(), Some("td" | "th"));
+    // (table, left edge) of each cell whose content does not fit.
+    let mut squeezed: Vec<(NodeId, f32)> = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        if !is_cell(&tag(doc, id)) || node.final_layout().scroll_width() <= 1.0 {
+            continue;
+        }
+        let mut parent = node.parent;
+        while let Some(p) = parent {
+            if tag(doc, p).as_deref() == Some("table") {
+                squeezed.push((p, node.absolute_position(0.0, 0.0).x));
+                break;
+            }
+            parent = doc.get_node(p).and_then(|n| n.parent);
+        }
+    }
+    if squeezed.is_empty() {
+        return 0;
+    }
+    squeezed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    squeezed.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 1.0);
+
+    // The first row of each table (inside thead/tbody, or directly).
+    fn first_row(
+        doc: &BaseDocument,
+        id: NodeId,
+        tag: &dyn Fn(&BaseDocument, NodeId) -> Option<String>,
+    ) -> Option<NodeId> {
+        for &child in &doc.get_node(id)?.children {
+            match tag(doc, child).as_deref() {
+                Some("tr") => return Some(child),
+                Some("thead" | "tbody" | "tfoot") => {
+                    if let Some(row) = first_row(doc, child, tag) {
+                        return Some(row);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    let tables: Vec<NodeId> = {
+        let mut t: Vec<NodeId> = squeezed.iter().map(|s| s.0).collect();
+        t.dedup();
+        t
+    };
+    for table in tables {
+        let Some(row) = first_row(doc, table, &tag) else {
+            continue;
+        };
+        let Some(row_node) = doc.get_node(row) else {
+            continue;
+        };
+        for &cell in &row_node.children {
+            if !is_cell(&tag(doc, cell)) {
+                continue;
+            }
+            let Some(node) = doc.get_node(cell) else {
+                continue;
+            };
+            let left = node.absolute_position(0.0, 0.0).x;
+            if squeezed
+                .iter()
+                .any(|&(t, x)| t == table && (x - left).abs() < 1.0)
+            {
+                let style = node
+                    .element_data()
+                    .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                targets.push((cell, format!("{style};width:auto !important")));
+            }
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    tracing::debug!(count = targets.len(), "widened squeezed table columns");
+    if std::env::var_os("MAIL_RENDER_DEBUG_WIDTH").is_some() {
+        eprintln!("squeezed {squeezed:?} widened {}", targets.len());
+    }
     targets.len()
 }
 
@@ -606,6 +733,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(narrow.width, 400);
+    }
+
+    #[tokio::test]
+    async fn columns_grow_to_fit_unbreakable_text() {
+        // A browser widens the 100px column to fit the nowrap text; the
+        // green cell must start after it rather than cover it.
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><table style="border-collapse:collapse">
+            <tr><th style="width:100px;padding:0">Query</th><th>Value</th></tr>
+            <tr><td style="white-space:nowrap;padding:0;height:40px">MMMMMMMMMMMMMMMMMMMM</td>
+            <td style="background:#00ff00;width:50px"></td></tr></table></body>"#;
+        let page = renderer.render(9, html.into(), opts(false)).await.unwrap();
+        let green = |x| pixel(&page, x, 50)[..3] == [0, 255, 0];
+        assert!(!green(150), "text column was not widened");
+        assert!((150..page.width).any(green), "value cell is still painted");
     }
 
     #[tokio::test]

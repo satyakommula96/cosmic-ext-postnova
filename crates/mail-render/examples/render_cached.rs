@@ -8,6 +8,32 @@ async fn main() {
         .get(1)
         .and_then(|i| i.parse::<usize>().ok())
         .zip(args.get(2).cloned());
+    if let Ok(path) = std::env::var("HTML_FILE") {
+        let html = std::fs::read_to_string(path).unwrap();
+        let width = std::env::var("WIDTH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(700);
+        let options = mail_render::Options {
+            width,
+            scale: 1.0,
+            allow_remote: false,
+        };
+        let page = mail_render::Renderer::new()
+            .render(0, html, options)
+            .await
+            .unwrap();
+        println!("{}x{}", page.width, page.height);
+        if let Some((_, path)) = &dump {
+            let bytes: Vec<u8> = page
+                .tiles
+                .iter()
+                .flat_map(|(t, _)| t.iter().copied())
+                .collect();
+            std::fs::write(path, bytes).unwrap();
+        }
+        return;
+    }
     let conn = rusqlite::Connection::open(mail_core::service::default_db_path()).unwrap();
     let mut stmt = conn
         .prepare(&match std::env::var("ONLY_ID")
