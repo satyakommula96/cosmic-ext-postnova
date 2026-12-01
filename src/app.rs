@@ -278,6 +278,7 @@ pub enum Message {
     SetSenderLogos(bool),
     OpenInTab(MessageId),
     ToggleMoveMenu,
+    ShowAllMessages,
     CloseMoveMenu,
     CloseTab(MessageId),
     LogoLoaded(String, Option<Vec<u8>>),
@@ -379,6 +380,8 @@ pub struct App {
     tabs: Vec<(MessageId, String)>,
     /// The reader's "Move to" folder list is open.
     move_menu: bool,
+    /// The open conversation shows every collapsed message.
+    show_all_messages: bool,
     pending: Vec<Pending>,
     pending_gen: u64,
     /// Conversations picked with Ctrl/Shift-click.
@@ -468,6 +471,7 @@ impl cosmic::Application for App {
             logos_requested: HashSet::new(),
             tabs: Vec::new(),
             move_menu: false,
+            show_all_messages: false,
             email_theme_labels: vec![
                 fl!("email-theme-original"),
                 fl!("email-theme-dark"),
@@ -985,6 +989,7 @@ impl cosmic::Application for App {
                         move_targets: &self.move_targets,
                         logos: self.settings.sender_logos.then_some(&self.logos),
                         move_menu: self.move_menu,
+                        show_all: self.show_all_messages,
                     },
                     self.settings.chat_view,
                 );
@@ -1770,6 +1775,9 @@ impl App {
                     });
                 }
                 let previous = self.selected.replace(id);
+                if previous != Some(id) {
+                    self.show_all_messages = false;
+                }
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
@@ -2141,6 +2149,7 @@ impl App {
                 return self.set_unread_many(ids, false);
             }
             Message::ToggleMoveMenu => self.move_menu = !self.move_menu,
+            Message::ShowAllMessages => self.show_all_messages = true,
             Message::CloseMoveMenu => self.move_menu = false,
             Message::MoveTo(id, folder) => {
                 self.move_menu = false;

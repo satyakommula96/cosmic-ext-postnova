@@ -45,6 +45,8 @@ pub struct Html<'a> {
     pub logos: Option<&'a super::message_list::Logos>,
     /// The "Move to" folder list is open.
     pub move_menu: bool,
+    /// Every collapsed message is listed (no "N older messages" fold).
+    pub show_all: bool,
 }
 use mail_core::compose::ReplyKind;
 
@@ -81,31 +83,38 @@ pub fn view<'a>(
         for message in conversation {
             // "Show original" swaps the bubble for the full message.
             if expanded.contains(&message.id) {
-                page = page.push(message_panel(
-                    message,
-                    true,
-                    false,
-                    bodies.get(&message.id),
-                    html,
-                ));
+                page = page.push(message_panel(message, false, bodies.get(&message.id), html));
             } else {
                 page = page.push(chat_bubble(message, bodies.get(&message.id), html));
             }
         }
         return widget::scrollable(page).height(Length::Fill).into();
     }
+    // Collapsed messages are grouped into one card of compact rows; a long
+    // run of them folds into an "N older messages" row until expanded.
+    let mut run: Vec<&'a MessageSummary> = Vec::new();
     for message in conversation {
-        let open = expanded.contains(&message.id);
+        let open = expanded.contains(&message.id) || Some(message.id) == latest;
+        if !open {
+            run.push(message);
+            continue;
+        }
+        if !run.is_empty() {
+            page = page.push(collapsed_group(&run, bodies, html));
+            run.clear();
+        }
         page = page.push(message_panel(
             message,
-            open,
             Some(message.id) == latest,
             bodies.get(&message.id),
             html,
         ));
     }
+    if !run.is_empty() {
+        page = page.push(collapsed_group(&run, bodies, html));
+    }
     if conversation.is_empty() {
-        page = page.push(message_panel(head, true, true, bodies.get(&head.id), html));
+        page = page.push(message_panel(head, true, bodies.get(&head.id), html));
     }
 
     widget::scrollable(page).height(Length::Fill).into()
@@ -272,9 +281,9 @@ fn subject_line<'a>(head: &'a MessageSummary, count: usize) -> Element<'a, Messa
     row.into()
 }
 
+/// An open message: sender header, then its body.
 fn message_panel<'a>(
     m: &'a MessageSummary,
-    open: bool,
     latest: bool,
     body: Option<&'a BodyState>,
     html: Html<'a>,
@@ -285,66 +294,166 @@ fn message_panel<'a>(
         .with_timezone(&Local)
         .format("%a %b %-d %Y, %H:%M")
         .to_string();
-
-    let sender = if m.unread {
-        widget::text::heading(m.from.display())
+    let can_unsubscribe = matches!(body, Some(BodyState::Loaded(b, ..)) if b.unsubscribe.is_some());
+    let top = sender_header(m, &date, html, can_unsubscribe);
+    let top: Element<'a, Message> = if latest {
+        top
     } else {
-        widget::text::body(m.from.display())
+        // Clicking the header collapses the message again. A mouse area,
+        // not a button: the header holds buttons of its own, and nested
+        // in another button their text and the plain text lost colour.
+        cosmic::iced::widget::mouse_area(top)
+            .on_press(Message::ToggleExpand(m.id))
+            .interaction(cosmic::iced::mouse::Interaction::Pointer)
+            .into()
     };
-    let header = widget::row::with_capacity(3)
-        .spacing(spacing.space_xs)
-        .align_y(Alignment::Center)
-        .push(sender.width(Length::Fill))
-        .push(widget::text::caption(date.clone()));
-
-    let mut column = widget::column::with_capacity(4).spacing(spacing.space_xs);
-    if open {
-        let can_unsubscribe =
-            matches!(body, Some(BodyState::Loaded(b, ..)) if b.unsubscribe.is_some());
-        let top = sender_header(m, &date, html, can_unsubscribe);
-        let top: Element<'a, Message> = if latest {
-            top
-        } else {
-            // Clicking the header collapses the message again. A mouse area,
-            // not a button: the header holds buttons of its own, and nested
-            // in another button their text and the plain text lost colour.
-            cosmic::iced::widget::mouse_area(top)
-                .on_press(Message::ToggleExpand(m.id))
-                .interaction(cosmic::iced::mouse::Interaction::Pointer)
-                .into()
-        };
-        column = column
+    widget::container(
+        widget::column::with_capacity(3)
+            .spacing(spacing.space_xs)
             .push(top)
             .push(widget::divider::horizontal::default())
-            .push(body_view(m.id, &m.from.email, body, html));
-    } else {
-        let preview = match body {
-            Some(BodyState::Loaded(body, ..)) => mail_core::parse::preview(&body.text),
-            _ => m.preview.clone(),
-        };
-        column = column.push(header);
-        if !preview.is_empty() {
-            column = column.push(widget::text::caption(preview));
+            .push(body_view(m.id, &m.from.email, body, html)),
+    )
+    .padding(spacing.space_s)
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::Card)
+    .into()
+}
+
+/// Runs longer than this fold, keeping the first and the last two.
+const FOLD_AFTER: usize = 4;
+
+/// Consecutive collapsed messages as one card of compact rows.
+fn collapsed_group<'a>(
+    run: &[&'a MessageSummary],
+    bodies: &'a HashMap<MessageId, BodyState>,
+    ctx: Html<'a>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(run.len() * 2);
+    let fold = !ctx.show_all && run.len() > FOLD_AFTER;
+    let push = |rows: &mut Vec<Element<'a, Message>>, row: Element<'a, Message>| {
+        if !rows.is_empty() {
+            rows.push(widget::divider::horizontal::light().into());
         }
+        rows.push(row);
+    };
+    for (i, m) in run.iter().enumerate() {
+        let hidden = fold && i >= 1 && i < run.len() - 2;
+        if hidden {
+            if i == 1 {
+                let count = run.len() - 3;
+                let pill = widget::container(widget::text::caption_heading(fl!(
+                    "older-messages",
+                    count = count
+                )))
+                .padding([2, spacing.space_s])
+                .class(cosmic::theme::Container::Secondary);
+                push(
+                    &mut rows,
+                    widget::button::custom(
+                        widget::row::with_capacity(3)
+                            .align_y(Alignment::Center)
+                            .spacing(spacing.space_s)
+                            .push(widget::divider::horizontal::default().width(Length::Fill))
+                            .push(pill)
+                            .push(widget::divider::horizontal::default().width(Length::Fill)),
+                    )
+                    .class(cosmic::theme::Button::Transparent)
+                    .padding([spacing.space_xxs, spacing.space_s])
+                    .width(Length::Fill)
+                    .on_press(Message::ShowAllMessages)
+                    .into(),
+                );
+            }
+            continue;
+        }
+        push(&mut rows, collapsed_row(m, bodies.get(&m.id), ctx));
     }
-
-    let panel = widget::container(column)
-        .padding(spacing.space_s)
+    widget::container(widget::column::with_children(rows))
+        .padding([spacing.space_xxxs, 0])
         .width(Length::Fill)
-        .class(cosmic::theme::Container::Card);
+        .class(cosmic::theme::Container::Card)
+        .into()
+}
 
-    // Only a collapsed message is clickable as a whole; an open one keeps
-    // its content (links, buttons, the rendered page) interactive.
-    if open {
-        panel.into()
+/// One collapsed message: avatar, sender, date and a one-line preview.
+fn collapsed_row<'a>(
+    m: &'a MessageSummary,
+    body: Option<&'a BodyState>,
+    ctx: Html<'a>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let local = m.date.with_timezone(&Local);
+    let date = if local.format("%Y").to_string() == Local::now().format("%Y").to_string() {
+        local.format("%b %-d, %H:%M").to_string()
     } else {
-        widget::button::custom(panel)
-            .on_press(Message::ToggleExpand(m.id))
-            .class(cosmic::theme::Button::Transparent)
-            .padding(0)
-            .width(Length::Fill)
-            .into()
+        local.format("%b %-d %Y").to_string()
+    };
+    let preview = match body {
+        Some(BodyState::Loaded(body, ..)) => {
+            mail_core::parse::preview(&mail_core::parse::strip_quoted(&body.text))
+        }
+        _ => m.preview.clone(),
+    };
+    let preview: String = {
+        let flat = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut cut: String = flat.chars().take(160).collect();
+        if flat.chars().count() > 160 {
+            cut.push('…');
+        }
+        cut
+    };
+    let me = ctx
+        .me
+        .iter()
+        .any(|me| me.eq_ignore_ascii_case(&m.from.email));
+    let name = if me {
+        fl!("me")
+    } else {
+        m.from.display().to_owned()
+    };
+    let sender = if m.unread {
+        widget::text::heading(name)
+    } else {
+        widget::text::body(name)
     }
+    .wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let mut top = widget::row::with_capacity(4)
+        .spacing(spacing.space_xs)
+        .align_y(Alignment::Center)
+        .push(sender);
+    if m.has_attachments {
+        top = top.push(icon::from_name("mail-attachment-symbolic").size(14));
+    }
+    let top = top
+        .push(widget::space::horizontal())
+        .push(widget::text::caption(date));
+    let mut text = widget::column::with_capacity(2).spacing(2).push(top);
+    if !preview.is_empty() {
+        text = text.push(
+            widget::container(
+                widget::text::caption(preview).wrapping(cosmic::iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
+        );
+    }
+    let content = widget::row::with_capacity(2)
+        .spacing(spacing.space_s)
+        .align_y(Alignment::Center)
+        .push(super::message_list::sender_avatar(
+            ctx.logos,
+            m.from.display(),
+            &m.from.email,
+        ))
+        .push(text.width(Length::Fill));
+    widget::button::custom(content)
+        .on_press(Message::ToggleExpand(m.id))
+        .class(cosmic::theme::Button::MenuItem)
+        .padding([spacing.space_xs, spacing.space_s])
+        .width(Length::Fill)
+        .into()
 }
 
 /// Avatar, sender, address and a short "to me, Ada and 3 others" line that
