@@ -17,6 +17,17 @@ pub struct Account {
     pub color: [u8; 3],
 }
 
+impl Account {
+    /// What the app calls the account: its label, or the display name.
+    pub fn title(&self) -> &str {
+        if self.config.label.trim().is_empty() {
+            &self.config.name
+        } else {
+            self.config.label.trim()
+        }
+    }
+}
+
 /// The special-use role of a folder (RFC 6154), or `None` for user folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FolderRole {

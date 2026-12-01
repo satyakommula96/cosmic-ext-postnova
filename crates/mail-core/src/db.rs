@@ -93,7 +93,8 @@ END;
 "#,
 ];
 
-const ACCOUNT_COLORS: &[[u8; 3]] = &[
+/// Colours offered for accounts; new ones take the next in turn.
+pub const ACCOUNT_COLORS: &[[u8; 3]] = &[
     [0x4c, 0x9a, 0xff],
     [0xf5, 0x8a, 0x3c],
     [0x3c, 0xb3, 0x71],
@@ -263,6 +264,14 @@ impl Db {
             config: config.clone(),
             color,
         })
+    }
+
+    pub fn set_account_color(&self, id: AccountId, color: [u8; 3]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET color = ?2 WHERE id = ?1",
+            params![id, pack_color(color)],
+        )?;
+        Ok(())
     }
 
     pub fn update_account_config(&self, id: AccountId, config: &AccountConfig) -> Result<()> {
@@ -1012,6 +1021,19 @@ mod tests {
             unread,
             flagged: false,
         }
+    }
+
+    #[test]
+    fn account_label_and_colour_are_saved() {
+        let (db, account, _) = setup();
+        assert_eq!(account.title(), "Me");
+        let mut config = account.config.clone();
+        config.label = "Work".into();
+        db.update_account_config(account.id, &config).unwrap();
+        db.set_account_color(account.id, ACCOUNT_COLORS[3]).unwrap();
+        let saved = db.account(account.id).unwrap();
+        assert_eq!(saved.title(), "Work");
+        assert_eq!(saved.color, ACCOUNT_COLORS[3]);
     }
 
     fn setup() -> (Db, Account, FolderId) {

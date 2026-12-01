@@ -247,6 +247,50 @@ impl MailService {
         Ok(account)
     }
 
+    /// Saves edited account settings and colour. When the servers, user
+    /// name or password change, the new login is checked first and the
+    /// account's connections are restarted. The sign-in method and
+    /// signature are kept as they are.
+    pub async fn update_account(
+        &self,
+        id: AccountId,
+        mut config: AccountConfig,
+        password: Option<String>,
+        color: [u8; 3],
+    ) -> Result<Account> {
+        let current = self.db.lock().unwrap().account(id)?;
+        config.auth = current.config.auth.clone();
+        config.signature = current.config.signature.clone();
+        let password = password.filter(|p| !p.is_empty() && !config.auth.is_oauth());
+        let login_changed = config.imap != current.config.imap
+            || config.username != current.config.username
+            || password.is_some();
+        if login_changed {
+            let credential = match &password {
+                Some(p) => imap::Credential::Password(p.clone()),
+                None => self.credential(&current).await?,
+            };
+            let mut session = imap::connect(&config.imap, &config.username, &credential).await?;
+            let _ = session.logout().await;
+        }
+        if let Some(p) = &password {
+            self.secrets.set(id, p)?;
+        }
+        {
+            let db = self.db.lock().unwrap();
+            db.update_account_config(id, &config)?;
+            db.set_account_color(id, color)?;
+        }
+        if login_changed {
+            self.unwatch(id);
+            self.pool.lock().unwrap().remove(&id);
+            self.watch(id);
+        }
+        tracing::info!(account = id, login_changed, "account updated");
+        self.emit(Event::MailboxChanged(id));
+        Ok(Account { id, config, color })
+    }
+
     pub fn set_signature(&self, id: AccountId, signature: &str) -> Result<()> {
         let db = self.db.lock().unwrap();
         let mut account = db.account(id)?;

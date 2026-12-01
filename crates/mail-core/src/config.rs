@@ -65,6 +65,10 @@ pub struct AccountConfig {
     /// Added below new messages and replies, after a "-- " line.
     #[serde(default)]
     pub signature: String,
+    /// Short name for the account in the app ("Work", "Personal"); the
+    /// display name is used when empty.
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +185,7 @@ impl Preset {
         AccountConfig {
             auth: Default::default(),
             signature: String::new(),
+            label: String::new(),
             name: name.into(),
             email: email.into(),
             username: email.into(),
@@ -196,6 +201,7 @@ pub fn guess_config(name: &str, email: &str) -> AccountConfig {
     AccountConfig {
         auth: Default::default(),
         signature: String::new(),
+        label: String::new(),
         name: name.into(),
         email: email.into(),
         username: email.into(),

@@ -301,6 +301,7 @@ pub fn parse_autoconfig(xml: &str, name: &str, email: &str) -> Option<Discovered
         config: AccountConfig {
             auth: Default::default(),
             signature: String::new(),
+            label: String::new(),
             name: name.into(),
             email: email.into(),
             username: if username.is_empty() {
@@ -391,6 +392,7 @@ async fn srv(resolver: &TokioResolver, name: &str, email: &str) -> Option<Accoun
     Some(AccountConfig {
         auth: Default::default(),
         signature: String::new(),
+        label: String::new(),
         name: name.into(),
         email: email.into(),
         username: email.into(),
@@ -428,6 +430,7 @@ async fn probe(name: &str, email: &str, domain: &str) -> Option<AccountConfig> {
     Some(AccountConfig {
         auth: Default::default(),
         signature: String::new(),
+        label: String::new(),
         name: name.into(),
         email: email.into(),
         username: email.into(),

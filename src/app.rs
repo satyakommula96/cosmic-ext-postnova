@@ -202,6 +202,8 @@ pub enum Message {
     Discovered(u64, mail_core::autoconfig::Discovered),
     SubmitAccount,
     AccountAdded(Result<Account, String>),
+    EditAccount(AccountId),
+    AccountUpdated(Result<Account, String>),
     DismissNotice,
     NotificationClicked(AccountId, Option<MessageId>),
     Move(MessageId, Destination),
@@ -647,8 +649,18 @@ impl cosmic::Application for App {
                 ));
             return Some(
                 context_drawer::context_drawer(
-                    widget::column::with_capacity(2)
+                    widget::column::with_capacity(6)
                         .spacing(cosmic::theme::spacing().space_m)
+                        .push(self.accounts.iter().fold(
+                            widget::settings::section().title(fl!("accounts")),
+                            |section, account| {
+                                section.add(widget::settings::item(
+                                    format!("{} — {}", account.title(), account.config.email),
+                                    widget::button::standard(fl!("edit"))
+                                        .on_press(Message::EditAccount(account.id)),
+                                ))
+                            },
+                        ))
                         .push(section)
                         .push(
                             widget::settings::section()
@@ -724,7 +736,11 @@ impl cosmic::Application for App {
             .push(connect);
         Some(
             context_drawer::context_drawer(form.view().map(Message::Form), Message::CloseDrawer)
-                .title(fl!("add-account"))
+                .title(if form.editing.is_some() {
+                    fl!("edit-account")
+                } else {
+                    fl!("add-account")
+                })
                 .footer(footer),
         )
     }
@@ -1738,6 +1754,33 @@ impl App {
                 self.form = Some(Form::default());
                 self.core.window.show_context = true;
             }
+            Message::EditAccount(id) => {
+                if let Some(account) = self.accounts.iter().find(|a| a.id == id) {
+                    self.form = Some(Form::for_account(account));
+                    self.settings_open = false;
+                    self.account_menu = None;
+                    self.core.window.show_context = true;
+                }
+            }
+            Message::AccountUpdated(result) => match result {
+                Ok(account) => {
+                    tracing::info!(account = account.id, "account settings saved");
+                    self.form = None;
+                    self.core.window.show_context = false;
+                    self.reload();
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("account-saved")))
+                        .map(cosmic::Action::App);
+                }
+                Err(e) => {
+                    tracing::warn!("saving account failed: {e}");
+                    if let Some(form) = &mut self.form {
+                        form.busy = false;
+                        form.error = Some(e);
+                    }
+                }
+            },
             Message::CloseDrawer => {
                 self.form = None;
                 self.settings_open = false;
@@ -1786,6 +1829,22 @@ impl App {
                 };
                 match form.config() {
                     Err(e) => form.error = Some(e),
+                    Ok(config) if form.editing.is_some() => {
+                        form.busy = true;
+                        let (id, password, color) = (
+                            form.editing.unwrap_or_default(),
+                            form.new_password(),
+                            form.color,
+                        );
+                        return cosmic::task::future(async move {
+                            Message::AccountUpdated(
+                                service
+                                    .update_account(id, config, password, color)
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                            )
+                        });
+                    }
                     Ok(config) if config.auth.is_oauth() => {
                         form.busy = true;
                         return cosmic::task::future(async move {

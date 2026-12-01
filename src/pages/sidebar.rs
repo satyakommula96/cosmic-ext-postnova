@@ -128,6 +128,11 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
                     Message::SyncAccount(account.id),
                 ))
                 .push(menu_row(
+                    "pencil-symbolic",
+                    fl!("edit-account"),
+                    Message::EditAccount(account.id),
+                ))
+                .push(menu_row(
                     "user-trash-symbolic",
                     fl!("remove-account"),
                     Message::AskRemoveAccount(account.id),
@@ -223,8 +228,7 @@ fn account_row<'a>(
     let spacing = cosmic::theme::spacing();
     let [r, g, b] = account.color;
     let initials: String = account
-        .config
-        .name
+        .title()
         .split_whitespace()
         .filter_map(|w| w.chars().next())
         .take(2)
@@ -251,7 +255,7 @@ fn account_row<'a>(
     }));
     let names = widget::column::with_capacity(2)
         .push(
-            widget::text::heading(ellipsize(&account.config.name, fits * 5 / 6))
+            widget::text::heading(ellipsize(account.title(), fits * 5 / 6))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .push(

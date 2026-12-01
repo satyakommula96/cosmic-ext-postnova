@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The "Add account" form shown in the context drawer.
+//! The "Add account" form shown in the context drawer, also used to edit
+//! an existing account (name, colour, password and servers).
 
 use cosmic::iced::Length;
 use cosmic::prelude::*;
 use cosmic::widget::{self, settings};
 use mail_core::autoconfig::{Discovered, Source};
 use mail_core::config::{self, AccountConfig, Auth, Security, ServerConfig};
+use mail_core::db::ACCOUNT_COLORS;
+use mail_core::models::{Account, AccountId};
 use mail_core::oauth::{Builtin, Provider};
 
 use crate::fl;
@@ -32,6 +35,8 @@ pub enum Msg {
     OAuthTokenUrl(String),
     OAuthClientId(String),
     OAuthScopes(String),
+    Label(String),
+    Color([u8; 3]),
 }
 
 /// How to sign in, as offered in the form.
@@ -79,6 +84,10 @@ pub struct Form {
     oauth_scopes: String,
     pub busy: bool,
     pub error: Option<String>,
+    /// The account being edited; `None` when adding one.
+    pub editing: Option<AccountId>,
+    label: String,
+    pub color: [u8; 3],
 }
 
 impl Default for Form {
@@ -113,11 +122,49 @@ impl Default for Form {
             oauth_scopes: String::new(),
             busy: false,
             error: None,
+            editing: None,
+            label: String::new(),
+            color: ACCOUNT_COLORS[0],
         }
     }
 }
 
 impl Form {
+    /// A form filled with `account`'s settings, for editing it. The
+    /// password stays empty, meaning "keep the saved one".
+    pub fn for_account(account: &Account) -> Self {
+        let c = &account.config;
+        let index = |s: Security| SECURITY.iter().position(|x| *x == s).unwrap_or(0);
+        Self {
+            name: c.name.clone(),
+            email: c.email.clone(),
+            username: c.username.clone(),
+            imap_host: c.imap.host.clone(),
+            imap_port: c.imap.port.to_string(),
+            imap_security: index(c.imap.security),
+            smtp_host: c.smtp.host.clone(),
+            smtp_port: c.smtp.port.to_string(),
+            smtp_security: index(c.smtp.security),
+            sign_in: if c.auth.is_oauth() {
+                SignIn::Browser
+            } else {
+                SignIn::Password
+            },
+            chose_sign_in: true,
+            edited_servers: true,
+            advanced: true,
+            editing: Some(account.id),
+            label: c.label.clone(),
+            color: account.color,
+            ..Self::default()
+        }
+    }
+
+    /// A new password typed while editing, if any.
+    pub fn new_password(&self) -> Option<String> {
+        (!self.password.is_empty() && !self.uses_browser()).then(|| self.password.clone())
+    }
+
     pub fn update(&mut self, msg: Msg) {
         self.error = None;
         match msg {
@@ -155,6 +202,8 @@ impl Form {
             Msg::OAuthTokenUrl(v) => self.oauth_token_url = v,
             Msg::OAuthClientId(v) => self.oauth_client_id = v,
             Msg::OAuthScopes(v) => self.oauth_scopes = v,
+            Msg::Label(v) => self.label = v,
+            Msg::Color(c) => self.color = c,
         }
         self.default_sign_in();
     }
@@ -178,6 +227,9 @@ impl Form {
 
     /// Label for the connect button.
     pub fn connect_label(&self) -> String {
+        if self.editing.is_some() {
+            return fl!("save");
+        }
         match (self.sign_in, Builtin::for_imap_host(&self.imap_host)) {
             (SignIn::Browser, Some(b)) => fl!("sign-in-with", provider = b.label()),
             (SignIn::Browser, None) => fl!("sign-in-in-browser"),
@@ -271,7 +323,9 @@ impl Form {
         if !email.contains('@') {
             return Err(fl!("error-email"));
         }
+        // The sign-in method of an existing account is kept as it is.
         let auth = match self.sign_in {
+            _ if self.editing.is_some() => Auth::default(),
             SignIn::Password if self.password.is_empty() => return Err(fl!("error-password")),
             SignIn::Password => Auth::Password,
             SignIn::Browser => match Builtin::for_imap_host(&self.imap_host) {
@@ -327,6 +381,7 @@ impl Form {
         };
         Ok(AccountConfig {
             signature: String::new(),
+            label: self.label.trim().to_owned(),
             name: name.into(),
             email: email.into(),
             username: if self.username.trim().is_empty() {
@@ -344,7 +399,18 @@ impl Form {
         let spacing = cosmic::theme::spacing();
         let hint = config::preset_for_email(&self.email).and_then(|p| p.hint);
 
-        let mut account = settings::section()
+        let mut account = settings::section();
+        if self.editing.is_some() {
+            account = account
+                .add(settings::item_row(vec![
+                    widget::text_input(fl!("account-label"), &self.label)
+                        .on_input(Msg::Label)
+                        .width(Length::Fill)
+                        .into(),
+                ]))
+                .add(settings::item(fl!("account-color"), self.swatches()));
+        }
+        account = account
             .add(settings::item_row(vec![
                 widget::text_input(fl!("your-name"), &self.name)
                     .on_input(Msg::Name)
@@ -356,8 +422,9 @@ impl Form {
                     .on_input(Msg::Email)
                     .width(Length::Fill)
                     .into(),
-            ]))
-            .add(settings::item(
+            ]));
+        if self.editing.is_none() {
+            account = account.add(settings::item(
                 fl!("sign-in-method"),
                 widget::dropdown(
                     &self.sign_in_labels,
@@ -365,10 +432,15 @@ impl Form {
                     Msg::SignIn,
                 ),
             ));
+        }
         if !self.uses_browser() {
             account = account.add(settings::item_row(vec![
                 widget::secure_input(
-                    fl!("password"),
+                    if self.editing.is_some() {
+                        fl!("new-password")
+                    } else {
+                        fl!("password")
+                    },
                     &self.password,
                     Some(Msg::TogglePassword),
                     self.hide_password,
@@ -456,7 +528,10 @@ impl Form {
                             security(self.smtp_security, Msg::SmtpSecurity),
                         )),
                 );
-            if self.uses_browser() && Builtin::for_imap_host(&self.imap_host).is_none() {
+            if self.uses_browser()
+                && self.editing.is_none()
+                && Builtin::for_imap_host(&self.imap_host).is_none()
+            {
                 column = column.push(
                     settings::section()
                         .title(fl!("oauth-settings"))
@@ -484,5 +559,70 @@ impl Form {
             column = column.push(widget::warning(error.as_str()));
         }
         column.into()
+    }
+
+    /// A row of colour dots to pick the account's colour from.
+    fn swatches(&self) -> Element<'_, Msg> {
+        let dots = ACCOUNT_COLORS.iter().map(|&[r, g, b]| {
+            let selected = self.color == [r, g, b];
+            let dot = widget::container(widget::space::horizontal())
+                .width(Length::Fixed(20.0))
+                .height(Length::Fixed(20.0))
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    cosmic::iced::widget::container::Style {
+                        background: Some(cosmic::iced::Color::from_rgb8(r, g, b).into()),
+                        border: cosmic::iced::Border {
+                            radius: 10.0.into(),
+                            width: if selected { 3.0 } else { 0.0 },
+                            color: theme.cosmic().on_bg_color().into(),
+                        },
+                        ..Default::default()
+                    }
+                }));
+            widget::button::custom(dot)
+                .padding(2)
+                .class(cosmic::theme::Button::Text)
+                .on_press(Msg::Color([r, g, b]))
+                .into()
+        });
+        widget::row::with_children(dots).spacing(4).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Account {
+        let mut config = config::guess_config("Ada", "ada@example.org");
+        config.label = "Work".into();
+        config.signature = "Ada".into();
+        Account {
+            id: 4,
+            config,
+            color: ACCOUNT_COLORS[2],
+        }
+    }
+
+    #[test]
+    fn editing_keeps_settings_without_a_new_password() {
+        let account = account();
+        let mut form = Form::for_account(&account);
+        assert_eq!(form.editing, Some(4));
+        assert_eq!(form.new_password(), None);
+        let config = form.config().expect("no password needed when editing");
+        assert_eq!(config.imap, account.config.imap);
+        assert_eq!(config.smtp, account.config.smtp);
+        assert_eq!(config.label, "Work");
+
+        form.update(Msg::ImapPort("143".into()));
+        form.update(Msg::ImapSecurity(1));
+        form.update(Msg::Password("secret".into()));
+        form.update(Msg::Color(ACCOUNT_COLORS[0]));
+        let config = form.config().unwrap();
+        assert_eq!(config.imap.port, 143);
+        assert_eq!(config.imap.security, Security::StartTls);
+        assert_eq!(form.new_password().as_deref(), Some("secret"));
+        assert_eq!(form.color, ACCOUNT_COLORS[0]);
     }
 }

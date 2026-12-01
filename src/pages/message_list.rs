@@ -52,7 +52,7 @@ pub fn view<'a>(
         let account = show_account
             .then(|| accounts.iter().find(|a| a.id == m.account_id))
             .flatten()
-            .map(|a| a.config.name.as_str());
+            .map(Account::title);
         if compact {
             compact_row(m, selected == Some(m.id) || picked.contains(&m.id), account)
         } else {

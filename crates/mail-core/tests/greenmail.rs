@@ -23,6 +23,7 @@ fn config() -> AccountConfig {
     AccountConfig {
         auth: Default::default(),
         signature: String::new(),
+        label: String::new(),
         name: "Me".into(),
         email: "me@localhost".into(),
         username: "me".into(),
