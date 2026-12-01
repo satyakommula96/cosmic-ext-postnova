@@ -33,6 +33,21 @@ pub fn window_settings() -> cosmic::iced::window::Settings {
     settings
 }
 
+/// A window of its own for writing a message, with the desktop's title
+/// bar (libcosmic draws its header only on the main window).
+pub fn composer_window_settings() -> cosmic::iced::window::Settings {
+    let mut settings = cosmic::iced::window::Settings {
+        size: cosmic::iced::Size::new(760.0, 720.0),
+        min_size: Some(cosmic::iced::Size::new(420.0, 360.0)),
+        decorations: true,
+        resizable: true,
+        exit_on_close_request: false,
+        ..Default::default()
+    };
+    settings.platform_specific.application_id = APP_ID.to_owned();
+    settings
+}
+
 fn autostart_path() -> Option<PathBuf> {
     Some(
         dirs::config_dir()?

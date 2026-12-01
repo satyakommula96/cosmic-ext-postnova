@@ -358,7 +358,9 @@ pub enum Message {
     /// The render generation ([`mail_render::Page::generation`]) they
     /// belong to.
     PageStrips(MessageId, u64, Result<mail_render::Strips, String>),
-    WindowResized(f32),
+    /// A window's new width (only the main window's is used).
+    WindowResized(cosmic::iced::window::Id, f32),
+    SetComposerWindow(bool),
     StartResize(Splitter),
     PointerMoved(f32),
     EndResize,
@@ -492,6 +494,12 @@ pub struct App {
     dbus: Option<zbus::Connection>,
     /// Unread count last shown on the app icon.
     badge: Option<u32>,
+    /// The window the composer is shown in, when it has its own.
+    composer_window: Option<cosmic::iced::window::Id>,
+    /// The open message was put back in the main window: no window for it.
+    composer_docked: bool,
+    /// The open message was moved to its own window by hand.
+    composer_popped: bool,
     /// Messages waiting in the outbox (scheduled, or kept while offline).
     queued: Vec<mail_core::db::Queued>,
     outbox_open: bool,
@@ -602,6 +610,9 @@ impl cosmic::Application for App {
             badge: None,
             invite_answers: HashMap::new(),
             queued: Vec::new(),
+            composer_window: None,
+            composer_docked: false,
+            composer_popped: false,
             outbox_open: false,
             ahead: None,
             notified: VecDeque::new(),
@@ -741,13 +752,13 @@ impl cosmic::Application for App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             cosmic::iced::time::every(SYNC_INTERVAL).map(|_| Message::Refresh),
-            cosmic::iced::event::listen_with(|event, _, _| match event {
+            cosmic::iced::event::listen_with(|event, _, id| match event {
                 cosmic::iced::Event::Window(cosmic::iced::window::Event::Resized(size)) => {
-                    Some(Message::WindowResized(size.width))
+                    Some(Message::WindowResized(id, size.width))
                 }
                 cosmic::iced::Event::Window(cosmic::iced::window::Event::Opened {
                     size, ..
-                }) => Some(Message::WindowResized(size.width)),
+                }) => Some(Message::WindowResized(id, size.width)),
                 _ => None,
             }),
             // Windows do not close by themselves (see main.rs): close them
@@ -826,7 +837,22 @@ impl cosmic::Application for App {
         let previews = self.load_previews();
         let logos = self.load_logos();
         let badge = self.update_badge();
-        Task::batch([task, render, previews, logos, badge])
+        let composer = self.sync_composer_window();
+        Task::batch([task, render, previews, logos, badge, composer])
+    }
+
+    fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
+        match &self.composer {
+            Some(composer) if self.composer_window == Some(id) => {
+                widget::container(composer.view().map(Message::Composer))
+                    .class(cosmic::theme::Container::Background)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
+            // A window closing after its message was sent or discarded.
+            _ => widget::space::horizontal().into(),
+        }
     }
 
     fn on_close_requested(&self, id: cosmic::iced::window::Id) -> Option<Message> {
@@ -977,6 +1003,11 @@ impl cosmic::Application for App {
                                     fl!("chat-view"),
                                     widget::toggler(self.settings.chat_view)
                                         .on_toggle(Message::SetChatView),
+                                ))
+                                .add(widget::settings::item(
+                                    fl!("composer-window"),
+                                    widget::toggler(self.settings.composer_window)
+                                        .on_toggle(Message::SetComposerWindow),
                                 ))
                                 .add(
                                     widget::settings::item::builder(fl!("sender-logos"))
@@ -1233,9 +1264,11 @@ impl cosmic::Application for App {
         // The composer stays outside `responsive`, which rebuilds its content
         // on layout and would reset the text fields' focus and cursor.
         let reader: Element<'_, Message> = match &self.composer {
-            Some(composer) => composer.view().map(Message::Composer),
-            None if !self.picked.is_empty() => self.bulk_view(),
-            None => cosmic::iced::widget::responsive(move |size| {
+            Some(composer) if self.composer_window.is_none() => {
+                composer.view().map(Message::Composer)
+            }
+            _ if !self.picked.is_empty() => self.bulk_view(),
+            _ => cosmic::iced::widget::responsive(move |size| {
                 measured.set(size.width);
                 let content = reader::view(
                     selected,
@@ -1580,6 +1613,10 @@ impl App {
                 return Task::batch([toast, send]);
             }
             Message::SendNow(generation) => return self.send_outgoing(generation),
+            Message::Composer(composer::Msg::PopOut) => {
+                self.composer_docked = false;
+                self.composer_popped = true;
+            }
             Message::Composer(composer::Msg::SendAt(at)) => {
                 let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone())
                 else {
@@ -2017,9 +2054,22 @@ impl App {
                     }
                 }
             }
-            Message::WindowResized(width) => {
+            Message::WindowResized(id, width) => {
+                // The composer's window does not shape the main layout.
+                if self.core.main_window_id() != Some(id) {
+                    if self.composer_window == Some(id) {
+                        tracing::debug!(width, "composer window shown");
+                    }
+                    return Task::none();
+                }
                 self.window_width = width;
                 return self.settle_width_later();
+            }
+            Message::SetComposerWindow(on) => {
+                self.settings.composer_window = on;
+                self.settings.save();
+                // Applies to the next message; an open one stays put.
+                self.composer_docked = true;
             }
             Message::SettleWidth(generation) => {
                 if generation == self.width_gen && self.resizing.is_none() {
@@ -2204,6 +2254,20 @@ impl App {
             }
             Message::CloseRequested(id) => return cosmic::iced::window::close(id),
             Message::WindowClosed(id) => {
+                if self.composer_window == Some(id) {
+                    // Closing it keeps the message: it goes back to the
+                    // main window.
+                    self.composer_window = None;
+                    self.composer_docked = true;
+                    self.composer_popped = false;
+                    if let Some(composer) = &mut self.composer {
+                        composer.windowed = false;
+                    }
+                    return match self.core.main_window_id() {
+                        Some(main) => cosmic::iced::window::gain_focus(main),
+                        None => self.show_window(),
+                    };
+                }
                 if self.core.main_window_id() != Some(id) {
                     return Task::none();
                 }
@@ -3548,6 +3612,35 @@ impl App {
     }
 
     /// Shows the inboxes' unread count on the app icon when it changes.
+    /// Opens or closes the composer's own window to match: open while a
+    /// message is being written in a window (by setting, or popped out),
+    /// unless it was put back in the main window; closed with the message.
+    fn sync_composer_window(&mut self) -> Task<Message> {
+        if self.composer.is_none() {
+            self.composer_docked = false;
+            self.composer_popped = false;
+            return match self.composer_window.take() {
+                Some(id) => cosmic::iced::window::close(id),
+                None => Task::none(),
+            };
+        }
+        let wanted = (self.settings.composer_window || self.composer_popped)
+            && !self.composer_docked
+            && self.core.main_window_id().is_some();
+        if !wanted || self.composer_window.is_some() {
+            return Task::none();
+        }
+        tracing::info!("opening the composer in its own window");
+        let (id, opened) =
+            cosmic::iced::window::open(crate::background::composer_window_settings());
+        self.composer_window = Some(id);
+        if let Some(composer) = &mut self.composer {
+            composer.windowed = true;
+        }
+        let title = self.set_window_title(fl!("new-message"), id);
+        Task::batch([opened.discard(), title])
+    }
+
     fn reload_outbox(&mut self) {
         if let Ok(service) = &self.service {
             self.queued = service.outbox().unwrap_or_default();

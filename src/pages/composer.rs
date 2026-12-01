@@ -48,6 +48,8 @@ pub enum Msg {
     SendLaterText(String),
     /// Send at this time (handled by the app).
     SendAt(chrono::DateTime<chrono::Local>),
+    /// Move the message to a window of its own (handled by the app).
+    PopOut,
     /// Backspace was pressed (anywhere; acted on in an empty address input).
     Backspace,
     RemoveAttachment(usize),
@@ -251,6 +253,8 @@ pub struct Composer {
     show_quote: bool,
     /// The "Send later" choices are shown.
     send_later: bool,
+    /// Shown in a window of its own.
+    pub windowed: bool,
     send_later_text: String,
 }
 
@@ -324,6 +328,7 @@ impl Composer {
             quote: draft.quote,
             show_quote: false,
             send_later: false,
+            windowed: false,
             send_later_text: String::new(),
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
@@ -736,7 +741,7 @@ impl Composer {
             Msg::ToggleSendLater => self.send_later = !self.send_later,
             Msg::SendLaterText(text) => self.send_later_text = text,
             // Handled by the app.
-            Msg::SendAt(_) => {}
+            Msg::SendAt(_) | Msg::PopOut => {}
             Msg::RemoveAddress(field, index) => {
                 let text = self.field_mut(field);
                 let (mut done, typing) = split_addresses(text);
@@ -1020,7 +1025,7 @@ impl Composer {
         let spacing = cosmic::theme::spacing();
         let divider = || widget::divider::horizontal::light();
 
-        let header = widget::row::with_capacity(2)
+        let header = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .padding([
                 spacing.space_s,
@@ -1029,6 +1034,11 @@ impl Composer {
                 spacing.space_m,
             ])
             .push(widget::text::heading(self.title.clone()).width(Length::Fill))
+            .push_maybe((!self.windowed).then(|| {
+                widget::button::icon(icon::from_name("window-pop-out-symbolic"))
+                    .tooltip(fl!("pop-out"))
+                    .on_press(Msg::PopOut)
+            }))
             .push(
                 widget::button::icon(icon::from_name("window-close-symbolic"))
                     .tooltip(fl!("discard"))

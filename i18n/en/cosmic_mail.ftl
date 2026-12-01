@@ -311,3 +311,5 @@ send-now = Send now
 scheduled-for = Scheduled for { $when }
 scheduled-sent = Scheduled message sent: { $subject }
 sent-when-online = No connection: the message is in the Outbox and will be sent when you are back online.
+pop-out = Open in a separate window
+composer-window = Write messages in a separate window
