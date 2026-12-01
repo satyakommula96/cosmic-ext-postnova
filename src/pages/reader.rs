@@ -43,6 +43,8 @@ pub struct Html<'a> {
     pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
     /// Sender logos, when turned on.
     pub logos: Option<&'a super::message_list::Logos>,
+    /// The "Move to" folder list is open.
+    pub move_menu: bool,
 }
 use mail_core::compose::ReplyKind;
 
@@ -66,7 +68,12 @@ pub fn view<'a>(
     let mut page = widget::column::with_capacity(conversation.len() + 2)
         .spacing(spacing.space_s)
         .padding(spacing.space_l)
-        .push(actions(head, role, html.move_targets.get(&head.account_id)))
+        .push(actions(
+            head,
+            role,
+            html.move_targets.get(&head.account_id),
+            html.move_menu,
+        ))
         .push(subject_line(head, conversation.len()));
 
     let latest = conversation.last().map(|m| m.id);
@@ -108,6 +115,7 @@ fn actions<'a>(
     head: &'a MessageSummary,
     role: Option<FolderRole>,
     targets: Option<&'a (Vec<String>, Vec<mail_core::models::FolderId>)>,
+    menu_open: bool,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let id = head.id;
@@ -175,16 +183,40 @@ fn actions<'a>(
         ));
     }
     if let Some((names, ids)) = targets {
-        let ids = ids.clone();
-        row = row.push(
-            widget::dropdown(names.as_slice(), Some(0), move |i| {
-                match i.checked_sub(1).and_then(|i| ids.get(i)) {
-                    Some(folder) => Message::MoveTo(id, *folder),
-                    None => Message::Done(Ok(())),
-                }
-            })
-            .width(Length::Fixed(150.0)),
-        );
+        // An icon that opens the folder list, like the other tools; a
+        // dropdown with its text label got squeezed in narrow panes.
+        let button = widget::button::icon(icon::from_name("folder-symbolic"))
+            .tooltip(fl!("move-to"))
+            .selected(menu_open)
+            .on_press(Message::ToggleMoveMenu);
+        let mut popover = widget::popover(button)
+            .position(widget::popover::Position::Bottom)
+            .on_close(Message::CloseMoveMenu);
+        if menu_open {
+            // names[0] is the "Move to…" heading.
+            let items = names.iter().skip(1).zip(ids.iter()).map(|(name, folder)| {
+                widget::button::custom(
+                    widget::text::body(name.as_str())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .class(cosmic::theme::Button::MenuItem)
+                .width(Length::Fill)
+                .padding([spacing.space_xxs, spacing.space_s])
+                .on_press(Message::MoveTo(id, *folder))
+                .into()
+            });
+            popover = popover.popup(
+                widget::container(
+                    widget::scrollable(widget::column::with_children(items).width(Length::Fill))
+                        .height(Length::Shrink),
+                )
+                .width(Length::Fixed(220.0))
+                .max_height(360.0)
+                .padding(spacing.space_xxs)
+                .class(cosmic::theme::Container::Dropdown),
+            );
+        }
+        row = row.push(popover);
     }
     let delete_tip = if role == Some(FolderRole::Trash) {
         fl!("delete-forever")

@@ -277,6 +277,8 @@ pub enum Message {
     SetChatView(bool),
     SetSenderLogos(bool),
     OpenInTab(MessageId),
+    ToggleMoveMenu,
+    CloseMoveMenu,
     CloseTab(MessageId),
     LogoLoaded(String, Option<Vec<u8>>),
     SignatureAccount(usize),
@@ -375,6 +377,8 @@ pub struct App {
     /// Open message tabs (head message, subject); the active one is
     /// `selected`.
     tabs: Vec<(MessageId, String)>,
+    /// The reader's "Move to" folder list is open.
+    move_menu: bool,
     pending: Vec<Pending>,
     pending_gen: u64,
     /// Conversations picked with Ctrl/Shift-click.
@@ -463,6 +467,7 @@ impl cosmic::Application for App {
             logos: Default::default(),
             logos_requested: HashSet::new(),
             tabs: Vec::new(),
+            move_menu: false,
             email_theme_labels: vec![
                 fl!("email-theme-original"),
                 fl!("email-theme-dark"),
@@ -979,6 +984,7 @@ impl cosmic::Application for App {
                         select_text: &self.select_text,
                         move_targets: &self.move_targets,
                         logos: self.settings.sender_logos.then_some(&self.logos),
+                        move_menu: self.move_menu,
                     },
                     self.settings.chat_view,
                 );
@@ -1076,7 +1082,9 @@ impl cosmic::Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
-        if self.core.window.show_context {
+        if self.move_menu {
+            self.move_menu = false;
+        } else if self.core.window.show_context {
             self.form = None;
             self.settings_open = false;
             self.core.window.show_context = false;
@@ -2132,7 +2140,10 @@ impl App {
                 }
                 return self.set_unread_many(ids, false);
             }
+            Message::ToggleMoveMenu => self.move_menu = !self.move_menu,
+            Message::CloseMoveMenu => self.move_menu = false,
             Message::MoveTo(id, folder) => {
+                self.move_menu = false;
                 return cosmic::Application::update(
                     self,
                     Message::Move(id, Destination::Folder(folder)),
@@ -2675,6 +2686,7 @@ impl App {
     }
 
     fn clear_reader(&mut self) {
+        self.move_menu = false;
         self.pages.clear();
         self.select_text.clear();
         self.hover = None;
