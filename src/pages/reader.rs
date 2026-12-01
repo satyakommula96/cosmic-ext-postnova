@@ -37,6 +37,8 @@ pub struct Html<'a> {
     /// Per account: "Move to…" label plus folder names, and folder ids.
     pub move_targets:
         &'a HashMap<mail_core::models::AccountId, (Vec<String>, Vec<mail_core::models::FolderId>)>,
+    /// Messages shown as selectable text, with their read-only editors.
+    pub select_text: &'a HashMap<MessageId, cosmic::iced::widget::text_editor::Content>,
     /// Thumbnails of image attachments, by (message, attachment index).
     pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
 }
@@ -477,6 +479,53 @@ fn body_view<'a>(
                     }
                     simple.push(super::document_view::view(blocks)).into()
                 }
+            };
+            // Selectable text replaces the rendered view while active.
+            let content: Element<'a, Message> = match html.select_text.get(&id) {
+                Some(editor) => widget::column::with_capacity(2)
+                    .spacing(spacing.space_xs)
+                    .push(
+                        widget::row::with_capacity(3)
+                            .spacing(spacing.space_xs)
+                            .align_y(Alignment::Center)
+                            .push(
+                                widget::text::caption(fl!("select-text-hint")).width(Length::Fill),
+                            )
+                            .push(
+                                widget::button::text(fl!("copy-all"))
+                                    .on_press(Message::CopyText(id)),
+                            )
+                            .push(
+                                widget::button::standard(fl!("done"))
+                                    .on_press(Message::ToggleSelectText(id)),
+                            ),
+                    )
+                    .push(
+                        widget::container(
+                            cosmic::iced::widget::text_editor(editor)
+                                .on_action(move |action| Message::SelectTextAction(id, action))
+                                .padding(spacing.space_s),
+                        )
+                        .class(cosmic::theme::Container::Card),
+                    )
+                    .into(),
+                None => widget::column::with_capacity(2)
+                    .spacing(spacing.space_xxs)
+                    .push(
+                        widget::row::with_capacity(3)
+                            .spacing(spacing.space_xs)
+                            .push(widget::space::horizontal())
+                            .push(
+                                widget::button::text(fl!("copy-all"))
+                                    .on_press(Message::CopyText(id)),
+                            )
+                            .push(
+                                widget::button::text(fl!("select-text"))
+                                    .on_press(Message::ToggleSelectText(id)),
+                            ),
+                    )
+                    .push(content)
+                    .into(),
             };
             let mut col = widget::column::with_capacity(3)
                 .spacing(spacing.space_m)

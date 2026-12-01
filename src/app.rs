@@ -238,6 +238,9 @@ pub enum Message {
     ToggleSimpleView(MessageId),
     ToggleActualSize(MessageId),
     ToggleQuoted(MessageId),
+    ToggleSelectText(MessageId),
+    SelectTextAction(MessageId, cosmic::iced::widget::text_editor::Action),
+    CopyText(MessageId),
     AskUnsubscribe(MessageId),
     Unsubscribe(MessageId),
     Unsubscribed(Result<Option<String>, String>),
@@ -327,6 +330,8 @@ pub struct App {
     show_quoted: HashSet<MessageId>,
     /// Thumbnails of image attachments, and which have been requested.
     previews: HashMap<(MessageId, usize), widget::image::Handle>,
+    /// Messages shown as selectable text.
+    select_text: HashMap<MessageId, cosmic::iced::widget::text_editor::Content>,
     previews_requested: HashSet<(MessageId, usize)>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
@@ -417,6 +422,7 @@ impl cosmic::Application for App {
             fit_width: HashSet::new(),
             show_quoted: HashSet::new(),
             previews: HashMap::new(),
+            select_text: HashMap::new(),
             previews_requested: HashSet::new(),
             hover: None,
             window_width: 1280.0,
@@ -892,6 +898,7 @@ impl cosmic::Application for App {
                         show_quoted: &self.show_quoted,
                         in_thread: self.conversation.len() > 1,
                         previews: &self.previews,
+                        select_text: &self.select_text,
                         move_targets: &self.move_targets,
                     },
                     self.settings.chat_view,
@@ -1359,6 +1366,33 @@ impl App {
                 }
                 Err(e) => self.notice = Some(fl!("unsubscribe-failed", error = e)),
             },
+            Message::ToggleSelectText(id) => {
+                if self.select_text.remove(&id).is_none()
+                    && let Some(text) = self.message_text(id)
+                {
+                    self.select_text.insert(
+                        id,
+                        cosmic::iced::widget::text_editor::Content::with_text(&text),
+                    );
+                }
+            }
+            Message::SelectTextAction(id, action) => {
+                // Read-only: selection, movement and copy, never edits.
+                if !action.is_edit()
+                    && let Some(editor) = self.select_text.get_mut(&id)
+                {
+                    editor.perform(action);
+                }
+            }
+            Message::CopyText(id) => {
+                if let Some(text) = self.message_text(id) {
+                    let toast = self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("text-copied")))
+                        .map(cosmic::Action::App);
+                    return Task::batch([cosmic::iced::clipboard::write(text), toast]);
+                }
+            }
             Message::ToggleQuoted(id) => {
                 if !self.show_quoted.remove(&id) {
                     self.show_quoted.insert(id);
@@ -2220,6 +2254,14 @@ impl App {
         self.signature_editor = cosmic::iced::widget::text_editor::Content::with_text(&text);
     }
 
+    /// A message's plain text (what the simple view shows).
+    fn message_text(&self, id: MessageId) -> Option<String> {
+        match self.bodies.get(&id) {
+            Some(BodyState::Loaded(body, ..)) => Some(body.text.clone()),
+            _ => None,
+        }
+    }
+
     /// Loads thumbnails for image attachments of open messages.
     fn load_previews(&mut self) -> Task<Message> {
         const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -2327,6 +2369,7 @@ impl App {
 
     fn clear_reader(&mut self) {
         self.pages.clear();
+        self.select_text.clear();
         self.hover = None;
         self.conversation.clear();
         self.bodies.clear();

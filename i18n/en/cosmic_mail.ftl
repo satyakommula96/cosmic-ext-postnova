@@ -221,3 +221,8 @@ server-search-found = { $count ->
    *[other] { $count } more messages found on the server
 }
 server-search-failed = Server search failed ({ $error }).
+select-text = Select text
+select-text-hint = Select with the mouse or Ctrl+A, then copy with Ctrl+C.
+copy-all = Copy all
+text-copied = Text copied
+done = Done
