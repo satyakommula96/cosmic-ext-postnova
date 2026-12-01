@@ -240,7 +240,6 @@ email-theme-dark = Dark
 email-theme-match = Match app theme
 sender-logos = Sender logos
 sender-logos-hint = Downloads icons from senders' websites, which can tell them when you read mail
-close-tab = Close tab
 older-messages = { $count ->
     [one] 1 older message
    *[other] { $count } older messages

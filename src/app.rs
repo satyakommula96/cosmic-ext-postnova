@@ -2311,7 +2311,6 @@ impl App {
                 .push(
                     widget::button::icon(icon::from_name("window-close-symbolic"))
                         .extra_small()
-                        .tooltip(fl!("close-tab"))
                         .on_press(Message::CloseTab(*id)),
                 );
             widget::button::custom(content)
