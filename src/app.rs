@@ -273,6 +273,7 @@ pub enum Message {
     /// The reader width stopped changing (debounce generation).
     SettleWidth(u64),
     SetCompactList(bool),
+    SetEmailTheme(usize),
     SetChatView(bool),
     SignatureAccount(usize),
     SignatureEdit(cosmic::iced::widget::text_editor::Action),
@@ -363,6 +364,7 @@ pub struct App {
     signature_editor: cosmic::iced::widget::text_editor::Content,
     signature_account: usize,
     account_labels: Vec<String>,
+    email_theme_labels: Vec<String>,
     pending: Vec<Pending>,
     pending_gen: u64,
     /// Conversations picked with Ctrl/Shift-click.
@@ -448,6 +450,11 @@ impl cosmic::Application for App {
             signature_editor: cosmic::iced::widget::text_editor::Content::new(),
             signature_account: 0,
             account_labels: Vec::new(),
+            email_theme_labels: vec![
+                fl!("email-theme-original"),
+                fl!("email-theme-dark"),
+                fl!("email-theme-match"),
+            ],
             pending: Vec::new(),
             pending_gen: 0,
             picked: HashSet::new(),
@@ -678,6 +685,16 @@ impl cosmic::Application for App {
                                     fl!("chat-view"),
                                     widget::toggler(self.settings.chat_view)
                                         .on_toggle(Message::SetChatView),
+                                ))
+                                .add(widget::settings::item(
+                                    fl!("email-theme"),
+                                    widget::dropdown(
+                                        &self.email_theme_labels,
+                                        crate::settings::EmailTheme::ALL
+                                            .iter()
+                                            .position(|t| *t == self.settings.email_theme),
+                                        Message::SetEmailTheme,
+                                    ),
                                 )),
                         )
                         .push({
@@ -1560,6 +1577,10 @@ impl App {
                 self.settings.compact_list = on;
                 self.settings.save();
             }
+            Message::SetEmailTheme(i) => {
+                self.settings.email_theme = crate::settings::EmailTheme::ALL[i.min(2)];
+                self.settings.save();
+            }
             Message::CloseHelp => self.show_help = false,
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::CloseReader => {
@@ -2399,6 +2420,7 @@ impl App {
             width: self.render_width,
             scale: self.core.scale_factor(),
             allow_remote: false,
+            dark: self.settings.email_theme.dark(cosmic::theme::is_dark()),
         };
         let mut tasks = Vec::new();
         for id in self.expanded.iter().copied().collect::<Vec<_>>() {

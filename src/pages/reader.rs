@@ -459,6 +459,7 @@ fn body_view<'a>(
                     html.sheet_width,
                     sender,
                     html.fit_width.contains(&id),
+                    text_tools(id),
                 )),
                 (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
                 _ => None,
@@ -466,18 +467,20 @@ fn body_view<'a>(
             let content: Element<'a, Message> = match rendered {
                 Some(element) => element,
                 None => {
-                    let mut simple = widget::column::with_capacity(2).spacing(spacing.space_s);
+                    let mut tools = Vec::with_capacity(3);
                     if body.html.is_some() {
-                        simple = simple.push(
-                            widget::row::with_capacity(2)
-                                .push(widget::space::horizontal())
-                                .push(
-                                    widget::button::text(fl!("original-view"))
-                                        .on_press(Message::ToggleSimpleView(id)),
-                                ),
-                        );
+                        tools.push(html_view::tool(
+                            "text-html-symbolic",
+                            fl!("original-view"),
+                            Message::ToggleSimpleView(id),
+                        ));
                     }
-                    simple.push(super::document_view::view(blocks)).into()
+                    tools.extend(text_tools(id));
+                    widget::column::with_capacity(2)
+                        .spacing(spacing.space_xxs)
+                        .push(html_view::toolbar(tools))
+                        .push(super::document_view::view(blocks))
+                        .into()
                 }
             };
             // Selectable text replaces the rendered view while active.
@@ -509,23 +512,7 @@ fn body_view<'a>(
                         .class(cosmic::theme::Container::Card),
                     )
                     .into(),
-                None => widget::column::with_capacity(2)
-                    .spacing(spacing.space_xxs)
-                    .push(
-                        widget::row::with_capacity(3)
-                            .spacing(spacing.space_xs)
-                            .push(widget::space::horizontal())
-                            .push(
-                                widget::button::text(fl!("copy-all"))
-                                    .on_press(Message::CopyText(id)),
-                            )
-                            .push(
-                                widget::button::text(fl!("select-text"))
-                                    .on_press(Message::ToggleSelectText(id)),
-                            ),
-                    )
-                    .push(content)
-                    .into(),
+                None => content,
             };
             let mut col = widget::column::with_capacity(3)
                 .spacing(spacing.space_m)
@@ -743,6 +730,18 @@ fn attachment_card<'a>(
         .padding(spacing.space_xs)
         .class(cosmic::theme::Container::Card)
         .into()
+}
+
+/// Select-text and Copy-all buttons for a message's tool row.
+fn text_tools<'a>(id: MessageId) -> Vec<Element<'a, Message>> {
+    vec![
+        html_view::tool(
+            "edit-select-all-symbolic",
+            fl!("select-text"),
+            Message::ToggleSelectText(id),
+        ),
+        html_view::tool("edit-copy-symbolic", fl!("copy-all"), Message::CopyText(id)),
+    ]
 }
 
 #[cfg(test)]

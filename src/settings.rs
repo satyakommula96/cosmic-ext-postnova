@@ -24,6 +24,33 @@ pub struct Settings {
     pub trusted_image_domains: Vec<String>,
     pub sidebar_width: f32,
     pub list_width: f32,
+    /// How HTML emails are coloured.
+    pub email_theme: EmailTheme,
+}
+
+/// Colouring of HTML emails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmailTheme {
+    /// As the sender designed them (usually light).
+    #[default]
+    Original,
+    /// Always darkened.
+    Dark,
+    /// Darkened when the app uses a dark theme.
+    MatchApp,
+}
+
+impl EmailTheme {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Dark, Self::MatchApp];
+
+    /// Whether emails are painted dark, given the app theme.
+    pub fn dark(self, app_is_dark: bool) -> bool {
+        match self {
+            Self::Original => false,
+            Self::Dark => true,
+            Self::MatchApp => app_is_dark,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -37,6 +64,7 @@ impl Default for Settings {
             trusted_image_domains: Vec::new(),
             sidebar_width: 270.0,
             list_width: 400.0,
+            email_theme: EmailTheme::Original,
         }
     }
 }
@@ -93,7 +121,14 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{EmailTheme, Settings};
+
+    #[test]
+    fn email_theme_follows_the_app_when_asked() {
+        assert!(!EmailTheme::Original.dark(true));
+        assert!(EmailTheme::Dark.dark(false));
+        assert!(EmailTheme::MatchApp.dark(true) && !EmailTheme::MatchApp.dark(false));
+    }
 
     #[test]
     fn trusted_images_by_sender_or_domain() {

@@ -234,3 +234,7 @@ account-saved = Account saved
 replied = Replied
 has-attachments = Has attachments
 select-messages = Select messages
+email-theme = Email colours
+email-theme-original = Original
+email-theme-dark = Dark
+email-theme-match = Match app theme

@@ -18,6 +18,7 @@ async fn main() {
             width,
             scale: 1.0,
             allow_remote: false,
+            dark: std::env::var_os("DARK").is_some(),
         };
         let page = mail_render::Renderer::new()
             .render(0, html, options)
@@ -65,6 +66,7 @@ async fn main() {
                 .unwrap_or(700),
             scale: 1.0,
             allow_remote: false,
+            dark: std::env::var_os("DARK").is_some(),
         };
         match renderer.render(id as u64, html, options).await {
             Ok(page) => {

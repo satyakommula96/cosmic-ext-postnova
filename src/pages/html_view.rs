@@ -73,6 +73,7 @@ pub fn view<'a>(
     available: f32,
     sender: &'a str,
     fit_width: bool,
+    extra_tools: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     match state {
@@ -138,22 +139,29 @@ pub fn view<'a>(
                         .class(cosmic::theme::Container::Secondary),
                 );
             }
-            let mut tools = widget::row::with_capacity(3)
-                .spacing(spacing.space_xxs)
-                .push(widget::space::horizontal());
+            let mut tools: Vec<Element<'a, Message>> = Vec::with_capacity(4);
             if page.is_wide(available) {
-                tools = tools.push(
-                    widget::button::text(if fit_width {
-                        fl!("actual-size")
-                    } else {
-                        fl!("fit-width")
-                    })
-                    .on_press(Message::ToggleActualSize(id)),
-                );
+                tools.push(if fit_width {
+                    tool(
+                        "zoom-original-symbolic",
+                        fl!("actual-size"),
+                        Message::ToggleActualSize(id),
+                    )
+                } else {
+                    tool(
+                        "zoom-fit-best-symbolic",
+                        fl!("fit-width"),
+                        Message::ToggleActualSize(id),
+                    )
+                });
             }
-            column = column.push(tools.push(
-                widget::button::text(fl!("simple-view")).on_press(Message::ToggleSimpleView(id)),
+            tools.push(tool(
+                "text-x-generic-symbolic",
+                fl!("simple-view"),
+                Message::ToggleSimpleView(id),
             ));
+            tools.extend(extra_tools);
+            column = column.push(toolbar(tools));
 
             // Never wider than the pane: wide layouts are scaled down.
             let shown = page.display_width(available, fit_width);
@@ -171,10 +179,15 @@ pub fn view<'a>(
             let clickable = cosmic::iced::widget::mouse_area(sheet)
                 .on_move(move |p| Message::PageHover(id, p))
                 .on_press(Message::PageClick(id));
+            let paper_color = if page.options.dark {
+                cosmic::iced::Color::from_rgb8(30, 30, 30)
+            } else {
+                cosmic::iced::Color::WHITE
+            };
             let paper = widget::container(clickable)
-                .class(cosmic::theme::Container::custom(|_| {
+                .class(cosmic::theme::Container::custom(move |_| {
                     cosmic::iced::widget::container::Style {
-                        background: Some(cosmic::iced::Color::WHITE.into()),
+                        background: Some(paper_color.into()),
                         border: cosmic::iced::Border {
                             radius: 8.0.into(),
                             ..Default::default()
@@ -197,4 +210,28 @@ pub fn view<'a>(
             column.into()
         }
     }
+}
+
+/// A small icon button with a tooltip, for the row above a message body.
+pub fn tool<'a>(icon_name: &'static str, label: String, message: Message) -> Element<'a, Message> {
+    widget::tooltip(
+        widget::button::icon(icon::from_name(icon_name))
+            .extra_small()
+            .on_press(message),
+        widget::text::caption(label),
+        widget::tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+/// The right-aligned row of [`tool`] buttons above a message body.
+pub fn toolbar<'a>(tools: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut row = widget::row::with_capacity(tools.len() + 1)
+        .spacing(cosmic::theme::spacing().space_xxxs)
+        .align_y(Alignment::Center)
+        .push(widget::space::horizontal());
+    for t in tools {
+        row = row.push(t);
+    }
+    row.into()
 }
