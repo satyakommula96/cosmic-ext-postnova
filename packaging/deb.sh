@@ -18,10 +18,10 @@ arch=$(dpkg --print-architecture)
 out=target/debian
 stage="$out/${name}_${version}_${arch}"
 
-cargo build --release --locked
+cargo build --profile dist --locked
 
 rm -rf "$stage"
-just rootdir="$stage" install
+just rootdir="$stage" target-dir=target/dist install
 strip --strip-unneeded "$stage/usr/bin/$name"
 install -Dm0644 LICENSE "$stage/usr/share/doc/$name/copyright"
 

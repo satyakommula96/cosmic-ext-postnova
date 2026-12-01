@@ -62,6 +62,14 @@ features = [
 [profile.release]
 lto = "thin"
 
+# Packages (just deb): full LTO and one codegen unit for the smallest,
+# fastest binary; slower to build, so everyday release builds stay thin.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true
+
 [dev-dependencies]
 tempfile = "3.27.0"
 
