@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 mod app;
+mod background;
+mod badge;
 mod i18n;
 mod logging;
 mod logos;
 mod notifications;
 mod pages;
+mod resume;
 mod settings;
 mod sound;
 
@@ -31,13 +34,25 @@ fn main() -> cosmic::iced::Result {
     let requested = i18n_embed::DesktopLanguageRequester::requested_languages();
     i18n::init(&requested);
 
+    // Started at login: no window until the app is opened.
+    let hidden = std::env::args().any(|a| a == background::FLAG);
+    // Opened as the mail handler: `cosmic-mail mailto:…` (the desktop
+    // entry's %u).
+    let mailto = std::env::args().skip(1).find(|a| {
+        a.get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+    });
     let settings = cosmic::app::Settings::default()
-        .size(cosmic::iced::Size::new(1200.0, 800.0))
+        .size(background::WINDOW_SIZE)
         .size_limits(
             cosmic::iced::Limits::NONE
-                .min_width(480.0)
-                .min_height(360.0),
-        );
+                .min_width(background::MIN_SIZE.width)
+                .min_height(background::MIN_SIZE.height),
+        )
+        // Closing the window decides between quitting and running on.
+        .exit_on_close(false)
+        .no_main_window(hidden);
 
-    cosmic::app::run::<app::App>(settings, ())
+    // A second launch shows the running instance's window instead.
+    cosmic::app::run_single_instance::<app::App>(settings, app::Flags { hidden, mailto })
 }

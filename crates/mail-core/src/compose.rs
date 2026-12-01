@@ -14,6 +14,7 @@ use crate::models::{Address, MessageSummary};
 pub struct Draft {
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
     pub subject: String,
     pub body: String,
     /// Message-ID being replied to, without angle brackets.
@@ -102,6 +103,7 @@ pub fn reply(
     Draft {
         to,
         cc,
+        bcc: vec![],
         subject: prefixed("Re:", &original.subject),
         body: String::new(),
         in_reply_to: original.message_id.clone(),
@@ -375,6 +377,67 @@ pub fn markdown_to_html(text: &str) -> String {
     )
 }
 
+/// A new message from a `mailto:` link (RFC 6068): recipients from the
+/// path and the `to`, `cc` and `bcc` fields, plus `subject` and `body`.
+/// Addresses that do not parse are left out. `None` when `url` is not a
+/// `mailto:` link.
+pub fn from_mailto(url: &str) -> Option<Draft> {
+    let url = url.trim();
+    let rest = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+        .map(|_| &url[7..])?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let addresses = |raw: &str| {
+        percent_decode(raw)
+            .split(',')
+            .filter_map(|a| parse_addresses(a).ok())
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let mut draft = Draft {
+        to: addresses(path),
+        ..Default::default()
+    };
+    for field in query.split('&') {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        match name.to_ascii_lowercase().as_str() {
+            "to" => draft.to.extend(addresses(value)),
+            "cc" => draft.cc.extend(addresses(value)),
+            "bcc" => draft.bcc.extend(addresses(value)),
+            "subject" => draft.subject = percent_decode(value),
+            // Line breaks are encoded as %0D%0A.
+            "body" => draft.body = percent_decode(value).replace("\r\n", "\n"),
+            _ => {}
+        }
+    }
+    Some(draft)
+}
+
+/// Decodes `%XX` escapes (UTF-8). Unlike form encoding, `+` stays `+`, as
+/// `mailto:` links use it in addresses.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Reads a comma-separated address field like `Ada <ada@x.org>, bob@y.org`.
 pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
     let input = input.trim().trim_end_matches([',', ';']);
@@ -395,6 +458,25 @@ pub fn parse_addresses(input: &str) -> Result<Vec<Address>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailto_links_fill_a_new_message() {
+        let d = from_mailto(
+            "MAILTO:ada@x.org,bob+lists@y.org?cc=c%40z.org&Subject=Hi%20there%21&body=Line%201%0D%0ALine%202&bcc=d@z.org&x-other=1",
+        )
+        .unwrap();
+        let emails = |list: &[Address]| list.iter().map(|a| a.email.clone()).collect::<Vec<_>>();
+        assert_eq!(emails(&d.to), ["ada@x.org", "bob+lists@y.org"]);
+        assert_eq!(emails(&d.cc), ["c@z.org"]);
+        assert_eq!(emails(&d.bcc), ["d@z.org"]);
+        assert_eq!(d.subject, "Hi there!");
+        assert_eq!(d.body, "Line 1\nLine 2");
+        assert!(from_mailto("https://x.org").is_none());
+        // No recipient, and a broken escape kept as typed.
+        let d = from_mailto("mailto:?subject=100%").unwrap();
+        assert!(d.to.is_empty());
+        assert_eq!(d.subject, "100%");
+    }
     use chrono::Utc;
 
     fn original() -> MessageSummary {

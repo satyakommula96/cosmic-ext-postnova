@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
@@ -71,6 +71,8 @@ impl BodyState {
 enum PendingKind {
     Move(Destination),
     Delete,
+    /// Mark all as read: shown read at once, flagged on the server after.
+    MarkRead,
 }
 
 /// An archive/move/delete waiting out its undo window.
@@ -82,6 +84,14 @@ struct Pending {
 
 /// How long Undo is offered before an action reaches the server.
 const UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+/// A message sent from the composer, waiting out its undo window.
+struct Outgoing {
+    generation: u64,
+    composer: Composer,
+    /// Handed to the server; it can no longer be undone.
+    sending: bool,
+}
 
 /// A keyboard shortcut's action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +112,7 @@ pub enum Shortcut {
     Send,
     Help,
     SelectAll,
+    Quit,
 }
 
 /// Maps a key press to a shortcut. Plain keys only count when no text
@@ -117,6 +128,7 @@ fn shortcut_for(
             Key::Named(Named::Enter) => Some(Shortcut::Send),
             Key::Character(c) if c.as_str() == "n" => Some(Shortcut::Compose),
             Key::Character(c) if c.as_str() == "f" => Some(Shortcut::Search),
+            Key::Character(c) if c.as_str() == "q" => Some(Shortcut::Quit),
             Key::Character(c) if c.as_str() == "a" && !captured => Some(Shortcut::SelectAll),
             _ => None,
         };
@@ -174,6 +186,52 @@ const LIST_MIN: f32 = 300.0;
 /// Room always left for the reader while resizing.
 const READER_MIN: f32 = 360.0;
 
+/// Command-line options.
+#[derive(Debug, Clone, Default)]
+pub struct Flags {
+    /// Start without a window (at login).
+    pub hidden: bool,
+    /// A `mailto:` link to write a message to (the app is the desktop's
+    /// mail handler).
+    pub mailto: Option<String>,
+}
+
+/// Action sent to an already running instance by a hidden start: it has
+/// nothing to show, so the running instance ignores it.
+const HIDDEN_ACTION: &str = "background";
+/// Action sent to an already running instance for a `mailto:` link, which
+/// is the action's argument.
+const COMPOSE_ACTION: &str = "compose";
+
+impl cosmic::app::CosmicFlags for Flags {
+    type SubCommand = &'static str;
+    type Args = Vec<String>;
+
+    fn action(&self) -> Option<&Self::SubCommand> {
+        if self.mailto.is_some() {
+            Some(&COMPOSE_ACTION)
+        } else {
+            self.hidden.then_some(&HIDDEN_ACTION)
+        }
+    }
+
+    fn args(&self) -> Vec<&str> {
+        self.mailto.as_deref().into_iter().collect()
+    }
+}
+
+/// The message that opens next with `j` / ↓, rendered while the current
+/// one is read.
+#[derive(Debug, Clone, Copy)]
+struct Ahead {
+    /// Newest message of the next conversation: the one shown expanded.
+    id: MessageId,
+    /// Conversation length (replies render without their quoted part).
+    messages: usize,
+    /// Its sender's remote images load without asking.
+    trusted: bool,
+}
+
 /// What the composer starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeKind {
@@ -184,6 +242,15 @@ pub enum ComposeKind {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// The compositor asked to close a window (e.g. Super+Q).
+    CloseRequested(cosmic::iced::window::Id),
+    /// A window has closed.
+    WindowClosed(cosmic::iced::window::Id),
+    SetRunInBackground(bool),
+    /// The computer woke up from suspend.
+    Resumed,
+    SetNotifyFolder(FolderId, bool),
+    SetStartAtLogin(bool),
     Core(Event),
     Refresh,
     Done(Result<(), String>),
@@ -205,7 +272,11 @@ pub enum Message {
     EditAccount(AccountId),
     AccountUpdated(Result<Account, String>),
     DismissNotice,
-    NotificationClicked(AccountId, Option<MessageId>),
+    /// A new-mail notification was clicked: its account, folder and
+    /// message (none for a summary of several).
+    NotificationClicked(AccountId, FolderId, Option<MessageId>),
+    /// Reply was picked on a new-mail notification.
+    NotificationReply(AccountId, FolderId, MessageId),
     Move(MessageId, Destination),
     Delete(MessageId),
     SyncAccount(AccountId),
@@ -215,9 +286,15 @@ pub enum Message {
     OpenLink(String),
     Compose(ComposeKind),
     Composer(composer::Msg),
-    Sent(Result<AccountId, String>),
+    /// The result of sending the outbox message of this generation.
+    Sent(u64, Result<AccountId, String>),
+    /// The undo window of an outbox message closed: send it.
+    SendNow(u64),
+    UndoSend(u64),
     CloseToast(widget::ToastId),
     OpenSettings,
+    /// Quit the app, even when it would keep running in the background.
+    Quit,
     SetNotifications(bool),
     SetNotificationSound(bool),
     Search(String),
@@ -264,7 +341,15 @@ pub enum Message {
     PreviewLoaded(MessageId, usize, Vec<u8>),
     PageHover(MessageId, cosmic::iced::Point),
     PageClick(MessageId),
-    PageRendered(MessageId, Result<mail_render::Page, String>),
+    PageRendered(
+        MessageId,
+        mail_render::Options,
+        Result<mail_render::Page, String>,
+    ),
+    /// More strips of a long page, painted after its first screen.
+    /// The render generation ([`mail_render::Page::generation`]) they
+    /// belong to.
+    PageStrips(MessageId, u64, Result<mail_render::Strips, String>),
     WindowResized(f32),
     StartResize(Splitter),
     PointerMoved(f32),
@@ -285,7 +370,8 @@ pub enum Message {
     SignatureAccount(usize),
     SignatureEdit(cosmic::iced::widget::text_editor::Action),
     SaveSignature,
-    DraftSaved(Result<(), String>, bool),
+    /// A draft was saved: its id, the result, and whether asked for.
+    DraftSaved(String, Result<(), String>, bool),
     /// Autosave timer for edit generation `u64`.
     AutoSave(u64),
     EditDraft(MessageSummary, Result<MessageBody, String>),
@@ -384,18 +470,32 @@ pub struct App {
     show_all_messages: bool,
     pending: Vec<Pending>,
     pending_gen: u64,
+    /// Sent messages in their undo window, or being sent.
+    outbox: Vec<Outgoing>,
+    /// Quit once the outbox is empty (Ctrl+Q while a message was waiting).
+    quit_when_sent: bool,
     /// Conversations picked with Ctrl/Shift-click.
     picked: HashSet<MessageId>,
     pick_anchor: Option<MessageId>,
     modifiers: cosmic::iced::keyboard::Modifiers,
     /// Per account: folder names and ids, for "Move to".
     move_targets: HashMap<AccountId, (Vec<String>, Vec<FolderId>)>,
+    /// Session bus connection (libcosmic's), for the launcher badge.
+    dbus: Option<zbus::Connection>,
+    /// Unread count last shown on the app icon.
+    badge: Option<u32>,
+    /// The message rendered ahead (see [`App::render_ahead`]), found for
+    /// a (selected, next in list) pair.
+    ahead: Option<((MessageId, MessageId), Option<Ahead>)>,
+    /// Message-IDs already announced, newest last: a Gmail message in the
+    /// inbox and a label folder arrives twice.
+    notified: VecDeque<String>,
 }
 
 impl cosmic::Application for App {
     // Multi-threaded: folder syncs run in parallel.
     type Executor = cosmic::executor::multi::Executor;
-    type Flags = ();
+    type Flags = Flags;
     type Message = Message;
     const APP_ID: &'static str = APP_ID;
 
@@ -407,7 +507,7 @@ impl cosmic::Application for App {
         &mut self.core
     }
 
-    fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
+    fn init(core: Core, flags: Flags) -> (Self, Task<Message>) {
         let service = MailService::open_default().map_err(|e| e.to_string());
         if let Err(e) = &service {
             tracing::error!("could not open mail database: {e}");
@@ -479,13 +579,23 @@ impl cosmic::Application for App {
             ],
             pending: Vec::new(),
             pending_gen: 0,
+            outbox: Vec::new(),
+            quit_when_sent: false,
             picked: HashSet::new(),
             pick_anchor: None,
             modifiers: cosmic::iced::keyboard::Modifiers::empty(),
             move_targets: HashMap::new(),
+            dbus: None,
+            badge: None,
+            ahead: None,
+            notified: VecDeque::new(),
         };
         app.reload();
-        tracing::info!(accounts = app.accounts.len(), "app ready");
+        tracing::info!(
+            accounts = app.accounts.len(),
+            hidden = flags.hidden,
+            "app ready"
+        );
         let title = match app.core.main_window_id() {
             Some(id) => app.set_window_title(fl!("app-title"), id),
             None => Task::none(),
@@ -498,7 +608,11 @@ impl cosmic::Application for App {
             }),
             Err(_) => Task::none(),
         };
-        (app, Task::batch([title, sync, watch]))
+        let mailto = match &flags.mailto {
+            Some(url) => app.compose_mailto(url),
+            None => Task::none(),
+        };
+        (app, Task::batch([title, sync, watch, mailto]))
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -548,6 +662,7 @@ impl cosmic::Application for App {
                 ("F5", fl!("refresh")),
                 ("Ctrl+A, Ctrl/Shift+click", fl!("select-all")),
                 ("Ctrl+Enter", fl!("send")),
+                ("Ctrl+Q", fl!("quit")),
                 ("Esc", fl!("close")),
             ];
             let mut list = widget::column::with_capacity(rows.len())
@@ -607,6 +722,14 @@ impl cosmic::Application for App {
                 }) => Some(Message::WindowResized(size.width)),
                 _ => None,
             }),
+            // Windows do not close by themselves (see main.rs): close them
+            // here, then WindowClosed decides whether the app keeps running.
+            cosmic::iced::event::listen_with(|event, _, id| match event {
+                cosmic::iced::Event::Window(cosmic::iced::window::Event::CloseRequested) => {
+                    Some(Message::CloseRequested(id))
+                }
+                _ => None,
+            }),
         ];
         subs.push(cosmic::iced::event::listen_with(
             |event, status, _| match event {
@@ -639,6 +762,9 @@ impl cosmic::Application for App {
                 },
             ));
         }
+        subs.push(Subscription::run(|| {
+            futures::StreamExt::map(crate::resume::wakeups(), |()| Message::Resumed)
+        }));
         if let Ok(service) = &self.service {
             subs.push(Subscription::run_with(Events(service.clone()), |events| {
                 futures::stream::unfold(events.0.subscribe(), |mut rx| async move {
@@ -661,7 +787,43 @@ impl cosmic::Application for App {
         let render = self.render_missing();
         let previews = self.load_previews();
         let logos = self.load_logos();
-        Task::batch([task, render, previews, logos])
+        let badge = self.update_badge();
+        Task::batch([task, render, previews, logos, badge])
+    }
+
+    fn on_close_requested(&self, id: cosmic::iced::window::Id) -> Option<Message> {
+        Some(Message::WindowClosed(id))
+    }
+
+    fn dbus_connection(&mut self, connection: zbus::Connection) -> Task<Message> {
+        self.dbus = Some(connection);
+        self.badge = None;
+        self.update_badge()
+    }
+
+    fn dbus_activation(&mut self, message: cosmic::dbus_activation::Message) -> Task<Message> {
+        use cosmic::dbus_activation::Details;
+        match message.msg {
+            // Another hidden start (login) while already running.
+            Details::ActivateAction { action, .. } if action == HIDDEN_ACTION => Task::none(),
+            Details::ActivateAction { action, args } if action == COMPOSE_ACTION => {
+                match args.first() {
+                    Some(url) => self.compose_mailto(url),
+                    None => self.show_window(),
+                }
+            }
+            Details::Open { url } => {
+                match url
+                    .iter()
+                    .find(|u| u.scheme().eq_ignore_ascii_case("mailto"))
+                {
+                    Some(url) => self.compose_mailto(url.as_str()),
+                    None => self.show_window(),
+                }
+            }
+            // Launched again: show the window.
+            _ => self.show_window(),
+        }
     }
 
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
@@ -681,6 +843,67 @@ impl cosmic::Application for App {
                     widget::toggler(self.settings.notification_sound)
                         .on_toggle(Message::SetNotificationSound),
                 ));
+            // The user's own folders (Gmail labels); inboxes always notify.
+            let several = self.accounts.len() > 1;
+            let mut folders = self
+                .accounts
+                .iter()
+                .flat_map(|a| {
+                    self.folders
+                        .get(&a.id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f.role.is_none())
+                        .map(move |f| (a, f))
+                })
+                .peekable();
+            let notify_folders = folders.peek().is_some().then(|| {
+                folders.fold(
+                    widget::settings::section().title(fl!("notify-folders")),
+                    |section, (account, folder)| {
+                        let label = sidebar::folder_label(folder);
+                        let label = if several {
+                            fl!(
+                                "notify-folder-in-account",
+                                folder = label,
+                                account = account.config.email.clone()
+                            )
+                        } else {
+                            label
+                        };
+                        let id = folder.id;
+                        section.add(widget::settings::item(
+                            label,
+                            widget::toggler(self.settings.notify_folders.contains(&id))
+                                .on_toggle_maybe(
+                                    self.settings
+                                        .notifications
+                                        .then_some(move |on| Message::SetNotifyFolder(id, on)),
+                                ),
+                        ))
+                    },
+                )
+            });
+            let background = widget::settings::section()
+                .title(fl!("background"))
+                .add(widget::settings::item(
+                    fl!("run-in-background"),
+                    widget::toggler(self.settings.run_in_background)
+                        .on_toggle(Message::SetRunInBackground),
+                ))
+                .add(widget::settings::item(
+                    fl!("quit-app"),
+                    widget::button::standard(fl!("quit")).on_press(Message::Quit),
+                ))
+                .add(widget::settings::item(
+                    fl!("start-at-login"),
+                    // Starting hidden only makes sense when the app runs on.
+                    widget::toggler(crate::background::starts_at_login()).on_toggle_maybe(
+                        self.settings
+                            .run_in_background
+                            .then_some(Message::SetStartAtLogin),
+                    ),
+                ));
             return Some(
                 context_drawer::context_drawer(
                     widget::column::with_capacity(6)
@@ -696,6 +919,8 @@ impl cosmic::Application for App {
                             },
                         ))
                         .push(section)
+                        .push_maybe(notify_folders)
+                        .push(background)
                         .push(
                             widget::settings::section()
                                 .title(fl!("appearance"))
@@ -858,13 +1083,13 @@ impl cosmic::Application for App {
                     .on_press(Message::ToggleFilters),
             )
             .push(
-                widget::button::icon(icon::from_name("object-select-symbolic"))
+                widget::button::icon(icon::from_name("checkbox-checked-symbolic"))
                     .tooltip(fl!("select-messages"))
                     .selected(self.selecting)
                     .on_press(Message::ToggleSelecting),
             )
             .push(
-                widget::button::icon(icon::from_name("mail-read-symbolic"))
+                widget::button::icon(icon::from_name("mail-mark-read-symbolic"))
                     .tooltip(fl!("mark-all-read"))
                     .on_press_maybe(
                         self.messages
@@ -1139,6 +1364,10 @@ impl App {
                     }
                     Event::NewMail(account, messages) => {
                         self.reload();
+                        let messages = self.worth_announcing(messages);
+                        if messages.is_empty() {
+                            return Task::none();
+                        }
                         let Some(account) = self.accounts.iter().find(|a| a.id == account) else {
                             return Task::none();
                         };
@@ -1153,7 +1382,12 @@ impl App {
                 }
             }
             Message::Refresh => return self.sync_all(),
-            Message::Compose(kind) => self.open_composer(kind),
+            Message::Compose(kind) => {
+                // A message being written is kept as a draft.
+                let save = self.save_replaced_composer();
+                self.open_composer(kind);
+                return save;
+            }
             Message::Composer(composer::Msg::Discard) => {
                 // A discarded message's saved draft goes too.
                 let Some(composer) = self.composer.take() else {
@@ -1199,8 +1433,15 @@ impl App {
                     return self.save_draft(false);
                 }
             }
-            Message::DraftSaved(result, manual) => {
-                let Some(composer) = &mut self.composer else {
+            Message::DraftSaved(id, result, manual) => {
+                // The composer may have been replaced or sent meanwhile.
+                let Some(composer) = self
+                    .composer
+                    .as_mut()
+                    .into_iter()
+                    .chain(self.outbox.iter_mut().map(|o| &mut o.composer))
+                    .find(|c| c.draft_id == id)
+                else {
                     return Task::none();
                 };
                 composer.saving = false;
@@ -1230,6 +1471,7 @@ impl App {
                     let draft = mail_core::compose::Draft {
                         to: summary.to.clone(),
                         cc: summary.cc.clone(),
+                        bcc: vec![],
                         subject: summary.subject.clone(),
                         body: text,
                         in_reply_to: None,
@@ -1247,20 +1489,55 @@ impl App {
                 Err(e) => self.notice = Some(e),
             },
             Message::Composer(composer::Msg::Send) => {
-                let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone())
+                let Some(composer) = &mut self.composer else {
+                    return Task::none();
+                };
+                if let Err(e) = composer.outgoing() {
+                    composer.error = Some(e);
+                    return Task::none();
+                }
+                // The composer closes now; the message waits out the undo
+                // window before it reaches the server.
+                let Some(mut composer) = self.composer.take() else {
+                    return Task::none();
+                };
+                composer.error = None;
+                self.pending_gen += 1;
+                let generation = self.pending_gen;
+                self.outbox.push(Outgoing {
+                    generation,
+                    composer,
+                    sending: false,
+                });
+                let toast = widget::toaster::Toast::new(fl!("sending-soon"))
+                    .duration(widget::toaster::Duration::Custom(UNDO_WINDOW))
+                    .action(fl!("undo"), move |_| Message::UndoSend(generation));
+                let toast = self.toasts.push(toast).map(cosmic::Action::App);
+                let send = cosmic::task::future(async move {
+                    tokio::time::sleep(UNDO_WINDOW).await;
+                    Message::SendNow(generation)
+                });
+                return Task::batch([toast, send]);
+            }
+            Message::SendNow(generation) => return self.send_outgoing(generation),
+            Message::UndoSend(generation) => {
+                let Some(index) = self
+                    .outbox
+                    .iter()
+                    .position(|o| o.generation == generation && !o.sending)
                 else {
                     return Task::none();
                 };
-                match composer.outgoing() {
-                    Err(e) => composer.error = Some(e),
-                    Ok((account, outgoing)) => {
-                        composer.sending = true;
-                        return cosmic::task::future(async move {
-                            let result = service.send(account, outgoing).await.map(|()| account);
-                            Message::Sent(result.map_err(|e| e.to_string()))
-                        });
-                    }
-                }
+                let outgoing = self.outbox.remove(index);
+                tracing::debug!("sending undone");
+                // A message started meanwhile is kept as a draft.
+                let save = self.save_replaced_composer();
+                self.composer = Some(outgoing.composer);
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!("send-undone")))
+                    .map(cosmic::Action::App);
+                return Task::batch([save, toast, self.show_window()]);
             }
             Message::Composer(msg) => {
                 let address_edit = matches!(
@@ -1296,28 +1573,42 @@ impl App {
                     }
                 }
             }
-            Message::Sent(result) => match result {
-                Ok(account) => {
-                    tracing::info!(account, "message sent");
-                    self.composer = None;
-                    let toast = self
-                        .toasts
-                        .push(widget::toaster::Toast::new(fl!("message-sent")))
-                        .map(cosmic::Action::App);
-                    // Picks up the copy in Sent so the conversation shows it.
-                    return Task::batch([
-                        toast,
-                        cosmic::Application::update(self, Message::SyncAccount(account)),
-                    ]);
-                }
-                Err(e) => {
-                    tracing::warn!("sending failed: {e}");
-                    if let Some(composer) = &mut self.composer {
+            Message::Sent(generation, result) => {
+                let Some(index) = self.outbox.iter().position(|o| o.generation == generation)
+                else {
+                    return Task::none();
+                };
+                let outgoing = self.outbox.remove(index);
+                let quit = self.quit_when_sent && self.outbox.is_empty();
+                match result {
+                    Ok(account) => {
+                        tracing::info!(account, "message sent");
+                        if quit {
+                            return cosmic::iced::exit();
+                        }
+                        let toast = self
+                            .toasts
+                            .push(widget::toaster::Toast::new(fl!("message-sent")))
+                            .map(cosmic::Action::App);
+                        // Picks up the copy in Sent so the conversation shows it.
+                        return Task::batch([
+                            toast,
+                            cosmic::Application::update(self, Message::SyncAccount(account)),
+                        ]);
+                    }
+                    Err(e) => {
+                        tracing::warn!("sending failed: {e}");
+                        // Back to the composer, with the error, to retry.
+                        self.quit_when_sent = false;
+                        let mut composer = outgoing.composer;
                         composer.sending = false;
                         composer.error = Some(e);
+                        let save = self.save_replaced_composer();
+                        self.composer = Some(composer);
+                        return Task::batch([save, self.show_window()]);
                     }
                 }
-            },
+            }
             Message::CloseToast(id) => self.toasts.remove(id),
             Message::SearchServer => {
                 let (Ok(service), query) = (self.service.clone(), self.search.trim().to_owned())
@@ -1543,19 +1834,50 @@ impl App {
                     }
                 });
             }
-            Message::PageRendered(id, result) => {
-                let wanted = match self.pages.get(&id) {
-                    Some(PageState::Rendering(options)) => Some(*options),
-                    _ => None,
-                };
+            Message::PageRendered(id, options, result) => {
+                let wanted = matches!(
+                    self.pages.get(&id),
+                    Some(PageState::Rendering(o)) if *o == options
+                );
+                if !wanted {
+                    // A newer render was requested meanwhile; it will arrive.
+                    return Task::none();
+                }
                 match result {
-                    Ok(page) if Some(page.options) == wanted => {
+                    Ok(page) => {
                         self.pages
                             .insert(id, PageState::Ready(ReadyPage::new(page)));
                     }
-                    // A newer render was requested meanwhile; it will arrive.
-                    Ok(_) => {}
+                    // Dropped while the message was off screen: forget the
+                    // attempt, so it is rendered again if it comes back.
+                    Err(e) if e == mail_render::CANCELLED => {
+                        self.pages.remove(&id);
+                    }
                     Err(e) => {
+                        self.pages.insert(id, PageState::Failed(e));
+                    }
+                }
+            }
+            Message::PageStrips(id, generation, result) => {
+                let Some(PageState::Ready(page)) = self.pages.get_mut(&id) else {
+                    return Task::none();
+                };
+                // Strips of an earlier render of this message.
+                if page.generation != generation {
+                    return Task::none();
+                }
+                page.painting = false;
+                match result {
+                    Ok(strips) => page.add_strips(strips),
+                    // Off screen for now; painting resumes if it comes back.
+                    Err(e) if e == mail_render::CANCELLED => {}
+                    // The renderer let the page go: render it again.
+                    Err(e) if e == mail_render::EVICTED => {
+                        self.pages.remove(&id);
+                    }
+                    // Painting crashed: rendering again would crash again.
+                    Err(e) => {
+                        tracing::warn!("painting the rest of a page failed: {e}");
                         self.pages.insert(id, PageState::Failed(e));
                     }
                 }
@@ -1737,11 +2059,54 @@ impl App {
                     result.map_err(|e| e.to_string()),
                 )));
             }
+            Message::Quit => return self.quit(),
             Message::OpenSettings => {
                 self.load_signature_editor();
                 self.form = None;
                 self.settings_open = true;
                 self.core.window.show_context = true;
+            }
+            Message::CloseRequested(id) => return cosmic::iced::window::close(id),
+            Message::WindowClosed(id) => {
+                if self.core.main_window_id() != Some(id) {
+                    return Task::none();
+                }
+                if !self.settings.run_in_background {
+                    // Forgotten first, so a failed send can open a new one.
+                    self.forget_window();
+                    return self.quit();
+                }
+                return self.hide_window();
+            }
+            Message::Resumed => {
+                // Connections from before the suspend are likely gone.
+                if let Ok(service) = self.service.clone() {
+                    let rewatch = cosmic::task::future(async move {
+                        service.rewatch_all();
+                        Message::Done(Ok(()))
+                    });
+                    return Task::batch([rewatch, self.sync_all()]);
+                }
+            }
+            Message::SetNotifyFolder(folder, on) => {
+                self.settings.notify_folders.retain(|f| *f != folder);
+                if on {
+                    self.settings.notify_folders.push(folder);
+                }
+                self.settings.save();
+            }
+            Message::SetRunInBackground(on) => {
+                self.settings.run_in_background = on;
+                self.settings.save();
+                if !on && let Err(e) = crate::background::set_start_at_login(false) {
+                    tracing::warn!("could not remove the autostart entry: {e}");
+                }
+            }
+            Message::SetStartAtLogin(on) => {
+                if let Err(e) = crate::background::set_start_at_login(on) {
+                    tracing::warn!("could not change the autostart entry: {e}");
+                    self.notice = Some(e.to_string());
+                }
             }
             Message::SetNotifications(on) => {
                 self.settings.notifications = on;
@@ -1784,7 +2149,13 @@ impl App {
                 let Ok(service) = self.service.clone() else {
                     return Task::none();
                 };
+                let before: HashSet<MessageId> = self.conversation.iter().map(|m| m.id).collect();
                 self.conversation = service.conversation(id).unwrap_or_default();
+                // Rendered pages are kept for this and the previous
+                // conversation (going back is instant), not every one seen.
+                let now: HashSet<MessageId> = self.conversation.iter().map(|m| m.id).collect();
+                self.pages
+                    .retain(|m, _| before.contains(m) || now.contains(m) || *m == id);
                 if self.conversation.is_empty()
                     && let Some(head) = self.messages.iter().find(|m| m.id == id)
                 {
@@ -2066,6 +2437,7 @@ impl App {
                     let result = match pending.kind {
                         PendingKind::Move(dest) => service.move_messages(&pending.ids, dest).await,
                         PendingKind::Delete => service.delete_messages(&pending.ids).await,
+                        PendingKind::MarkRead => service.set_unread_many(&pending.ids, false).await,
                     };
                     Message::Done(result.map_err(|e| e.to_string()))
                 });
@@ -2149,7 +2521,8 @@ impl App {
                 for m in self.messages.iter_mut() {
                     m.unread = false;
                 }
-                return self.set_unread_many(ids, false);
+                // Undoable: one click must not lose every unread mark.
+                return self.defer(ids, PendingKind::MarkRead, heads.len());
             }
             Message::ToggleMoveMenu => self.move_menu = !self.move_menu,
             Message::ShowAllMessages => self.show_all_messages = true,
@@ -2201,18 +2574,32 @@ impl App {
                 self.clear_reader();
                 self.reload();
             }
-            Message::NotificationClicked(account, message) => {
-                tracing::debug!(account, ?message, "notification clicked");
-                // Show the account's inbox, then the message.
+            Message::NotificationReply(account, folder, id) => {
+                // Open the message (and the window), then reply to it.
+                let open = cosmic::Application::update(
+                    self,
+                    Message::NotificationClicked(account, folder, Some(id)),
+                );
+                let reply = cosmic::Application::update(
+                    self,
+                    Message::Compose(ComposeKind::Reply(id, ReplyKind::Sender)),
+                );
+                return Task::batch([open, reply]);
+            }
+            Message::NotificationClicked(account, folder, message) => {
+                tracing::debug!(account, folder, ?message, "notification clicked");
+                // Show the folder the mail arrived in, then the message.
                 self.search.clear();
+                let in_inbox = self.roles.get(&folder) == Some(&FolderRole::Inbox);
                 self.active = match self.inbox_of(account) {
+                    _ if !in_inbox && self.folder_exists(folder) => Mailbox::Folder(folder),
                     Some(inbox) if self.accounts.len() == 1 => Mailbox::Folder(inbox),
                     _ => Mailbox::Combined(FolderRole::Inbox),
                 };
                 self.reload_messages();
                 let focus = match self.core.main_window_id() {
                     Some(id) => cosmic::iced::window::gain_focus(id),
-                    None => Task::none(),
+                    None => self.show_window(),
                 };
                 let open = match message {
                     Some(id) => cosmic::Application::update(self, Message::Open(id)),
@@ -2377,7 +2764,7 @@ impl App {
                 .save_draft(account, &outgoing, &id)
                 .await
                 .map_err(|e| e.to_string());
-            Message::DraftSaved(result, manual)
+            Message::DraftSaved(id, result, manual)
         })
     }
 
@@ -2500,6 +2887,7 @@ impl App {
                 self.show_help = true;
                 Task::none()
             }
+            Shortcut::Quit => self.quit(),
             Shortcut::Search => cosmic::widget::text_input::focus(search_id()),
             _ => match self.shortcut_message(shortcut) {
                 Some(message) => cosmic::Application::update(self, message),
@@ -2521,7 +2909,7 @@ impl App {
             Shortcut::SelectAll => Message::PickAll,
             Shortcut::Next => Message::Step(1),
             Shortcut::Previous => Message::Step(-1),
-            Shortcut::Help | Shortcut::Search => return None,
+            Shortcut::Help | Shortcut::Search | Shortcut::Quit => return None,
             // The rest act on the open conversation, not while writing.
             _ if self.composer.is_some() => return None,
             Shortcut::Reply => Message::Compose(ComposeKind::Reply(head?, ReplyKind::Sender)),
@@ -2634,6 +3022,11 @@ impl App {
     }
 
     fn render_missing(&mut self) -> Task<Message> {
+        if self.core.main_window_id().is_none() {
+            // Nothing is shown while running without a window.
+            self.renderer.retain([]);
+            return Task::none();
+        }
         if self.resizing.is_some() {
             return Task::none();
         }
@@ -2649,10 +3042,21 @@ impl App {
             dark: self.settings.email_theme.dark(cosmic::theme::is_dark()),
         };
         let mut tasks = Vec::new();
-        for id in self.expanded.iter().copied().collect::<Vec<_>>() {
-            if self.simple_view.contains(&id) {
-                continue;
-            }
+        let shown: Vec<MessageId> = self
+            .expanded
+            .iter()
+            .copied()
+            .filter(|id| !self.simple_view.contains(id))
+            .collect();
+        let ahead = self.ahead_target();
+        // Work queued for messages no longer on screen is dropped.
+        self.renderer.retain(
+            shown
+                .iter()
+                .map(|&id| id as u64)
+                .chain(ahead.map(|a| a.id as u64)),
+        );
+        for &id in &shown {
             let Some(BodyState::Loaded(body, ..)) = self.bodies.get(&id) else {
                 continue;
             };
@@ -2666,9 +3070,21 @@ impl App {
                         .is_some_and(|m| self.settings.trusts_images_from(&m.from.email)),
                 ..base
             };
-            let current = match self.pages.get(&id) {
+            let current = match self.pages.get_mut(&id) {
                 Some(PageState::Rendering(o)) => Some(*o),
-                Some(PageState::Ready(p)) => Some(p.options),
+                Some(PageState::Ready(p)) => {
+                    // The first screen shows; paint the rest of a long page.
+                    if p.options == options && p.more && !p.painting {
+                        p.painting = true;
+                        let generation = p.generation;
+                        let renderer = self.renderer.clone();
+                        tasks.push(cosmic::task::future(async move {
+                            let strips = renderer.paint_more(id as u64, generation).await;
+                            Message::PageStrips(id, generation, strips)
+                        }));
+                    }
+                    Some(p.options)
+                }
                 Some(PageState::Failed(_)) => continue,
                 None => None,
             };
@@ -2690,10 +3106,269 @@ impl App {
             self.pages.insert(id, PageState::Rendering(options));
             let renderer = self.renderer.clone();
             tasks.push(cosmic::task::future(async move {
-                Message::PageRendered(id, renderer.render(id as u64, html, options).await)
+                let page = renderer.render(id as u64, html, options).await;
+                Message::PageRendered(id, options, page)
             }));
         }
+        // Once everything on screen is painted, get the next message ready.
+        let busy = !tasks.is_empty()
+            || shown.iter().any(|id| match self.pages.get(id) {
+                Some(PageState::Rendering(_)) => true,
+                Some(PageState::Ready(p)) => p.more,
+                _ => false,
+            });
+        if !busy
+            && let Some(ahead) = ahead
+            && !shown.contains(&ahead.id)
+            && !self.pages.contains_key(&ahead.id)
+        {
+            let options = mail_render::Options {
+                allow_remote: ahead.trusted,
+                ..base
+            };
+            tasks.push(self.render_ahead(ahead, options));
+        }
         Task::batch(tasks)
+    }
+
+    /// The message to render ahead: the newest of the conversation after
+    /// the selected one in the list, unless it is a draft. Looked up once
+    /// per (selected, next) pair.
+    fn ahead_target(&mut self) -> Option<Ahead> {
+        if self.settings.chat_view {
+            return None;
+        }
+        let selected = self.selected?;
+        let index = self.messages.iter().position(|m| m.id == selected)?;
+        let head = self.messages.get(index + 1)?;
+        let key = (selected, head.id);
+        if let Some((cached, ahead)) = self.ahead
+            && cached == key
+        {
+            return ahead;
+        }
+        let ahead = if self.roles.get(&head.folder_id) == Some(&FolderRole::Drafts) {
+            None
+        } else {
+            let service = self.service.as_ref().ok()?;
+            let conversation = service.conversation(head.id).unwrap_or_default();
+            let newest = conversation.last().unwrap_or(head);
+            Some(Ahead {
+                id: newest.id,
+                messages: conversation.len().max(1),
+                trusted: self.settings.trusts_images_from(&newest.from.email),
+            })
+        };
+        self.ahead = Some((key, ahead));
+        ahead
+    }
+
+    /// Renders the first screen of `ahead` from its cached body (nothing is
+    /// downloaded), so it shows at once when opened. The page waits in
+    /// `pages` under its own id; opening it finds it ready.
+    fn render_ahead(&mut self, ahead: Ahead, options: mail_render::Options) -> Task<Message> {
+        let body = self
+            .service
+            .as_ref()
+            .ok()
+            .and_then(|s| s.cached_body(ahead.id).ok().flatten());
+        let Some((html, inline_images)) = body.and_then(|b| Some((b.html?, b.inline_images)))
+        else {
+            // Plain text or not downloaded: nothing to render ahead. Noted,
+            // so the body is not read again on every update.
+            if let Some((_, target)) = &mut self.ahead {
+                *target = None;
+            }
+            return Task::none();
+        };
+        // As the reader would show it (see render_missing).
+        let source = if ahead.messages > 1 && !self.show_quoted.contains(&ahead.id) {
+            mail_core::document::strip_quoted_html(&html).unwrap_or(html)
+        } else {
+            html
+        };
+        let html = mail_render::inline_cid_images(&source, &inline_images);
+        let id = ahead.id;
+        tracing::debug!(id, "rendering the next message ahead");
+        self.pages.insert(id, PageState::Rendering(options));
+        let renderer = self.renderer.clone();
+        cosmic::task::future(async move {
+            let page = renderer.render(id as u64, html, options).await;
+            Message::PageRendered(id, options, page)
+        })
+    }
+
+    /// Hands an outbox message to the server.
+    fn send_outgoing(&mut self, generation: u64) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        let Some(outgoing) = self
+            .outbox
+            .iter_mut()
+            .find(|o| o.generation == generation && !o.sending)
+        else {
+            return Task::none();
+        };
+        let (account, message) = match outgoing.composer.outgoing() {
+            Ok(m) => m,
+            Err(e) => {
+                return cosmic::task::future(async move { Message::Sent(generation, Err(e)) });
+            }
+        };
+        outgoing.sending = true;
+        outgoing.composer.sending = true;
+        cosmic::task::future(async move {
+            let result = service.send(account, message).await.map(|()| account);
+            Message::Sent(generation, result.map_err(|e| e.to_string()))
+        })
+    }
+
+    /// Quits, first sending messages still in their undo window.
+    fn quit(&mut self) -> Task<Message> {
+        // Asked again while sending: quit anyway.
+        if self.outbox.is_empty() || self.quit_when_sent {
+            return cosmic::iced::exit();
+        }
+        tracing::info!(waiting = self.outbox.len(), "sending before quitting");
+        self.quit_when_sent = true;
+        let waiting: Vec<u64> = self
+            .outbox
+            .iter()
+            .filter(|o| !o.sending)
+            .map(|o| o.generation)
+            .collect();
+        Task::batch(waiting.into_iter().map(|g| self.send_outgoing(g)))
+    }
+
+    /// Runs on without a window: frees what only the window needed and,
+    /// the first time, says that mail is still being checked.
+    fn hide_window(&mut self) -> Task<Message> {
+        tracing::info!("window closed; running in the background");
+        self.forget_window();
+        if self.settings.background_hint_shown {
+            return Task::none();
+        }
+        self.settings.background_hint_shown = true;
+        self.settings.save();
+        cosmic::task::future(async {
+            let shown = tokio::task::spawn_blocking(|| {
+                let handle = notify_rust::Notification::new()
+                    .appname(&fl!("app-title"))
+                    .icon(APP_ID)
+                    .summary(&fl!("background-hint-title"))
+                    .body(&fl!("background-hint-body"))
+                    .hint(notify_rust::Hint::DesktopEntry(APP_ID.into()))
+                    .action("quit", &fl!("quit"))
+                    .show()?;
+                let mut quit = false;
+                handle.wait_for_action(|action| quit = action == "quit");
+                Ok::<_, notify_rust::error::Error>(quit)
+            })
+            .await;
+            match shown {
+                Ok(Ok(true)) => return Message::Quit,
+                Ok(Err(e)) => tracing::warn!("could not show notification: {e}"),
+                _ => {}
+            }
+            Message::Done(Ok(()))
+        })
+    }
+
+    /// Saves the open composer's draft before it is replaced, unless there
+    /// is nothing in it worth keeping (see [`Composer::worth_keeping`]).
+    fn save_replaced_composer(&mut self) -> Task<Message> {
+        if self.composer.as_ref().is_some_and(Composer::worth_keeping) {
+            self.save_draft(false)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Opens the composer for a `mailto:` link, showing the window.
+    fn compose_mailto(&mut self, url: &str) -> Task<Message> {
+        let Some(draft) = mail_core::compose::from_mailto(url) else {
+            tracing::warn!("not a mailto link");
+            return self.show_window();
+        };
+        tracing::info!("composing from a mailto link");
+        // A message being written is kept: its draft is saved first.
+        let save = self.save_replaced_composer();
+        self.composer = Some(Composer::new(
+            fl!("new-message"),
+            &self.accounts,
+            None,
+            draft,
+        ));
+        Task::batch([save, self.show_window()])
+    }
+
+    /// The main window has closed: drops it and what only it needed.
+    fn forget_window(&mut self) {
+        self.core.set_main_window_id(None);
+        self.resizing = None;
+        self.pages.clear();
+        self.renderer.retain([]);
+        self.reader_measured.set(0.0);
+    }
+
+    /// Opens the main window again after it was closed, or raises it.
+    fn show_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.core.main_window_id() {
+            return cosmic::iced::window::gain_focus(id);
+        }
+        tracing::info!("opening the window");
+        let (id, opened) = cosmic::iced::window::open(crate::background::window_settings());
+        self.core.set_main_window_id(Some(id));
+        let title = self.set_window_title(fl!("app-title"), id);
+        Task::batch([opened.discard(), title])
+    }
+
+    /// The new messages to notify about: those in an inbox or a folder
+    /// picked in Settings, and not announced before.
+    fn worth_announcing(&mut self, messages: Vec<MessageSummary>) -> Vec<MessageSummary> {
+        const REMEMBER: usize = 1000;
+        let mut fresh = Vec::with_capacity(messages.len());
+        for m in messages {
+            let wanted = self.roles.get(&m.folder_id) == Some(&FolderRole::Inbox)
+                || self.settings.notify_folders.contains(&m.folder_id);
+            if !wanted {
+                continue;
+            }
+            if let Some(id) = &m.message_id {
+                if self.notified.contains(id) {
+                    continue;
+                }
+                self.notified.push_back(id.clone());
+                if self.notified.len() > REMEMBER {
+                    self.notified.pop_front();
+                }
+            }
+            fresh.push(m);
+        }
+        fresh
+    }
+
+    /// Shows the inboxes' unread count on the app icon when it changes.
+    fn update_badge(&mut self) -> Task<Message> {
+        let Some(connection) = self.dbus.clone() else {
+            return Task::none();
+        };
+        let count: u32 = self
+            .folders
+            .values()
+            .flatten()
+            .filter(|f| f.role == Some(FolderRole::Inbox))
+            .map(|f| f.unread)
+            .sum();
+        if self.badge == Some(count) {
+            return Task::none();
+        }
+        self.badge = Some(count);
+        cosmic::task::future(async move {
+            crate::badge::set_count(connection, count).await;
+            Message::Done(Ok(()))
+        })
     }
 
     fn clear_reader(&mut self) {
@@ -2850,6 +3525,7 @@ impl App {
             PendingKind::Move(Destination::Junk) => fl!("undo-junk", count = conversations),
             PendingKind::Move(_) => fl!("undo-moved", count = conversations),
             PendingKind::Delete => fl!("undo-deleted", count = conversations),
+            PendingKind::MarkRead => fl!("undo-marked-read", count = conversations),
         };
         let toast = widget::toaster::Toast::new(text)
             .duration(widget::toaster::Duration::Custom(UNDO_WINDOW))
@@ -2969,6 +3645,10 @@ impl App {
         }
     }
 
+    fn folder_exists(&self, folder: FolderId) -> bool {
+        self.folders.values().flatten().any(|f| f.id == folder)
+    }
+
     fn inbox_of(&self, account: AccountId) -> Option<FolderId> {
         self.folders
             .get(&account)?
@@ -3015,13 +3695,20 @@ impl App {
             .and_then(|id| self.messages.iter().find(|m| m.id == id))
             .map(|m| (m.thread_key.clone(), m.folder_id));
         self.messages = result.unwrap_or_default();
-        // Conversations waiting out their undo window stay hidden.
-        let hidden: HashSet<MessageId> = self
-            .pending
-            .iter()
-            .flat_map(|p| p.ids.iter().copied())
-            .collect();
+        // Conversations waiting out their undo window stay hidden, or
+        // read when being marked read.
+        let ids_of = |read: bool| -> HashSet<MessageId> {
+            self.pending
+                .iter()
+                .filter(|p| matches!(p.kind, PendingKind::MarkRead) == read)
+                .flat_map(|p| p.ids.iter().copied())
+                .collect()
+        };
+        let (hidden, read) = (ids_of(false), ids_of(true));
         self.messages.retain(|m| !hidden.contains(&m.id));
+        for m in self.messages.iter_mut().filter(|m| read.contains(&m.id)) {
+            m.unread = false;
+        }
         self.picked
             .retain(|id| self.messages.iter().any(|m| m.id == *id));
         let Some(id) = self.selected else { return };

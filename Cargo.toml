@@ -40,6 +40,8 @@ dirs = "7.0.0"
 notify-rust = "4.19.0"
 open = "5.4.5"
 serde_json = "1.0.154"
+# Same major version as libcosmic, whose D-Bus connection the app reuses.
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
 
 [dependencies.libcosmic]

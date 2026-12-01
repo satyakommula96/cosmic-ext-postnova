@@ -10,7 +10,8 @@ pub enum Event {
     SyncFailed(AccountId, String),
     /// Folders or messages of this account changed in the local cache.
     MailboxChanged(AccountId),
-    /// New unread messages arrived in an inbox (not sent for the first sync
-    /// of a folder, so adding an account does not flood notifications).
+    /// New unread messages arrived in an inbox or one of the user's own
+    /// folders (Gmail labels), all from one folder. Not sent for the first
+    /// sync of a folder, so adding an account does not flood notifications.
     NewMail(AccountId, Vec<MessageSummary>),
 }

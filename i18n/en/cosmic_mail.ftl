@@ -94,6 +94,8 @@ forward = Forward
 replying = Reply
 forwarding = Forward
 message-sent = Message sent
+sending-soon = Sending…
+send-undone = Sending cancelled
 error-address = { $field }: “{ $value }” is not a valid address.
 error-no-recipients = Add at least one recipient.
 error-no-account = Add an account first.
@@ -101,6 +103,16 @@ settings = Settings
 notifications = Notifications
 show-notifications = Show notifications for new mail
 notification-sound = Play a sound for new mail
+notify-folders = Also notify for new mail in
+notify-folder-in-account = { $folder } ({ $account })
+background = Background
+run-in-background = Keep checking for mail after the window is closed
+start-at-login = Start in the background at login
+autostart-comment = Checks for new mail in the background
+background-hint-title = COSMIC Mail is still running
+background-hint-body = You will still be notified of new mail. To stop, open it and choose Quit at the bottom of the sidebar (Ctrl+Q), or turn this off in Settings.
+quit = Quit
+quit-app = Quit COSMIC Mail (stops checking for mail)
 search-placeholder = Search mail
 no-results = No messages match your search
 find-folder = Find folder
@@ -199,6 +211,10 @@ undo-deleted = { $count ->
    *[other] { $count } conversations deleted
 }
 mark-all-read = Mark all as read
+undo-marked-read = { $count ->
+    [one] Conversation marked as read
+   *[other] { $count } conversations marked as read
+}
 picked-count = { $count } selected
 select-all = Select all
 clear-selection = Clear selection

@@ -12,9 +12,9 @@
 //! Blitz documents cannot move between threads, so one renderer thread owns
 //! them; [`Renderer`] talks to it over a channel.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyrender_vello_cpu::VelloCpuImageRenderer;
@@ -29,17 +29,32 @@ const MAX_HEIGHT: f32 = 100_000.0;
 /// Pages are painted in strips this tall (physical pixels): GPUs limit
 /// texture size, and no single huge buffer is needed.
 pub const TILE_HEIGHT: u32 = 4096;
+/// Strips painted by each [`Renderer::paint_more`] call. Small batches let
+/// a newly opened message jump ahead of the rest of a long one.
+const STRIPS_PER_JOB: usize = 2;
 /// Pixel memory a page may use; very tall pages are painted at a lower
 /// scale to stay within it.
 const MAX_PIXEL_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
 /// Widest canvas painted for content that overflows the pane.
 const MAX_WIDTH: f32 = 4_000.0;
-/// Documents kept for link lookups.
+/// Documents kept for link lookups and for painting the rest of a page.
+/// Pages still being painted for messages on screen are kept beyond this,
+/// up to [`MAX_DOCUMENTS`], so several long messages do not evict each
+/// other before they are finished.
 const KEEP_DOCUMENTS: usize = 6;
+const MAX_DOCUMENTS: usize = 16;
 /// Remote image limits.
 const MAX_REMOTE: usize = 60;
 const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 const REMOTE_WAIT: Duration = Duration::from_secs(10);
+
+/// Error for a job dropped because its message is no longer shown (see
+/// [`Renderer::retain`]) or a newer render of it is queued.
+pub const CANCELLED: &str = "cancelled";
+
+/// Error from [`Renderer::paint_more`] when the page's document was let go
+/// (too many open): render it again.
+pub const EVICTED: &str = "the page is no longer kept";
 
 /// Light background and safe defaults under the email's own styles.
 const BASE_STYLE: &str = "<style>html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:break-word}</style>";
@@ -55,10 +70,16 @@ pub struct Options {
     pub dark: bool,
 }
 
+/// One painted strip: RGBA pixels, `Page::width` wide, and its height.
+pub type Strip = (Arc<Vec<u8>>, u32);
+
 /// A rendered email as RGBA pixels.
 #[derive(Clone)]
 pub struct Page {
     pub key: u64,
+    /// Identifies this render, for [`Renderer::paint_more`]: a message
+    /// rendered again (even with the same options) gets a new one.
+    pub generation: u64,
     pub options: Options,
     /// Physical size of the whole page.
     pub width: u32,
@@ -66,8 +87,11 @@ pub struct Page {
     /// Display scale the page was painted at (may be below the requested
     /// scale for very tall pages).
     pub scale: f32,
-    /// RGBA strips from top to bottom, each `width` wide, with its height.
-    pub tiles: Vec<(Arc<Vec<u8>>, u32)>,
+    /// Strips from the top. Only the first is painted by [`Renderer::render`]
+    /// so the message shows quickly; [`Renderer::paint_more`] adds the rest.
+    pub tiles: Vec<Strip>,
+    /// Strips below `tiles` still to be painted.
+    pub more: bool,
     /// Remote resources that were not loaded.
     pub blocked: usize,
     /// The page was taller than the limit and was cut off.
@@ -80,7 +104,25 @@ impl std::fmt::Debug for Page {
             .field("key", &self.key)
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("tiles", &self.tiles.len())
+            .field("more", &self.more)
             .field("blocked", &self.blocked)
+            .finish()
+    }
+}
+
+/// Further strips of a page, from [`Renderer::paint_more`].
+#[derive(Clone)]
+pub struct Strips {
+    pub tiles: Vec<Strip>,
+    pub more: bool,
+}
+
+impl std::fmt::Debug for Strips {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Strips")
+            .field("tiles", &self.tiles.len())
+            .field("more", &self.more)
             .finish()
     }
 }
@@ -92,6 +134,11 @@ enum Job {
         options: Options,
         reply: oneshot::Sender<Result<Page, String>>,
     },
+    PaintMore {
+        key: u64,
+        generation: u64,
+        reply: oneshot::Sender<Result<Strips, String>>,
+    },
     LinkAt {
         key: u64,
         x: f32,
@@ -100,10 +147,15 @@ enum Job {
     },
 }
 
+/// Keys whose jobs are still wanted; `None` until [`Renderer::retain`] is
+/// first called, meaning all of them.
+type Live = Arc<Mutex<Option<HashSet<u64>>>>;
+
 /// Handle to the renderer thread. Cheap to clone.
 #[derive(Clone)]
 pub struct Renderer {
     jobs: std::sync::mpsc::Sender<Job>,
+    live: Live,
 }
 
 impl Default for Renderer {
@@ -115,15 +167,27 @@ impl Default for Renderer {
 impl Renderer {
     pub fn new() -> Self {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
+        let live: Live = Arc::default();
+        let thread_live = live.clone();
         std::thread::Builder::new()
             .name("mail-render".into())
-            .spawn(move || run(rx))
+            .spawn(move || run(rx, thread_live))
             .expect("renderer thread starts");
-        Self { jobs }
+        Self { jobs, live }
     }
 
-    /// Lays out and paints `html`. `key` identifies the message for later
-    /// [`Self::link_at`] calls.
+    /// Only messages in `keys` are on screen: queued jobs for any other key
+    /// are answered with [`CANCELLED`] instead of being run, so moving on
+    /// from a long email does not wait for it to finish.
+    pub fn retain(&self, keys: impl IntoIterator<Item = u64>) {
+        let keys: HashSet<u64> = keys.into_iter().collect();
+        if let Ok(mut live) = self.live.lock() {
+            *live = Some(keys);
+        }
+    }
+
+    /// Lays out `html` and paints its first strip. `key` identifies the
+    /// message for later [`Self::paint_more`] and [`Self::link_at`] calls.
     pub async fn render(&self, key: u64, html: String, options: Options) -> Result<Page, String> {
         let (reply, rx) = oneshot::channel();
         self.jobs
@@ -137,6 +201,39 @@ impl Renderer {
         rx.await.map_err(|_| "renderer stopped".to_string())?
     }
 
+    /// Paints the next strips of `key`'s page from render `generation`
+    /// ([`Page::generation`]). Errors: [`CANCELLED`] when that render was
+    /// replaced or the message is off screen, [`EVICTED`] when it must be
+    /// rendered again, anything else when painting failed.
+    pub async fn paint_more(&self, key: u64, generation: u64) -> Result<Strips, String> {
+        let (reply, rx) = oneshot::channel();
+        self.jobs
+            .send(Job::PaintMore {
+                key,
+                generation,
+                reply,
+            })
+            .map_err(|_| "renderer stopped".to_string())?;
+        rx.await.map_err(|_| "renderer stopped".to_string())?
+    }
+
+    /// [`Self::render`] followed by [`Self::paint_more`] until the whole
+    /// page is painted.
+    pub async fn render_all(
+        &self,
+        key: u64,
+        html: String,
+        options: Options,
+    ) -> Result<Page, String> {
+        let mut page = self.render(key, html, options).await?;
+        while page.more {
+            let strips = self.paint_more(key, page.generation).await?;
+            page.tiles.extend(strips.tiles);
+            page.more = strips.more;
+        }
+        Ok(page)
+    }
+
     /// The link under CSS-pixel position (x, y) of a rendered page.
     pub async fn link_at(&self, key: u64, x: f32, y: f32) -> Option<String> {
         let (reply, rx) = oneshot::channel();
@@ -145,16 +242,70 @@ impl Renderer {
     }
 }
 
-fn run(rx: std::sync::mpsc::Receiver<Job>) {
+/// A rendered document, kept for link lookups and further painting.
+struct Kept {
+    key: u64,
+    generation: u64,
+    doc: BaseDocument,
+    painting: Painting,
+}
+
+/// Where painting a page has got to.
+struct Painting {
+    options: Options,
+    scale: f32,
+    width: u32,
+    height: u32,
+    /// Top of the next strip to paint (physical pixels).
+    next_y: u32,
+    /// Pictures that dark mode leaves alone.
+    pictures: Vec<(u32, u32, u32, u32)>,
+}
+
+impl Painting {
+    fn more(&self) -> bool {
+        self.next_y < self.height
+    }
+}
+
+/// The next job to run: link lookups first (a click is waiting), then
+/// renders (a message is waiting to show), then the rest of long pages.
+fn next_job(queue: &mut VecDeque<Job>) -> Option<Job> {
+    let position = queue
+        .iter()
+        .position(|j| matches!(j, Job::LinkAt { .. }))
+        .or_else(|| queue.iter().position(|j| matches!(j, Job::Render { .. })))
+        .or(if queue.is_empty() { None } else { Some(0) })?;
+    queue.remove(position)
+}
+
+fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
     // Remote fetches run here; documents stay on this thread.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("fetch runtime");
-    let mut documents: VecDeque<(u64, BaseDocument)> = VecDeque::new();
+    let mut documents: VecDeque<Kept> = VecDeque::new();
+    let mut queue: VecDeque<Job> = VecDeque::new();
+    let mut generations = 0u64;
+    let is_live = |key: u64| {
+        live.lock()
+            .map(|l| l.as_ref().is_none_or(|keys| keys.contains(&key)))
+            .unwrap_or(true)
+    };
 
-    while let Ok(job) = rx.recv() {
+    loop {
+        if queue.is_empty() {
+            match rx.recv() {
+                Ok(job) => queue.push_back(job),
+                Err(_) => break,
+            }
+        }
+        queue.extend(rx.try_iter());
+        let Some(job) = next_job(&mut queue) else {
+            continue;
+        };
         match job {
             Job::Render {
                 key,
@@ -162,6 +313,13 @@ fn run(rx: std::sync::mpsc::Receiver<Job>) {
                 options,
                 reply,
             } => {
+                let superseded = queue
+                    .iter()
+                    .any(|j| matches!(j, Job::Render { key: k, .. } if *k == key));
+                if superseded || !is_live(key) {
+                    let _ = reply.send(Err(CANCELLED.to_owned()));
+                    continue;
+                }
                 let started = Instant::now();
                 let attempt = |expand: bool| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -177,17 +335,23 @@ fn run(rx: std::sync::mpsc::Receiver<Job>) {
                     })
                     .map_err(|_| "the renderer crashed on this message".to_string());
                 let result = match result {
-                    Ok((doc, mut page)) => {
+                    Ok((doc, painting, mut page)) => {
+                        generations += 1;
                         page.key = key;
-                        documents.retain(|(k, _)| *k != key);
-                        documents.push_back((key, doc));
-                        while documents.len() > KEEP_DOCUMENTS {
-                            documents.pop_front();
-                        }
+                        page.generation = generations;
+                        documents.retain(|k| k.key != key);
+                        documents.push_back(Kept {
+                            key,
+                            generation: generations,
+                            doc,
+                            painting,
+                        });
+                        evict(&mut documents, &is_live);
                         tracing::debug!(
                             width = page.width,
                             height = page.height,
                             blocked = page.blocked,
+                            more = page.more,
                             ms = started.elapsed().as_millis() as u64,
                             "rendered email"
                         );
@@ -200,14 +364,104 @@ fn run(rx: std::sync::mpsc::Receiver<Job>) {
                 };
                 let _ = reply.send(result);
             }
+            Job::PaintMore {
+                key,
+                generation,
+                reply,
+            } => {
+                let superseded = queue
+                    .iter()
+                    .any(|j| matches!(j, Job::Render { key: k, .. } if *k == key));
+                let kept = documents.iter_mut().find(|k| k.key == key);
+                let result = match kept {
+                    _ if superseded || !is_live(key) => Err(CANCELLED.to_owned()),
+                    Some(kept) if kept.generation == generation => {
+                        let painted =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                paint_strips(&mut kept.doc, &mut kept.painting, STRIPS_PER_JOB)
+                            }));
+                        match painted {
+                            Ok(tiles) => Ok(Strips {
+                                tiles,
+                                more: kept.painting.more(),
+                            }),
+                            Err(_) => {
+                                documents.retain(|k| k.key != key);
+                                Err("the renderer crashed on this message".to_owned())
+                            }
+                        }
+                    }
+                    // Rendered again meanwhile.
+                    Some(_) => Err(CANCELLED.to_owned()),
+                    None => Err(EVICTED.to_owned()),
+                };
+                let _ = reply.send(result);
+            }
             Job::LinkAt { key, x, y, reply } => {
                 let link = documents
                     .iter()
-                    .find(|(k, _)| *k == key)
-                    .and_then(|(_, doc)| link_at(doc, x, y));
+                    .find(|k| k.key == key)
+                    .and_then(|k| link_at(&k.doc, x, y));
                 let _ = reply.send(link);
             }
         }
+    }
+}
+
+/// Lets go of the oldest documents beyond [`KEEP_DOCUMENTS`], sparing
+/// pages still being painted for messages on screen (up to
+/// [`MAX_DOCUMENTS`]): evicting one only to render it again would never
+/// let it finish.
+fn evict(documents: &mut VecDeque<Kept>, is_live: &dyn Fn(u64) -> bool) {
+    while documents.len() > KEEP_DOCUMENTS {
+        let spare = |k: &Kept| k.painting.more() && is_live(k.key);
+        let oldest_done = documents.iter().position(|k| !spare(k));
+        match oldest_done {
+            Some(index) => {
+                documents.remove(index);
+            }
+            None if documents.len() > MAX_DOCUMENTS => {
+                documents.pop_front();
+            }
+            None => break,
+        }
+    }
+}
+
+/// Height of the laid-out content (CSS pixels).
+fn content_height(doc: &BaseDocument) -> f32 {
+    let layout = doc.root_element().final_layout();
+    layout.size.height.max(layout.scroll_height())
+}
+
+/// The canvas a page is painted on.
+#[derive(Clone, Copy, PartialEq)]
+struct Canvas {
+    scale: f32,
+    width: u32,
+    height: u32,
+    truncated: bool,
+}
+
+impl Canvas {
+    /// Paints all of `content` (CSS height) at `css_width`, at `scale` or
+    /// lower when the page would use too much memory.
+    fn new(css_width: f32, content: f32, scale: f32) -> Self {
+        let truncated = content > MAX_HEIGHT;
+        let css_height = content.clamp(50.0, MAX_HEIGHT);
+        let budget_scale =
+            (MAX_PIXEL_BYTES / (f64::from(css_width) * f64::from(css_height) * 4.0)).sqrt() as f32;
+        let scale = scale.min(budget_scale).max(0.5);
+        Self {
+            scale,
+            width: (css_width * scale).round() as u32,
+            height: (css_height * scale).ceil() as u32,
+            truncated,
+        }
+    }
+
+    fn viewport(&self) -> Viewport {
+        Viewport::new(self.width, self.height, self.scale, ColorScheme::Light)
     }
 }
 
@@ -216,7 +470,7 @@ fn render(
     options: Options,
     runtime: &tokio::runtime::Handle,
     expand: bool,
-) -> (BaseDocument, Page) {
+) -> (BaseDocument, Painting, Page) {
     let scale = options.scale.max(0.5);
     let width = options.width.max(200);
     let physical_width = (width as f32 * scale).round() as u32;
@@ -244,6 +498,11 @@ fn render(
     };
     let source = format!("{BASE_STYLE}{html}");
     let mut doc = HtmlDocument::from_html(&source, config).into_inner();
+
+    // Each layout pass costs as much as the first on long emails, so fixes
+    // that only read attributes are made before the first one.
+    // Percentage cell widths include padding in browsers.
+    percent_cells_border_box(&mut doc);
     doc.resolve(0.0);
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
@@ -252,34 +511,28 @@ fn render(
         doc.resolve(0.0);
     }
 
-    // Percentage cell widths include padding in browsers.
-    if percent_cells_border_box(&mut doc) > 0 {
-        doc.resolve(0.0);
-    }
-
     // Columns too narrow for their unbreakable content get widened.
     if widen_squeezed_columns(&mut doc) > 0 {
         doc.resolve(0.0);
     }
 
-    // Let allowed downloads arrive before painting.
+    // Let allowed downloads arrive before painting. (Inline `data:` images
+    // arrive while parsing, and every layout pass takes them in.)
     if options.allow_remote {
         let deadline = Instant::now() + REMOTE_WAIT;
         while loader.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(40));
             doc.handle_messages();
         }
+        doc.resolve(0.0);
     }
-    doc.handle_messages();
-    doc.resolve(0.0);
 
     // Content wider than the pane (fixed-width tables, expanded scroll
     // areas): keep the page laid out at the pane width, as a browser would,
     // and paint a wider canvas so the overflow can be scrolled to.
-    let mut physical_width = physical_width;
+    let mut css_width = physical_width as f32 / scale;
     let natural = natural_width(&doc);
     if natural > width as f32 + 1.0 {
-        let wider = natural.min(MAX_WIDTH).ceil();
         let root = doc.root_element().id;
         let style = doc
             .root_element()
@@ -296,89 +549,86 @@ fn render(
         );
         doc.mutate()
             .set_attribute(root, name, &format!("{style};width:{width}px !important"));
-        physical_width = (wider * scale).round() as u32;
-        doc.set_viewport(Viewport::new(
-            physical_width,
-            (800.0 * scale) as u32,
-            scale,
-            ColorScheme::Light,
-        ));
+        css_width = ((natural.min(MAX_WIDTH).ceil() * scale).round()) / scale;
+    }
+
+    // Size the viewport to the content so the whole message is painted, and
+    // lay out once at that size (so percentage heights match the whole
+    // message). The layout width is pinned, so the height rarely changes;
+    // if it does, the canvas follows once more.
+    let mut canvas = Canvas::new(css_width, content_height(&doc), scale);
+    doc.set_viewport(canvas.viewport());
+    doc.resolve(0.0);
+    let measured = Canvas::new(css_width, content_height(&doc), scale);
+    if measured.height.abs_diff(canvas.height) > 1 {
+        canvas = measured;
+        doc.set_viewport(canvas.viewport());
         doc.resolve(0.0);
     }
-
-    // Size the viewport to the content so the whole message is painted.
-    let layout = doc.root_element().final_layout();
-    let content = layout.size.height.max(layout.scroll_height());
-    let truncated = content > MAX_HEIGHT;
-    let css_height = content.clamp(50.0, MAX_HEIGHT);
-    // Very tall pages: lower the scale rather than use unbounded memory.
-    let css_width = physical_width as f32 / scale;
-    let budget_scale =
-        (MAX_PIXEL_BYTES / (f64::from(css_width) * f64::from(css_height) * 4.0)).sqrt() as f32;
-    let paint_scale = scale.min(budget_scale).max(0.5);
-    if paint_scale < scale {
-        tracing::debug!(scale, paint_scale, "tall page painted at a lower scale");
-    }
-    let physical_width = (css_width * paint_scale).round() as u32;
-    let physical_height = (css_height * paint_scale).ceil() as u32;
-    // Lay out once at full height (so percentage heights match the whole
-    // message), then paint strip by strip by scrolling the document.
-    doc.set_viewport(Viewport::new(
-        physical_width,
-        physical_height,
-        paint_scale,
-        ColorScheme::Light,
-    ));
-    doc.resolve(0.0);
-
-    // Pictures keep their colours in dark mode.
-    let pictures = if options.dark {
-        picture_rects(&doc, paint_scale)
-    } else {
-        Vec::new()
-    };
-    let mut tiles = Vec::new();
-    let mut y = 0;
-    while y < physical_height {
-        let h = TILE_HEIGHT.min(physical_height - y);
-        doc.set_viewport_scroll(blitz_dom::Point {
-            x: 0.0,
-            y: f64::from(y) / f64::from(paint_scale),
-        });
-        let pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-            |scene| {
-                blitz_paint::paint_scene(
-                    scene,
-                    &mut doc,
-                    paint_scale as f64,
-                    physical_width,
-                    h,
-                    0,
-                    0,
-                )
-            },
-            physical_width,
-            h,
+    if canvas.scale < scale {
+        tracing::debug!(
+            scale,
+            paint_scale = canvas.scale,
+            "tall page painted at a lower scale"
         );
-        let mut pixels = pixels;
-        if options.dark {
-            darken(&mut pixels, physical_width, y, h, &pictures);
-        }
-        tiles.push((Arc::new(pixels), h));
-        y += h;
     }
-    doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
+
+    let mut painting = Painting {
+        options,
+        scale: canvas.scale,
+        width: canvas.width,
+        height: canvas.height,
+        next_y: 0,
+        // Pictures keep their colours in dark mode.
+        pictures: if options.dark {
+            picture_rects(&doc, canvas.scale)
+        } else {
+            Vec::new()
+        },
+    };
+    let tiles = paint_strips(&mut doc, &mut painting, 1);
     let page = Page {
         key: 0,
+        generation: 0,
         options,
-        width: physical_width,
-        height: physical_height,
-        scale: paint_scale,
+        width: canvas.width,
+        height: canvas.height,
+        scale: canvas.scale,
         tiles,
+        more: painting.more(),
         blocked: loader.blocked.load(Ordering::SeqCst),
-        truncated,
+        truncated: canvas.truncated,
     };
-    (doc, page)
+    (doc, painting, page)
+}
+
+/// Paints up to `count` strips from where `painting` got to, by scrolling
+/// the document under a strip-sized window.
+fn paint_strips(doc: &mut BaseDocument, painting: &mut Painting, count: usize) -> Vec<Strip> {
+    let mut tiles = Vec::new();
+    while painting.more() && tiles.len() < count {
+        let y = painting.next_y;
+        let h = TILE_HEIGHT.min(painting.height - y);
+        doc.set_viewport_scroll(blitz_dom::Point {
+            x: 0.0,
+            y: f64::from(y) / f64::from(painting.scale),
+        });
+        let mut pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+            |scene| {
+                blitz_paint::paint_scene(scene, doc, painting.scale as f64, painting.width, h, 0, 0)
+            },
+            painting.width,
+            h,
+        );
+        if painting.options.dark {
+            darken(&mut pixels, painting.width, y, h, &painting.pictures);
+        }
+        tiles.push((Arc::new(pixels), h));
+        painting.next_y += h;
+    }
+    // Link lookups use unscrolled coordinates.
+    doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
+    tiles
 }
 
 /// Makes `overflow: auto/scroll` elements grow to their content. Returns how
@@ -839,7 +1089,10 @@ mod tests {
             <div style="background:#ff0000;height:100px">x</div>
             <a href="https://example.org/a" style="display:block;height:50px;background:#0000ff">link</a>
             <div style="height:500px"></div></body>"#;
-        let page = renderer.render(7, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(7, html.into(), opts(false))
+            .await
+            .unwrap();
         assert_eq!(page.width, 400);
         assert!(
             page.height >= 650,
@@ -862,14 +1115,17 @@ mod tests {
     async fn wide_layouts_get_their_natural_width() {
         let renderer = Renderer::new();
         let html = r#"<table width="1000" style="width:1000px"><tr><td>wide</td></tr></table>"#;
-        let page = renderer.render(2, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(2, html.into(), opts(false))
+            .await
+            .unwrap();
         assert!(
             page.width >= 1000,
             "laid out wider than the pane, got {}",
             page.width
         );
         let narrow = renderer
-            .render(3, "<p>short</p>".into(), opts(false))
+            .render_all(3, "<p>short</p>".into(), opts(false))
             .await
             .unwrap();
         assert_eq!(narrow.width, 400);
@@ -887,7 +1143,7 @@ mod tests {
             dark: true,
             ..opts(false)
         };
-        let page = renderer.render(10, html, options).await.unwrap();
+        let page = renderer.render_all(10, html, options).await.unwrap();
         let paper = pixel(&page, 200, 10);
         assert!(
             paper[0] < 60 && paper[1] < 60 && paper[2] < 60,
@@ -914,7 +1170,7 @@ mod tests {
             cell("#ffffff"),
             cell("#00ff00")
         );
-        let page = renderer.render(11, html, opts(false)).await.unwrap();
+        let page = renderer.render_all(11, html, opts(false)).await.unwrap();
         assert_eq!(page.width, 400, "no overflow");
         assert_eq!(
             pixel(&page, 395, 15)[..3],
@@ -933,7 +1189,10 @@ mod tests {
             <tr><th style="width:100px;padding:0">Query</th><th>Value</th></tr>
             <tr><td style="white-space:nowrap;padding:0;height:40px">MMMMMMMMMMMMMMMMMMMM</td>
             <td style="background:#00ff00;width:50px"></td></tr></table></body>"#;
-        let page = renderer.render(9, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(9, html.into(), opts(false))
+            .await
+            .unwrap();
         let green = |x| pixel(&page, x, 50)[..3] == [0, 255, 0];
         assert!(!green(150), "text column was not widened");
         assert!((150..page.width).any(green), "value cell is still painted");
@@ -944,7 +1203,10 @@ mod tests {
         let renderer = Renderer::new();
         let html = r#"<body style="margin:0"><div style="height:30000px;background:#ffffff"></div>
             <div style="height:200px;background:#00ff00"></div></body>"#;
-        let page = renderer.render(4, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(4, html.into(), opts(false))
+            .await
+            .unwrap();
         assert!(!page.truncated);
         assert!(page.height >= 30_200, "full height, got {}", page.height);
         assert!(page.tiles.len() > 7, "painted in strips");
@@ -956,13 +1218,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_pages_show_their_first_strip_first() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><div style="height:20000px"></div></body>"#;
+        let page = renderer.render(6, html.into(), opts(false)).await.unwrap();
+        assert_eq!(page.tiles.len(), 1, "only the first strip is painted");
+        assert!(page.more);
+        let mut tiles = page.tiles.len();
+        loop {
+            let strips = renderer.paint_more(6, page.generation).await.unwrap();
+            tiles += strips.tiles.len();
+            if !strips.more {
+                break;
+            }
+        }
+        let painted: u32 = tiles as u32 * TILE_HEIGHT;
+        assert!(painted >= page.height, "all strips arrive");
+        // A render replaced by a newer one is not painted on.
+        let again = renderer.render(6, html.into(), opts(false)).await.unwrap();
+        assert!(again.generation > page.generation);
+        assert_eq!(
+            renderer.paint_more(6, page.generation).await.unwrap_err(),
+            CANCELLED
+        );
+    }
+
+    #[tokio::test]
+    async fn many_long_pages_on_screen_all_finish() {
+        let renderer = Renderer::new();
+        let keys: Vec<u64> = (100..108).collect();
+        renderer.retain(keys.clone());
+        let html = r#"<body style="margin:0"><div style="height:9000px"></div></body>"#;
+        let mut pages = Vec::new();
+        for &key in &keys {
+            pages.push(
+                renderer
+                    .render(key, html.into(), opts(false))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(pages.len() > KEEP_DOCUMENTS);
+        for page in pages {
+            let strips = renderer.paint_more(page.key, page.generation).await;
+            assert!(strips.is_ok(), "page {} was evicted", page.key);
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_no_longer_shown_are_not_rendered() {
+        let renderer = Renderer::new();
+        renderer.retain([1]);
+        let gone = renderer.render(2, "<p>old</p>".into(), opts(false));
+        let shown = renderer.render(1, "<p>new</p>".into(), opts(false));
+        let (gone, shown) = tokio::join!(gone, shown);
+        assert_eq!(gone.unwrap_err(), CANCELLED);
+        assert!(shown.is_ok());
+        assert_eq!(renderer.paint_more(2, 1).await.unwrap_err(), CANCELLED);
+    }
+
+    #[tokio::test]
     async fn scroll_areas_are_expanded() {
         let renderer = Renderer::new();
         let html = r#"<body style="margin:0">
             <div style="height:100px;overflow:auto"><div style="height:500px"></div>
               <div style="height:100px;background:#00ff00"></div></div>
             <div style="max-height:0;overflow:hidden">preheader</div></body>"#;
-        let page = renderer.render(5, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(5, html.into(), opts(false))
+            .await
+            .unwrap();
         assert!(
             page.height >= 600,
             "scroll box grew to its content, got {}",
@@ -985,7 +1310,10 @@ mod tests {
         let renderer = Renderer::new();
         let html = r#"<img src="https://tracker.invalid/pixel.gif" width="1" height="1">
                       <img src="https://cdn.invalid/logo.png">"#;
-        let page = renderer.render(1, html.into(), opts(false)).await.unwrap();
+        let page = renderer
+            .render_all(1, html.into(), opts(false))
+            .await
+            .unwrap();
         assert_eq!(page.blocked, 2);
     }
 

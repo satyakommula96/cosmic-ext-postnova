@@ -9,6 +9,12 @@ A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop
 
 Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
 
+Closing the window keeps COSMIC Mail checking for new mail (turn this off in Settings →
+Background, or quit with Ctrl+Q). Launching it again reopens the window. Settings can also add
+a login entry that starts it hidden (`cosmic-mail --background`). The inbox's unread count is
+published for docks that read the Unity launcher API. COSMIC's dock doesn't read it yet
+([pop-os/cosmic-applets#1563](https://github.com/pop-os/cosmic-applets/issues/1563)).
+
 ## Debugging
 
 Logs go to the terminal and to `~/.local/state/cosmic-mail/cosmic-mail.log`

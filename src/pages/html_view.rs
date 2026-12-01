@@ -19,33 +19,64 @@ pub enum PageState {
 
 pub struct ReadyPage {
     pub options: mail_render::Options,
-    /// Logical (CSS) size.
+    /// The render this page came from, for painting its remaining strips.
+    pub generation: u64,
+    /// Logical (CSS) size of the whole page.
     pub width: f32,
+    pub height: f32,
+    /// Painted strips from the top, with their logical heights.
     pub tiles: Vec<(widget::image::Handle, f32)>,
+    /// Strips below `tiles` are still to be painted.
+    pub more: bool,
+    /// A request for more strips is on its way.
+    pub painting: bool,
     pub blocked: usize,
     pub truncated: bool,
+    /// Physical width and scale, for turning strips into images.
+    physical_width: u32,
+    scale: f32,
 }
 
 impl ReadyPage {
     pub fn new(page: mail_render::Page) -> Self {
         let scale = page.scale.max(0.5);
-        let tiles = page
-            .tiles
-            .iter()
-            .map(|(pixels, h)| {
-                (
-                    widget::image::Handle::from_rgba(page.width, *h, pixels.as_ref().clone()),
-                    *h as f32 / scale,
-                )
-            })
-            .collect();
-        Self {
+        let mut ready = Self {
             options: page.options,
+            generation: page.generation,
             width: page.width as f32 / scale,
-            tiles,
+            height: page.height as f32 / scale,
+            tiles: Vec::with_capacity(page.tiles.len()),
+            more: page.more,
+            painting: false,
             blocked: page.blocked,
             truncated: page.truncated,
+            physical_width: page.width,
+            scale,
+        };
+        ready.push_tiles(page.tiles);
+        ready
+    }
+
+    pub fn add_strips(&mut self, strips: mail_render::Strips) {
+        self.push_tiles(strips.tiles);
+        self.more = strips.more;
+    }
+
+    fn push_tiles(&mut self, tiles: Vec<mail_render::Strip>) {
+        for (pixels, h) in tiles {
+            // The renderer keeps no copy, so the pixels move without one.
+            let pixels = std::sync::Arc::try_unwrap(pixels).unwrap_or_else(|p| (*p).clone());
+            self.tiles.push((
+                widget::image::Handle::from_rgba(self.physical_width, h, pixels),
+                h as f32 / self.scale,
+            ));
         }
+    }
+
+    /// Logical height not painted yet.
+    fn unpainted(&self) -> f32 {
+        let painted: f32 = self.tiles.iter().map(|(_, h)| h).sum();
+        (self.height - painted).max(0.0)
     }
 }
 
@@ -167,13 +198,22 @@ pub fn view<'a>(
             let shown = page.display_width(available, fit_width);
             let factor = shown / page.width;
             let mut sheet =
-                widget::column::with_capacity(page.tiles.len()).width(Length::Fixed(shown));
+                widget::column::with_capacity(page.tiles.len() + 1).width(Length::Fixed(shown));
             for (handle, height) in &page.tiles {
                 sheet = sheet.push(
                     widget::image(handle.clone())
                         .width(Length::Fixed(shown))
                         .height(Length::Fixed(height * factor))
                         .content_fit(cosmic::iced::ContentFit::Fill),
+                );
+            }
+            // The rest of a long page is still being painted: hold its
+            // place so the scrollbar and the layout below do not jump.
+            if page.more {
+                sheet = sheet.push(
+                    widget::Space::new()
+                        .width(Length::Fixed(shown))
+                        .height(Length::Fixed(page.unpainted() * factor)),
                 );
             }
             let clickable = cosmic::iced::widget::mouse_area(sheet)

@@ -190,10 +190,10 @@ impl Composer {
                 .map(|a| format!("{} <{}>", a.config.name, a.config.email))
                 .collect(),
             account,
-            show_cc: !draft.cc.is_empty(),
+            show_cc: !draft.cc.is_empty() || !draft.bcc.is_empty(),
             to: compose::format_addresses(&draft.to),
             cc: compose::format_addresses(&draft.cc),
-            bcc: String::new(),
+            bcc: compose::format_addresses(&draft.bcc),
             subject: draft.subject,
             body: text_editor::Content::with_text(&draft.body),
             in_reply_to: draft.in_reply_to,
@@ -533,6 +533,19 @@ impl Composer {
     }
 
     /// The account to send from and the message, or what is wrong.
+    /// Worth a draft when replaced by another message: edited since the
+    /// last save, or never saved and addressed, titled or with files (a
+    /// blank message holding only the signature is not).
+    pub fn worth_keeping(&self) -> bool {
+        self.dirty
+            || (self.saved_at.is_none()
+                && (!self.to.trim().is_empty()
+                    || !self.cc.trim().is_empty()
+                    || !self.bcc.trim().is_empty()
+                    || !self.subject.trim().is_empty()
+                    || !self.attachments.is_empty()))
+    }
+
     pub fn outgoing(&self) -> Result<(AccountId, Outgoing), String> {
         let field = |label: String, value: &str| {
             compose::parse_addresses(value)

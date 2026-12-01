@@ -21,7 +21,7 @@ async fn main() {
             dark: std::env::var_os("DARK").is_some(),
         };
         let page = mail_render::Renderer::new()
-            .render(0, html, options)
+            .render_all(0, html, options)
             .await
             .unwrap();
         println!("{}x{}", page.width, page.height);
@@ -43,7 +43,10 @@ async fn main() {
         {
             Some(id) => format!("SELECT message_id, raw FROM bodies WHERE message_id = {id}"),
             None => {
-                "SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT 2000".to_owned()
+                format!(
+                    "SELECT message_id, raw FROM bodies ORDER BY message_id DESC LIMIT {}",
+                    std::env::var("LIMIT").unwrap_or_else(|_| "2000".into())
+                )
             }
         })
         .unwrap();
@@ -53,7 +56,7 @@ async fn main() {
         .map(Result::unwrap)
         .collect();
     let renderer = mail_render::Renderer::new();
-    let (mut ok, mut failed, mut total_ms) = (0u128, 0, 0u128);
+    let (mut ok, mut failed, mut total_ms, mut total_first_ms) = (0u128, 0, 0u128, 0u128);
     let mut index = 0;
     for (id, raw) in rows {
         let body = mail_core::parse::body(id, &raw);
@@ -68,13 +71,43 @@ async fn main() {
             allow_remote: false,
             dark: std::env::var_os("DARK").is_some(),
         };
-        match renderer.render(id as u64, html, options).await {
+        // Time to the first strip (what shows first), then to the whole page.
+        let first = renderer.render(id as u64, html, options).await;
+        let first_ms = started.elapsed().as_millis();
+        let all = match first {
+            Ok(mut page) => {
+                while page.more {
+                    match renderer.paint_more(id as u64, page.generation).await {
+                        Ok(strips) => {
+                            page.tiles.extend(strips.tiles);
+                            page.more = strips.more;
+                        }
+                        Err(e) => {
+                            println!("#{index:2} id={id:5} paint FAILED: {e}");
+                            break;
+                        }
+                    }
+                }
+                Ok(page)
+            }
+            Err(e) => Err(e),
+        };
+        match all {
             Ok(page) => {
                 let ms = started.elapsed().as_millis();
+                total_first_ms += first_ms;
                 total_ms += ms;
                 ok += 1;
+                // FNV-1a over the pixels: compares output across changes.
+                let sum = page
+                    .tiles
+                    .iter()
+                    .flat_map(|(t, _)| t.iter())
+                    .fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                    });
                 println!(
-                    "#{index:2} id={id:5} {}x{} blocked={} truncated={} {ms} ms",
+                    "#{index:2} id={id:5} {}x{} blocked={} truncated={} sum={sum:016x} first={first_ms} {ms} ms",
                     page.width, page.height, page.blocked, page.truncated
                 );
                 if let Some((n, path)) = &dump
@@ -99,7 +132,8 @@ async fn main() {
         index += 1;
     }
     println!(
-        "rendered {ok}, failed {failed}, average {} ms",
-        total_ms.checked_div(ok).unwrap_or(0)
+        "rendered {ok}, failed {failed}, average {} ms, first strip {} ms",
+        total_ms.checked_div(ok).unwrap_or(0),
+        total_first_ms.checked_div(ok).unwrap_or(0)
     );
 }

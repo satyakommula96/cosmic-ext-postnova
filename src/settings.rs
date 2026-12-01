@@ -28,6 +28,12 @@ pub struct Settings {
     pub email_theme: EmailTheme,
     /// Show senders' website icons instead of initials (downloads them).
     pub sender_logos: bool,
+    /// Folders besides the inboxes that notify of new mail.
+    pub notify_folders: Vec<mail_core::models::FolderId>,
+    /// Keep syncing and notifying after the window is closed.
+    pub run_in_background: bool,
+    /// The note about still running after the window closes was shown.
+    pub background_hint_shown: bool,
 }
 
 /// Colouring of HTML emails.
@@ -68,6 +74,9 @@ impl Default for Settings {
             list_width: 400.0,
             email_theme: EmailTheme::Original,
             sender_logos: false,
+            notify_folders: Vec::new(),
+            run_in_background: true,
+            background_hint_shown: false,
         }
     }
 }

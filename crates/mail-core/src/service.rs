@@ -592,6 +592,15 @@ impl MailService {
         );
     }
 
+    /// Restarts every inbox watcher, e.g. after the computer wakes up: an
+    /// IDLE connection from before suspend may be silently dead.
+    pub fn rewatch_all(&self) {
+        for account in self.accounts().unwrap_or_default() {
+            self.unwatch(account.id);
+            self.watch(account.id);
+        }
+    }
+
     pub fn unwatch(&self, id: AccountId) {
         if let Some(handle) = self.watchers.lock().unwrap().remove(&id) {
             handle.abort();
@@ -770,12 +779,17 @@ impl MailService {
         if new > 0 {
             self.emit(Event::MailboxChanged(account));
         }
-        if folder.role != Some(FolderRole::Inbox) {
-            return Ok(());
+        match folder.role {
+            Some(FolderRole::Inbox) => {
+                // Bodies first, so notifications can show a preview.
+                self.prefetch(session, folder).await;
+                self.emit(Event::MailboxChanged(account));
+            }
+            // The user's own folders (and Gmail labels) report new mail
+            // too; the app notifies for the ones it was asked to.
+            None => {}
+            Some(_) => return Ok(()),
         }
-        // Bodies first, so notifications can show a preview.
-        self.prefetch(session, folder).await;
-        self.emit(Event::MailboxChanged(account));
         if new > 0 && !first_sync {
             let fresh: Vec<MessageSummary> = self
                 .messages(folder.id, new)?

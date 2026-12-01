@@ -174,14 +174,33 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
     .padding([spacing.space_xxs, spacing.space_s])
     .width(Length::Fill)
     .on_press(Message::OpenSettings);
+    // The app keeps running when its window closes; this ends it.
+    let quit = widget::button::custom(
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_s)
+            .align_y(Alignment::Center)
+            .push(icon::from_name("application-exit-symbolic").size(16))
+            .push(widget::text::body(fl!("quit")))
+            .push(widget::space::horizontal())
+            .push(widget::text::caption("Ctrl+Q")),
+    )
+    .class(row_class(false))
+    .padding([spacing.space_xxs, spacing.space_s])
+    .width(Length::Fill)
+    .on_press(Message::Quit);
 
-    widget::column::with_capacity(5)
+    widget::column::with_capacity(6)
         .spacing(spacing.space_s)
         .padding([spacing.space_s, spacing.space_s])
         .push(compose)
         .push(find)
         .push(widget::scrollable(list.padding([0, spacing.space_s, 0, 0])).height(Length::Fill))
-        .push(settings)
+        .push(
+            widget::column::with_capacity(2)
+                .spacing(spacing.space_xxxs)
+                .push(settings)
+                .push(quit),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
