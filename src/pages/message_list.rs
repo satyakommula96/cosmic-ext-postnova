@@ -11,9 +11,20 @@ use mail_core::models::{Account, MessageId, MessageSummary};
 use crate::app::Message;
 use crate::fl;
 
-const AVATAR: f32 = 40.0;
-const PREVIEW_CHARS: usize = 60;
-const SUBJECT_CHARS: usize = 48;
+const AVATAR: f32 = 36.0;
+/// How the list is drawn.
+#[derive(Debug, Clone, Copy)]
+pub struct ListStyle {
+    /// One line per message, full width.
+    pub compact: bool,
+    /// Width of the list column, to fit text on one line.
+    pub width: f32,
+}
+
+/// Approximate width of one character of body and caption text, used to
+/// cut the subject and preview to a single line.
+const BODY_CHAR_PX: f32 = 7.4;
+const CAPTION_CHAR_PX: f32 = 6.2;
 
 pub fn view<'a>(
     messages: &'a [MessageSummary],
@@ -22,8 +33,9 @@ pub fn view<'a>(
     accounts: &'a [Account],
     show_account: bool,
     searching: bool,
-    compact: bool,
+    style: ListStyle,
 ) -> Element<'a, Message> {
+    let ListStyle { compact, width } = style;
     let spacing = cosmic::theme::spacing();
 
     if messages.is_empty() {
@@ -44,13 +56,18 @@ pub fn view<'a>(
         if compact {
             compact_row(m, selected == Some(m.id) || picked.contains(&m.id), account)
         } else {
-            card(m, selected == Some(m.id) || picked.contains(&m.id), account)
+            card(
+                m,
+                selected == Some(m.id) || picked.contains(&m.id),
+                account,
+                width,
+            )
         }
     });
 
     widget::scrollable(
         widget::column::with_children(cards)
-            .spacing(spacing.space_xs)
+            .spacing(spacing.space_xxs)
             .padding([spacing.space_xs, spacing.space_s]),
     )
     .height(Length::Fill)
@@ -61,7 +78,13 @@ fn card<'a>(
     m: &'a MessageSummary,
     selected: bool,
     account: Option<&'a str>,
+    width: f32,
 ) -> Element<'a, Message> {
+    // Text room beside the avatar, minus card and list padding.
+    let room = (width - AVATAR - 64.0).max(80.0);
+    let subject_chars = (room / BODY_CHAR_PX) as usize;
+    let preview_chars =
+        ((room - if account.is_some() { 70.0 } else { 0.0 }) / CAPTION_CHAR_PX) as usize;
     let spacing = cosmic::theme::spacing();
 
     let sender = if m.unread {
@@ -92,13 +115,14 @@ fn card<'a>(
     let subject = if m.subject.is_empty() {
         fl!("no-subject")
     } else {
-        truncate(&m.subject, SUBJECT_CHARS)
+        truncate(&m.subject, subject_chars)
     };
     let subject = if m.unread {
         widget::text::heading(subject)
     } else {
         widget::text::body(subject)
-    };
+    }
+    .wrapping(cosmic::iced::widget::text::Wrapping::None);
 
     let mut bottom = widget::row::with_capacity(2)
         .spacing(spacing.space_xs)
@@ -106,8 +130,11 @@ fn card<'a>(
     if let Some(chip) = code_chip(m) {
         bottom = bottom.push(chip);
     }
-    bottom =
-        bottom.push(widget::text::caption(truncate(&m.preview, PREVIEW_CHARS)).width(Length::Fill));
+    bottom = bottom.push(
+        widget::text::caption(truncate(&m.preview, preview_chars))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .width(Length::Fill),
+    );
     if let Some(name) = account {
         bottom = bottom.push(widget::text::caption(name));
     }
@@ -128,7 +155,7 @@ fn card<'a>(
     widget::button::custom(content)
         .on_press(Message::ListClick(m.id))
         .class(card_class(selected))
-        .padding([spacing.space_s, spacing.space_s])
+        .padding([spacing.space_xs, spacing.space_s])
         .width(Length::Fill)
         .into()
 }

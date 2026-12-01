@@ -832,7 +832,10 @@ impl cosmic::Application for App {
             &self.accounts,
             show_account,
             !self.search.trim().is_empty(),
-            self.settings.compact_list,
+            message_list::ListStyle {
+                compact: self.settings.compact_list,
+                width: self.settings.list_width,
+            },
         ));
 
         let selected = self
