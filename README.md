@@ -6,7 +6,8 @@ A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop
 > **Status:** in active development and usable day to day: IMAP accounts (password, Google or
 > Microsoft sign-in) with push, a native HTML renderer, conversations, search with operators,
 > a composer with send later and an offline outbox, calendar invitations, notifications and a
-> panel applet. Encryption (PGP / S/MIME) is next. See [docs/PLAN.md](docs/PLAN.md).
+> panel applet, and PGP / S/MIME signing and encryption through GnuPG. See
+> [docs/PLAN.md](docs/PLAN.md).
 
 Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
 

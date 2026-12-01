@@ -232,6 +232,17 @@ struct Ahead {
     trusted: bool,
 }
 
+/// A signed or encrypted message being checked, or the result.
+#[derive(Debug, Clone)]
+pub enum Secure {
+    Opening,
+    Opened {
+        encrypted: bool,
+        signature: Option<mail_core::crypto::SigStatus>,
+    },
+    Failed(String),
+}
+
 /// What the composer starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeKind {
@@ -247,6 +258,8 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// A signed or encrypted message was checked / opened.
+    Unlocked(MessageId, Result<mail_core::crypto::Unlocked, String>),
     OpenOutbox,
     OutboxSendNow(i64),
     OutboxEdit(i64),
@@ -503,6 +516,8 @@ pub struct App {
     /// Messages waiting in the outbox (scheduled, or kept while offline).
     queued: Vec<mail_core::db::Queued>,
     outbox_open: bool,
+    /// Signed or encrypted messages: checking, or what was found.
+    secure: HashMap<MessageId, Secure>,
     /// Invitations answered this session; `None` while sending.
     invite_answers: HashMap<MessageId, Option<mail_core::calendar::PartStat>>,
     /// The message rendered ahead (see [`App::render_ahead`]), found for
@@ -609,6 +624,7 @@ impl cosmic::Application for App {
             dbus: None,
             badge: None,
             invite_answers: HashMap::new(),
+            secure: HashMap::new(),
             queued: Vec::new(),
             composer_window: None,
             composer_docked: false,
@@ -838,7 +854,8 @@ impl cosmic::Application for App {
         let logos = self.load_logos();
         let badge = self.update_badge();
         let composer = self.sync_composer_window();
-        Task::batch([task, render, previews, logos, badge, composer])
+        let unlock = self.unlock_missing();
+        Task::batch([task, render, previews, logos, badge, composer, unlock])
     }
 
     fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
@@ -1293,6 +1310,7 @@ impl cosmic::Application for App {
                         move_menu: self.move_menu,
                         show_all: self.show_all_messages,
                         invite_answers: &self.invite_answers,
+                        secure: &self.secure,
                     },
                     self.settings.chat_view,
                 );
@@ -2345,6 +2363,28 @@ impl App {
                     self.notice = Some(e);
                 }
             },
+            Message::Unlocked(id, result) => match result {
+                Ok(opened) => {
+                    self.secure.insert(
+                        id,
+                        Secure::Opened {
+                            encrypted: opened.encrypted,
+                            signature: opened.signature,
+                        },
+                    );
+                    // Shown from the opened body (kept in memory only).
+                    if opened.encrypted && self.bodies.contains_key(&id) {
+                        let mut body = opened.body;
+                        body.protection = None;
+                        self.bodies.insert(id, BodyState::loaded(body));
+                        self.pages.remove(&id);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(message = id, "could not open a protected message: {e}");
+                    self.secure.insert(id, Secure::Failed(e));
+                }
+            },
             Message::SetNotifyFolder(folder, on) => {
                 self.settings.notify_folders.retain(|f| *f != folder);
                 if on {
@@ -3005,6 +3045,13 @@ impl App {
         let (Some(composer), Ok(service)) = (&mut self.composer, self.service.clone()) else {
             return Task::none();
         };
+        // A draft would put the text on the server unencrypted.
+        if composer.encrypt {
+            if manual {
+                composer.error = Some(fl!("draft-not-saved-encrypted"));
+            }
+            return Task::none();
+        }
         let (account, outgoing) = match composer.draft() {
             Ok(draft) => draft,
             Err(e) => {
@@ -3097,7 +3144,21 @@ impl App {
                 )
             }
         };
-        self.composer = Some(Composer::new(title, &self.accounts, from, draft));
+        let mut composer = Composer::new(title, &self.accounts, from, draft);
+        // Answering an encrypted message: the answer is encrypted too.
+        if let ComposeKind::Reply(id, _) | ComposeKind::Forward(id) = kind {
+            let id = latest(id);
+            if matches!(
+                self.secure.get(&id),
+                Some(Secure::Opened {
+                    encrypted: true,
+                    ..
+                })
+            ) {
+                composer.encrypt = true;
+            }
+        }
+        self.composer = Some(composer);
     }
 
     /// Width a rendered email can use: the measured reader pane minus the
@@ -3612,6 +3673,33 @@ impl App {
     }
 
     /// Shows the inboxes' unread count on the app icon when it changes.
+    /// Checks signed and opens encrypted messages that are shown expanded
+    /// and not looked at yet.
+    fn unlock_missing(&mut self) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
+        };
+        let wanted: Vec<MessageId> = self
+            .expanded
+            .iter()
+            .copied()
+            .filter(|id| !self.secure.contains_key(id))
+            .filter(|id| {
+                matches!(
+                    self.bodies.get(id),
+                    Some(BodyState::Loaded(b, ..)) if b.protection.is_some()
+                )
+            })
+            .collect();
+        Task::batch(wanted.into_iter().map(|id| {
+            self.secure.insert(id, Secure::Opening);
+            let service = service.clone();
+            cosmic::task::future(async move {
+                Message::Unlocked(id, service.unlock(id).await.map_err(|e| e.to_string()))
+            })
+        }))
+    }
+
     /// Opens or closes the composer's own window to match: open while a
     /// message is being written in a window (by setting, or popped out),
     /// unless it was put back in the main window; closed with the message.

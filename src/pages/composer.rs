@@ -50,6 +50,12 @@ pub enum Msg {
     SendAt(chrono::DateTime<chrono::Local>),
     /// Move the message to a window of its own (handled by the app).
     PopOut,
+    /// Show or hide the signing and encryption choices.
+    ToggleSecurity,
+    Sign(bool),
+    Encrypt(bool),
+    /// 0 OpenPGP, 1 S/MIME.
+    Scheme(usize),
     /// Backspace was pressed (anywhere; acted on in an empty address input).
     Backspace,
     RemoveAttachment(usize),
@@ -255,6 +261,12 @@ pub struct Composer {
     send_later: bool,
     /// Shown in a window of its own.
     pub windowed: bool,
+    /// Sign / encrypt when sent, with OpenPGP or S/MIME.
+    pub sign: bool,
+    pub encrypt: bool,
+    scheme: mail_core::crypto::Scheme,
+    scheme_labels: Vec<String>,
+    show_security: bool,
     send_later_text: String,
 }
 
@@ -329,6 +341,11 @@ impl Composer {
             show_quote: false,
             send_later: false,
             windowed: false,
+            sign: false,
+            encrypt: false,
+            scheme: mail_core::crypto::Scheme::Pgp,
+            scheme_labels: vec![fl!("openpgp"), fl!("smime")],
+            show_security: false,
             send_later_text: String::new(),
             paragraph_labels: vec![
                 fl!("paragraph-normal"),
@@ -373,6 +390,9 @@ impl Composer {
             composer.saved_at = Some(chrono::Local::now());
         }
         composer.attachments = out.attachments;
+        composer.sign = out.sign;
+        composer.encrypt = out.encrypt;
+        composer.scheme = out.scheme;
         composer
     }
 
@@ -400,6 +420,7 @@ impl Composer {
                 html: self.parts().1,
                 attachments: self.attachments.clone(),
                 calendar: None,
+                ..Default::default()
             },
         ))
     }
@@ -742,6 +763,16 @@ impl Composer {
             Msg::SendLaterText(text) => self.send_later_text = text,
             // Handled by the app.
             Msg::SendAt(_) | Msg::PopOut => {}
+            Msg::ToggleSecurity => self.show_security = !self.show_security,
+            Msg::Sign(on) => self.sign = on,
+            Msg::Encrypt(on) => self.encrypt = on,
+            Msg::Scheme(i) => {
+                self.scheme = if i == 1 {
+                    mail_core::crypto::Scheme::Smime
+                } else {
+                    mail_core::crypto::Scheme::Pgp
+                };
+            }
             Msg::RemoveAddress(field, index) => {
                 let text = self.field_mut(field);
                 let (mut done, typing) = split_addresses(text);
@@ -843,6 +874,9 @@ impl Composer {
                 html: self.parts().1,
                 attachments: self.attachments.clone(),
                 calendar: None,
+                sign: self.sign,
+                encrypt: self.encrypt,
+                scheme: self.scheme,
             },
         ))
     }
@@ -1142,7 +1176,7 @@ impl Composer {
                 .leading_icon(icon::from_name("mail-send-symbolic"))
                 .on_press(Msg::Send)
         };
-        let footer = widget::row::with_capacity(4)
+        let footer = widget::row::with_capacity(6)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
             .padding([spacing.space_s, spacing.space_m])
@@ -1152,6 +1186,16 @@ impl Composer {
                 widget::button::icon(icon::from_name("mail-attachment-symbolic"))
                     .tooltip(fl!("attach-files"))
                     .on_press(Msg::Attach),
+            )
+            .push(
+                widget::button::icon(icon::from_name(if self.encrypt {
+                    "security-high-symbolic"
+                } else {
+                    "security-medium-symbolic"
+                }))
+                .tooltip(fl!("sign-or-encrypt"))
+                .selected(self.sign || self.encrypt || self.show_security)
+                .on_press(Msg::ToggleSecurity),
             )
             .push(
                 widget::button::standard(if self.saving {
@@ -1208,6 +1252,30 @@ impl Composer {
         }
         if self.send_later {
             card = card.push(divider()).push(self.send_later_view());
+        }
+        if self.show_security {
+            let selected = match self.scheme {
+                mail_core::crypto::Scheme::Pgp => 0,
+                mail_core::crypto::Scheme::Smime => 1,
+            };
+            card = card.push(divider()).push(
+                widget::container(
+                    widget::flex_row(vec![
+                        widget::checkbox(self.sign)
+                            .label(fl!("sign"))
+                            .on_toggle(Msg::Sign)
+                            .into(),
+                        widget::checkbox(self.encrypt)
+                            .label(fl!("encrypt"))
+                            .on_toggle(Msg::Encrypt)
+                            .into(),
+                        widget::dropdown(&self.scheme_labels, Some(selected), Msg::Scheme).into(),
+                    ])
+                    .row_spacing(spacing.space_xxs)
+                    .column_spacing(spacing.space_m),
+                )
+                .padding([spacing.space_xs, spacing.space_m]),
+            );
         }
         card = card.push(divider()).push(footer);
 

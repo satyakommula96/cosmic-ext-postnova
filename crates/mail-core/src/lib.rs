@@ -7,6 +7,7 @@ pub mod autoconfig;
 pub mod calendar;
 pub mod compose;
 pub mod config;
+pub mod crypto;
 pub mod db;
 pub mod document;
 pub mod error;

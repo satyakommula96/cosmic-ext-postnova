@@ -236,6 +236,22 @@ impl MailService {
             .map(|raw| parse::body(id, &raw)))
     }
 
+    /// Checks the signature of and/or decrypts a signed or encrypted
+    /// message (may ask for the passphrase). The opened body is not stored.
+    pub async fn unlock(&self, id: MessageId) -> Result<crate::crypto::Unlocked> {
+        let raw = self
+            .db
+            .lock()
+            .unwrap()
+            .raw_body(id)?
+            .ok_or(Error::NotFound("downloaded message"))?;
+        tokio::task::spawn_blocking(move || {
+            crate::crypto::unlock(&crate::crypto::Gpg::default(), id, &raw)
+        })
+        .await
+        .map_err(|e| Error::Message(e.to_string()))?
+    }
+
     // ---- accounts ------------------------------------------------------
 
     /// Checks the IMAP login, then saves the account and its password.
@@ -1395,7 +1411,17 @@ impl MailService {
     pub async fn send(&self, account: AccountId, out: Outgoing) -> Result<()> {
         let account = self.db.lock().unwrap().account(account)?;
         let credential = self.credential(&account).await?;
-        let message = smtp::build(&account.config, &out)?;
+        // Signing and encrypting run GnuPG, which may wait for the user's
+        // passphrase: off the async threads.
+        let message = if out.sign || out.encrypt {
+            let config = account.config.clone();
+            let out = out.clone();
+            tokio::task::spawn_blocking(move || smtp::build(&config, &out))
+                .await
+                .map_err(|e| Error::Message(e.to_string()))??
+        } else {
+            smtp::build(&account.config, &out)?
+        };
         tracing::info!(
             account = account.id,
             recipients = out.to.len() + out.cc.len() + out.bcc.len(),

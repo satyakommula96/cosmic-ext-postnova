@@ -112,10 +112,13 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             inline_images: vec![],
             unsubscribe: None,
             invite: None,
+            protection: None,
         };
     };
     let attachments = m
         .attachments()
+        // Signatures and encryption envelopes are not files to show.
+        .filter(|part| !is_crypto_part(part))
         .map(|part| Attachment {
             name: part.attachment_name().unwrap_or("attachment").to_owned(),
             mime_type: part
@@ -161,6 +164,58 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
             crate::models::Unsubscribe::from_headers(list, m.header_raw("List-Unsubscribe-Post"))
         }),
         invite: invite(&m),
+        protection: protection(&m),
+    }
+}
+
+fn mime_of(part: &mail_parser::MessagePart<'_>) -> (String, String) {
+    part.content_type()
+        .map(|c| {
+            (
+                c.ctype().to_ascii_lowercase(),
+                c.subtype().unwrap_or_default().to_ascii_lowercase(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn is_crypto_part(part: &mail_parser::MessagePart<'_>) -> bool {
+    matches!(
+        mime_of(part),
+        (t, s) if t == "application" && matches!(
+            s.as_str(),
+            "pgp-signature" | "pgp-encrypted" | "pkcs7-signature" | "x-pkcs7-signature"
+        )
+    )
+}
+
+/// How the message is signed or encrypted, from its top-level type.
+fn protection(m: &mail_parser::Message<'_>) -> Option<crate::crypto::Protection> {
+    use crate::crypto::{Protection, Scheme};
+    let top = m.parts.first()?;
+    let ctype = top.content_type()?;
+    let param = |name: &str| ctype.attribute(name).map(|v| v.to_ascii_lowercase());
+    match mime_of(top) {
+        (t, s) if t == "multipart" && s == "signed" => match param("protocol").as_deref() {
+            Some("application/pgp-signature") => Some(Protection::Signed(Scheme::Pgp)),
+            Some("application/pkcs7-signature" | "application/x-pkcs7-signature") => {
+                Some(Protection::Signed(Scheme::Smime))
+            }
+            _ => None,
+        },
+        (t, s) if t == "multipart" && s == "encrypted" => (param("protocol").as_deref()
+            == Some("application/pgp-encrypted"))
+        .then_some(Protection::Encrypted(Scheme::Pgp)),
+        (t, s) if t == "application" && matches!(s.as_str(), "pkcs7-mime" | "x-pkcs7-mime") => {
+            match param("smime-type").as_deref() {
+                Some("signed-data") => Some(Protection::Signed(Scheme::Smime)),
+                _ => Some(Protection::Encrypted(Scheme::Smime)),
+            }
+        }
+        _ => m
+            .body_text(0)
+            .is_some_and(|t| t.contains("-----BEGIN PGP MESSAGE-----"))
+            .then_some(Protection::InlinePgp),
     }
 }
 

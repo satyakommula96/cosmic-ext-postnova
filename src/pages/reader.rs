@@ -50,6 +50,8 @@ pub struct Html<'a> {
     pub show_all: bool,
     /// Invitations answered in this session (or being answered: `None`).
     pub invite_answers: &'a HashMap<MessageId, Option<PartStat>>,
+    /// Signed or encrypted messages: what checking them found.
+    pub secure: &'a HashMap<MessageId, crate::app::Secure>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -319,6 +321,11 @@ fn message_panel<'a>(
             .spacing(spacing.space_xs)
             .push(top)
             .push(widget::divider::horizontal::default())
+            .push_maybe(
+                html.secure
+                    .get(&m.id)
+                    .map(|s| security_banner(s, &m.from.email)),
+            )
             .push_maybe(invite.map(|i| invite_card(m.id, i.as_ref(), html)))
             .push(body_view(m.id, &m.from.email, body, html)),
     )
@@ -901,6 +908,97 @@ fn text_tools<'a>(id: MessageId) -> Vec<Element<'a, Message>> {
         ),
         html_view::tool("edit-copy-symbolic", fl!("copy-all"), Message::CopyText(id)),
     ]
+}
+
+/// What signing and encryption tell about a message: a line with an icon,
+/// in a warning colour when something is wrong.
+fn security_banner<'a>(secure: &'a crate::app::Secure, sender: &str) -> Element<'a, Message> {
+    use crate::app::Secure;
+    use mail_core::crypto::SigStatus;
+    let spacing = cosmic::theme::spacing();
+    let mut lines: Vec<(&'static str, String, bool)> = Vec::new();
+    match secure {
+        Secure::Opening => lines.push(("security-medium-symbolic", fl!("secure-opening"), false)),
+        Secure::Failed(e) => lines.push((
+            "dialog-warning-symbolic",
+            fl!("secure-failed", error = e.clone()),
+            true,
+        )),
+        Secure::Opened {
+            encrypted,
+            signature,
+        } => {
+            if *encrypted {
+                lines.push(("security-high-symbolic", fl!("secure-encrypted"), false));
+            }
+            match signature {
+                Some(SigStatus::Good { signer, trusted }) => {
+                    // Signed by a key whose name does not match the sender.
+                    let other = !signer.to_lowercase().contains(&sender.to_lowercase());
+                    let text = match (other, trusted) {
+                        (true, _) => fl!("secure-signed-other", signer = signer.clone()),
+                        (false, true) => fl!("secure-signed-trusted", signer = signer.clone()),
+                        (false, false) => fl!("secure-signed", signer = signer.clone()),
+                    };
+                    lines.push(("emblem-ok-symbolic", text, other));
+                }
+                Some(SigStatus::Bad { .. }) => {
+                    lines.push(("dialog-error-symbolic", fl!("secure-bad"), true));
+                }
+                Some(SigStatus::Expired { signer }) => lines.push((
+                    "dialog-warning-symbolic",
+                    fl!("secure-expired", signer = signer.clone()),
+                    true,
+                )),
+                Some(SigStatus::NoKey { key }) => lines.push((
+                    "dialog-question-symbolic",
+                    fl!("secure-no-key", key = key.clone()),
+                    false,
+                )),
+                Some(SigStatus::Error(e)) => lines.push((
+                    "dialog-warning-symbolic",
+                    fl!("secure-check-failed", error = e.clone()),
+                    true,
+                )),
+                None => {}
+            }
+        }
+    }
+    let warn = lines.iter().any(|l| l.2);
+    let mut column = widget::column::with_capacity(lines.len()).spacing(spacing.space_xxxs);
+    for (icon_name, text, _) in lines {
+        column = column.push(
+            widget::row::with_capacity(2)
+                .spacing(spacing.space_xs)
+                .align_y(Alignment::Center)
+                .push(icon::from_name(icon_name).size(16))
+                .push(widget::text::body(text)),
+        );
+    }
+    let content: Element<'a, Message> = column.into();
+    if warn {
+        widget::container(content)
+            .padding(spacing.space_xs)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(|theme| {
+                let warning = theme.cosmic().warning_color();
+                cosmic::iced::widget::container::Style {
+                    background: Some(cosmic::iced::Color::from(warning).scale_alpha(0.15).into()),
+                    border: cosmic::iced::Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+    } else {
+        widget::container(content)
+            .padding(spacing.space_xs)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::Secondary)
+            .into()
+    }
 }
 
 /// A meeting invitation above the message: what, when, where, who, and

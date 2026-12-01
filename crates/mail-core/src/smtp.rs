@@ -11,14 +11,72 @@ use crate::config::{AccountConfig, Security};
 use crate::error::{Error, Result};
 use crate::models::{Address, Outgoing};
 
-/// Builds the RFC 5322 message for `out`, sent from `account`.
+/// Builds the RFC 5322 message for `out`, sent from `account`, signed
+/// and/or encrypted when it asks to be (which runs GnuPG: call from a
+/// blocking context then).
 pub fn build(account: &AccountConfig, out: &Outgoing) -> Result<Message> {
-    with_body(headers(account, out)?, out)
+    build_with(account, out, &crate::crypto::Gpg::default())
+}
+
+/// [`build`] with a given GnuPG (tests use their own keyring).
+pub fn build_with(
+    account: &AccountConfig,
+    out: &Outgoing,
+    gpg: &crate::crypto::Gpg,
+) -> Result<Message> {
+    let body = protect(content(out), out, &account.email, gpg)?;
+    attach(headers(account, out)?, body)
+}
+
+/// A message body: one part or several.
+enum Body {
+    Single(lettre::message::SinglePart),
+    Multi(MultiPart),
+}
+
+impl Body {
+    fn formatted(&self) -> Vec<u8> {
+        match self {
+            Self::Single(p) => p.formatted(),
+            Self::Multi(p) => p.formatted(),
+        }
+    }
+}
+
+/// Adds a [`Body`] to a multipart (or starts one from its builder).
+trait AddBody {
+    fn add(self, body: Body) -> MultiPart;
+}
+
+impl AddBody for lettre::message::MultiPartBuilder {
+    fn add(self, body: Body) -> MultiPart {
+        match body {
+            Body::Single(p) => self.singlepart(p),
+            Body::Multi(p) => self.multipart(p),
+        }
+    }
+}
+
+impl AddBody for MultiPart {
+    fn add(self, body: Body) -> MultiPart {
+        match body {
+            Body::Single(p) => self.singlepart(p),
+            Body::Multi(p) => self.multipart(p),
+        }
+    }
+}
+
+fn attach(builder: lettre::message::MessageBuilder, body: Body) -> Result<Message> {
+    match body {
+        Body::Single(p) => builder.singlepart(p),
+        Body::Multi(p) => builder.multipart(p),
+    }
+    .map_err(|e| Error::Message(e.to_string()))
 }
 
 /// Plain text, or plain text plus HTML when the message is formatted, and
 /// the attachments after it.
-fn with_body(builder: lettre::message::MessageBuilder, out: &Outgoing) -> Result<Message> {
+fn content(out: &Outgoing) -> Body {
     use lettre::message::{Attachment, SinglePart};
     // An answer to an invitation: the text and its iCalendar form, which
     // calendar programs act on.
@@ -29,43 +87,146 @@ fn with_body(builder: lettre::message::MessageBuilder, out: &Outgoing) -> Result
                     .expect("valid MIME type"),
             )
             .body(ics.clone());
-        return builder
-            .multipart(
-                MultiPart::alternative()
-                    .singlepart(SinglePart::plain(out.text.clone()))
-                    .singlepart(calendar),
-            )
-            .map_err(|e| Error::Message(e.to_string()));
+        return Body::Multi(
+            MultiPart::alternative()
+                .singlepart(SinglePart::plain(out.text.clone()))
+                .singlepart(calendar),
+        );
     }
-    let built = if out.attachments.is_empty() {
-        match &out.html {
-            Some(html) => builder.multipart(MultiPart::alternative_plain_html(
-                out.text.clone(),
-                html.clone(),
-            )),
-            None => builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(out.text.clone()),
-        }
-    } else {
-        let mut mixed = match &out.html {
-            Some(html) => MultiPart::mixed().multipart(MultiPart::alternative_plain_html(
-                out.text.clone(),
-                html.clone(),
-            )),
-            None => MultiPart::mixed().singlepart(SinglePart::plain(out.text.clone())),
-        };
-        for file in &out.attachments {
-            let content_type = ContentType::parse(&file.mime_type).unwrap_or_else(|_| {
-                ContentType::parse("application/octet-stream").expect("valid MIME type")
-            });
-            mixed = mixed.singlepart(
-                Attachment::new(file.name.clone()).body(file.data.as_ref().clone(), content_type),
-            );
-        }
-        builder.multipart(mixed)
+    let text = || match &out.html {
+        Some(html) => Body::Multi(MultiPart::alternative_plain_html(
+            out.text.clone(),
+            html.clone(),
+        )),
+        None => Body::Single(SinglePart::plain(out.text.clone())),
     };
-    built.map_err(|e| Error::Message(e.to_string()))
+    if out.attachments.is_empty() {
+        return text();
+    }
+    let mut mixed = MultiPart::mixed().add(text());
+    for file in &out.attachments {
+        let content_type = ContentType::parse(&file.mime_type).unwrap_or_else(|_| {
+            ContentType::parse("application/octet-stream").expect("valid MIME type")
+        });
+        mixed = mixed.singlepart(
+            Attachment::new(file.name.clone()).body(file.data.as_ref().clone(), content_type),
+        );
+    }
+    Body::Multi(mixed)
+}
+
+/// Signs and/or encrypts `body` as PGP/MIME (RFC 3156) or S/MIME (RFC
+/// 8551) when `out` asks for it.
+fn protect(body: Body, out: &Outgoing, me: &str, gpg: &crate::crypto::Gpg) -> Result<Body> {
+    use crate::crypto::Scheme;
+    use lettre::message::SinglePart;
+    use lettre::message::header::{ContentDisposition, ContentTransferEncoding};
+    if !out.sign && !out.encrypt {
+        return Ok(body);
+    }
+    let scheme = out.scheme;
+    // The signed text is the part as sent, without the line break that
+    // belongs to the boundary after it.
+    let signed_bytes = |body: &Body| {
+        let mut bytes = body.formatted();
+        if bytes.ends_with(b"\r\n") {
+            bytes.truncate(bytes.len() - 2);
+        }
+        bytes
+    };
+    let typed = |t: &str| ContentType::parse(t).expect("valid MIME type");
+    let recipients = || -> Result<Vec<String>> {
+        let mut all: Vec<String> = out
+            .to
+            .iter()
+            .chain(&out.cc)
+            .chain(&out.bcc)
+            .map(|a| a.email.clone())
+            .collect();
+        // The sender can read the sent copy.
+        all.push(me.to_owned());
+        all.sort_unstable_by_key(|e| e.to_lowercase());
+        all.dedup_by_key(|e| e.to_lowercase());
+        let missing = gpg.missing_keys(scheme, &all);
+        if missing.is_empty() {
+            Ok(all)
+        } else {
+            Err(Error::Message(format!(
+                "no encryption key for {}",
+                missing.join(", ")
+            )))
+        }
+    };
+    match (scheme, out.encrypt) {
+        (Scheme::Pgp, false) => {
+            let signature = gpg.sign(scheme, &signed_bytes(&body), me)?;
+            Ok(Body::Multi(
+                MultiPart::signed("application/pgp-signature".into(), "pgp-sha256".into())
+                    .add(body)
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(typed("application/pgp-signature; name=\"signature.asc\""))
+                            .header(ContentDisposition::attachment("signature.asc"))
+                            .body(String::from_utf8_lossy(&signature).into_owned()),
+                    ),
+            ))
+        }
+        (Scheme::Pgp, true) => {
+            let recipients = recipients()?;
+            let sealed = gpg.encrypt(
+                scheme,
+                &body.formatted(),
+                &recipients,
+                out.sign.then_some(me),
+            )?;
+            Ok(Body::Multi(
+                MultiPart::encrypted("application/pgp-encrypted".into())
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(typed("application/pgp-encrypted"))
+                            .body(String::from("Version: 1\r\n")),
+                    )
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(typed("application/octet-stream; name=\"encrypted.asc\""))
+                            .header(ContentDisposition::inline_with_name("encrypted.asc"))
+                            .body(String::from_utf8_lossy(&sealed).into_owned()),
+                    ),
+            ))
+        }
+        (Scheme::Smime, encrypt) => {
+            let body = if out.sign {
+                let signature = gpg.sign(scheme, &signed_bytes(&body), me)?;
+                Body::Multi(
+                    MultiPart::signed("application/pkcs7-signature".into(), "sha-256".into())
+                        .add(body)
+                        .singlepart(
+                            SinglePart::builder()
+                                .header(typed("application/pkcs7-signature; name=\"smime.p7s\""))
+                                .header(ContentTransferEncoding::Base64)
+                                .header(ContentDisposition::attachment("smime.p7s"))
+                                .body(signature),
+                        ),
+                )
+            } else {
+                body
+            };
+            if !encrypt {
+                return Ok(body);
+            }
+            let recipients = recipients()?;
+            let sealed = gpg.encrypt(scheme, &body.formatted(), &recipients, None)?;
+            Ok(Body::Single(
+                SinglePart::builder()
+                    .header(typed(
+                        "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+                    ))
+                    .header(ContentTransferEncoding::Base64)
+                    .header(ContentDisposition::attachment("smime.p7m"))
+                    .body(sealed),
+            ))
+        }
+    }
 }
 
 /// A draft: like [`build`], but recipients are optional and the
@@ -83,7 +244,8 @@ pub fn build_draft(account: &AccountConfig, out: &Outgoing, draft_id: &str) -> R
             draft_id.trim().trim_matches(['<', '>'])
         )))
         .envelope(envelope);
-    with_body(builder, out)
+    // Drafts are kept as written, not signed or encrypted.
+    attach(builder, content(out))
 }
 
 fn headers(account: &AccountConfig, out: &Outgoing) -> Result<lettre::message::MessageBuilder> {

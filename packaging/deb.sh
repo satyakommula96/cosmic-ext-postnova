@@ -34,7 +34,7 @@ Architecture: $arch
 Maintainer: Satya Kommula <satyakommula96@gmail.com>
 Installed-Size: $installed_kb
 Depends: libc6 (>= 2.39), libgcc-s1, libfontconfig1, libdbus-1-3, libxkbcommon0
-Recommends: gnome-keyring | kwalletmanager | keepassxc, pipewire-bin | pulseaudio-utils
+Recommends: gnome-keyring | kwalletmanager | keepassxc, pipewire-bin | pulseaudio-utils, gnupg, gpgsm
 Section: mail
 Priority: optional
 Homepage: https://github.com/satyakommula96/cosmic-mail

@@ -152,6 +152,9 @@ pub struct MessageBody {
     /// answer to one.
     #[serde(default)]
     pub invite: Option<Box<crate::calendar::Invite>>,
+    /// Signed or encrypted: opened with [`crate::crypto::unlock`].
+    #[serde(default)]
+    pub protection: Option<crate::crypto::Protection>,
 }
 
 /// A mailing list's unsubscribe method, safest first.
@@ -224,6 +227,12 @@ pub struct Outgoing {
     /// An iCalendar answer to an invitation (`METHOD:REPLY`), sent as a
     /// `text/calendar` alternative to `text`.
     pub calendar: Option<String>,
+    /// Sign the message (with the sender's key).
+    pub sign: bool,
+    /// Encrypt it for every recipient and the sender.
+    pub encrypt: bool,
+    /// OpenPGP or S/MIME, for `sign` and `encrypt`.
+    pub scheme: crate::crypto::Scheme,
 }
 
 /// A file attached to a message being sent.
