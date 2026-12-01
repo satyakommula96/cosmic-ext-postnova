@@ -84,11 +84,15 @@ pub fn view<'a>(
             None if compact => small_avatar(logos, m.from.display(), &m.from.email),
             None => sender_avatar(logos, m.from.display(), &m.from.email),
         };
-        if compact {
+        let item = if compact {
             compact_row(m, highlighted, account, face, labels)
         } else {
             card(m, highlighted, account, width, face, labels)
-        }
+        };
+        // Middle-click opens the message in a new tab.
+        cosmic::iced::widget::mouse_area(item)
+            .on_middle_press(Message::OpenInTab(m.id))
+            .into()
     });
 
     widget::scrollable(
