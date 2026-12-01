@@ -256,6 +256,7 @@ pub enum Message {
     /// Move picked conversations (`None` deletes them).
     BulkMove(Option<Destination>),
     BulkRead(bool),
+    ToggleSelecting,
     MarkAllRead,
     MoveTo(MessageId, FolderId),
     OpenAttachment(MessageId, usize),
@@ -318,6 +319,8 @@ pub struct App {
     collapsed: HashSet<AccountId>,
     folder_filter: String,
     account_menu: Option<AccountId>,
+    /// Selection mode in the message list (checkboxes; clicks pick).
+    selecting: bool,
     show_sidebar: bool,
     renderer: mail_render::Renderer,
     /// Rendered HTML of open messages.
@@ -416,6 +419,7 @@ impl cosmic::Application for App {
             collapsed: HashSet::new(),
             folder_filter: String::new(),
             account_menu: None,
+            selecting: false,
             show_sidebar: true,
             renderer: mail_render::Renderer::new(),
             pages: HashMap::new(),
@@ -806,6 +810,12 @@ impl cosmic::Application for App {
                     .on_press(Message::ToggleFilters),
             )
             .push(
+                widget::button::icon(icon::from_name("object-select-symbolic"))
+                    .tooltip(fl!("select-messages"))
+                    .selected(self.selecting)
+                    .on_press(Message::ToggleSelecting),
+            )
+            .push(
                 widget::button::icon(icon::from_name("mail-read-symbolic"))
                     .tooltip(fl!("mark-all-read"))
                     .on_press_maybe(
@@ -861,6 +871,7 @@ impl cosmic::Application for App {
             message_list::ListStyle {
                 compact: self.settings.compact_list,
                 width: self.settings.list_width,
+                selecting: self.selecting,
             },
         ));
         // While searching: look on the server for mail not downloaded yet.
@@ -1940,7 +1951,7 @@ impl App {
             }
             Message::ListClick(id) => {
                 let modifiers = self.modifiers;
-                if modifiers.control() {
+                if modifiers.control() || self.selecting {
                     if !self.picked.remove(&id) {
                         self.picked.insert(id);
                     }
@@ -1962,9 +1973,19 @@ impl App {
                 return cosmic::Application::update(self, Message::Open(id));
             }
             Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
-            Message::ClearPicked => self.picked.clear(),
+            Message::ClearPicked => {
+                self.picked.clear();
+                self.selecting = false;
+            }
+            Message::ToggleSelecting => {
+                self.selecting = !self.selecting;
+                if !self.selecting {
+                    self.picked.clear();
+                }
+            }
             Message::PickAll => self.picked = self.messages.iter().map(|m| m.id).collect(),
             Message::BulkMove(dest) => {
+                self.selecting = false;
                 let heads: Vec<MessageId> = self.picked.drain().collect();
                 let ids: Vec<MessageId> = heads
                     .iter()
@@ -1982,6 +2003,7 @@ impl App {
                 return self.defer(ids, kind, heads.len());
             }
             Message::BulkRead(unread) => {
+                self.selecting = false;
                 let heads: Vec<MessageId> = self.picked.drain().collect();
                 let ids: Vec<MessageId> = heads
                     .iter()
@@ -2614,13 +2636,12 @@ impl App {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let mut result = Ok(());
-            for id in ids {
-                if let Err(e) = service.set_unread(id, unread).await {
-                    result = Err(e.to_string());
-                }
-            }
-            Message::Done(result)
+            Message::Done(
+                service
+                    .set_unread_many(&ids, unread)
+                    .await
+                    .map_err(|e| e.to_string()),
+            )
         })
     }
 

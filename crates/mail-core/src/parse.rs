@@ -71,6 +71,15 @@ pub fn headers(
         ),
         None => (String::new(), None, vec![], vec![], None, None),
     };
+    // A multipart/mixed message nearly always carries attachments.
+    let has_attachments = parsed.as_ref().is_some_and(|m| {
+        m.content_type().is_some_and(|ct| {
+            ct.ctype().eq_ignore_ascii_case("multipart")
+                && ct
+                    .subtype()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("mixed"))
+        })
+    });
     NewMessage {
         uid,
         message_id,
@@ -86,6 +95,8 @@ pub fn headers(
         date: date.or(fallback_date).unwrap_or_else(Utc::now),
         unread,
         flagged,
+        answered: false,
+        has_attachments,
     }
 }
 
@@ -245,6 +256,14 @@ see you soon.\r\n";
         assert_eq!(m.to.len(), 2);
         assert_eq!(m.message_id.as_deref(), Some("abc@example.org"));
         assert_eq!(m.date.to_rfc3339(), "2026-12-01T10:00:00+00:00");
+    }
+
+    #[test]
+    fn mixed_messages_are_marked_as_having_attachments() {
+        let mixed = b"Subject: files\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n";
+        let plain = b"Subject: hi\r\nContent-Type: text/plain\r\n\r\n";
+        assert!(headers(1, mixed, None, false, false).has_attachments);
+        assert!(!headers(2, plain, None, false, false).has_attachments);
     }
 
     #[test]

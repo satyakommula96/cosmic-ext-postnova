@@ -817,10 +817,9 @@ impl MailService {
 
     fn store_body(&self, id: MessageId, raw: &[u8]) -> Result<MessageBody> {
         let body = parse::body(id, raw);
-        self.db
-            .lock()
-            .unwrap()
-            .store_body(id, raw, &parse::preview(&body.text), &body.text)?;
+        let db = self.db.lock().unwrap();
+        db.store_body(id, raw, &parse::preview(&body.text), &body.text)?;
+        db.set_has_attachments(id, !body.attachments.is_empty())?;
         Ok(body)
     }
 
@@ -888,9 +887,65 @@ impl MailService {
             .await
     }
 
+    /// Marks many messages read or unread: one cache update, then one
+    /// `UID STORE` per folder.
+    pub async fn set_unread_many(&self, ids: &[MessageId], unread: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let groups = self.group(ids)?;
+        {
+            let db = self.db.lock().unwrap();
+            for id in ids {
+                db.set_unread(*id, unread)?;
+            }
+        }
+        for (account, _) in groups.keys() {
+            self.emit(Event::MailboxChanged(*account));
+        }
+        tracing::info!(count = ids.len(), unread, "marking messages");
+        let mut result = Ok(());
+        for ((account, folder), uids) in groups {
+            let (account, folder) = self.account_folder(account, folder)?;
+            let mut session = self.session(&account).await?;
+            let stored =
+                imap::store_flags(&mut session, &folder.path, &uids, "\\Seen", !unread).await;
+            self.release(account.id, session, &stored);
+            if let Err(e) = stored {
+                tracing::warn!(folder = folder.path, "could not store flags: {e}");
+                result = Err(e);
+            }
+        }
+        result
+    }
+
     pub async fn set_flagged(&self, id: MessageId, flagged: bool) -> Result<()> {
         self.set_flag(id, "\\Flagged", flagged, |db| db.set_flagged(id, flagged))
             .await
+    }
+
+    /// Flags the message a reply was sent to as `\Answered`, best effort.
+    async fn mark_answered(&self, account: AccountId, message_id: &str) {
+        let ids = match self
+            .db
+            .lock()
+            .unwrap()
+            .ids_by_message_id(account, message_id)
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!("could not find the replied message: {e}");
+                return;
+            }
+        };
+        for id in ids {
+            let result = self
+                .set_flag(id, "\\Answered", true, |db| db.set_answered(id, true))
+                .await;
+            if let Err(e) = result {
+                tracing::warn!("could not mark the message replied: {e}");
+            }
+        }
     }
 
     /// Updates the cache first so the UI responds at once, then the server.
@@ -1154,6 +1209,9 @@ impl MailService {
             "sending message"
         );
         smtp::send(&account.config, &credential, &message).await?;
+        if let Some(original) = &out.in_reply_to {
+            self.mark_answered(account.id, original).await;
+        }
         if let Some(draft) = &out.draft_id
             && let Err(e) = self.delete_draft(account.id, draft).await
         {

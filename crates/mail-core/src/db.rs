@@ -91,6 +91,13 @@ CREATE TRIGGER message_text_cleanup AFTER DELETE ON messages BEGIN
     DELETE FROM message_text WHERE rowid = old.id;
 END;
 "#,
+    r#"
+-- Replied-to (\Answered) and has-attachments markers for the message list.
+-- Clearing modseq makes the next sync read every message's flags again.
+ALTER TABLE messages ADD COLUMN answered INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
+UPDATE folders SET modseq = NULL;
+"#,
 ];
 
 /// Colours offered for accounts; new ones take the next in turn.
@@ -119,6 +126,19 @@ pub struct NewMessage {
     pub date: DateTime<Utc>,
     pub unread: bool,
     pub flagged: bool,
+    /// Replied to (`\Answered`).
+    pub answered: bool,
+    /// Likely has attachments (a `multipart/mixed` message); corrected
+    /// when the body is downloaded.
+    pub has_attachments: bool,
+}
+
+/// A message's IMAP flags as the cache keeps them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub unread: bool,
+    pub flagged: bool,
+    pub answered: bool,
 }
 
 /// A folder's server state, as reported by STATUS.
@@ -154,6 +174,8 @@ impl Db {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // Migration 7 added has_attachments; fill it from cached bodies.
+        let fill_attachments = version > 0 && version < 7;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             conn.execute_batch(&format!(
                 "BEGIN; {sql}; PRAGMA user_version = {}; COMMIT;",
@@ -163,6 +185,9 @@ impl Db {
         let db = Self { conn };
         db.backfill_contacts()?;
         db.backfill_text_index()?;
+        if fill_attachments {
+            db.backfill_attachments()?;
+        }
         Ok(db)
     }
 
@@ -197,6 +222,20 @@ impl Db {
             let to: Vec<Address> = serde_json::from_str(&to).unwrap_or_default();
             let cc: Vec<Address> = serde_json::from_str(&cc).unwrap_or_default();
             note_contacts(&self.conn, &from, &to, &cc, date, sent)?;
+        }
+        Ok(())
+    }
+
+    /// Marks cached messages whose downloaded bodies have attachments.
+    fn backfill_attachments(&self) -> Result<()> {
+        let rows: Vec<(i64, Vec<u8>)> = self
+            .conn
+            .prepare("SELECT message_id, raw FROM bodies")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, raw) in rows {
+            let has = !crate::parse::body(id, &raw).attachments.is_empty();
+            self.set_has_attachments(id, has)?;
         }
         Ok(())
     }
@@ -486,16 +525,17 @@ impl Db {
                 .optional()?;
             if let Some(id) = existing {
                 tx.execute(
-                    "UPDATE messages SET unread = ?2, flagged = ?3 WHERE id = ?1",
-                    params![id, m.unread, m.flagged],
+                    "UPDATE messages SET unread = ?2, flagged = ?3, answered = ?4 WHERE id = ?1",
+                    params![id, m.unread, m.flagged, m.answered],
                 )?;
                 continue;
             }
             let thread_key = resolve_thread(&tx, account_id, m)?;
             tx.execute(
                 "INSERT INTO messages
-                   (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged, thread_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                   (folder_id, uid, message_id, subject, from_addr, to_addr, cc_addr, date, unread, flagged, thread_key,
+                    answered, has_attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     folder_id,
                     m.uid,
@@ -508,6 +548,8 @@ impl Db {
                     m.unread,
                     m.flagged,
                     thread_key,
+                    m.answered,
+                    m.has_attachments,
                 ],
             )?;
             let row = tx.last_insert_rowid();
@@ -528,15 +570,16 @@ impl Db {
         Ok(())
     }
 
-    /// Applies server flags (uid, unread, flagged) to cached messages.
-    pub fn update_flags(&mut self, folder_id: FolderId, flags: &[(u32, bool, bool)]) -> Result<()> {
+    /// Applies server flags to cached messages, by UID.
+    pub fn update_flags(&mut self, folder_id: FolderId, flags: &[(u32, Flags)]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "UPDATE messages SET unread = ?3, flagged = ?4 WHERE folder_id = ?1 AND uid = ?2",
+                "UPDATE messages SET unread = ?3, flagged = ?4, answered = ?5
+                 WHERE folder_id = ?1 AND uid = ?2",
             )?;
-            for (uid, unread, flagged) in flags {
-                stmt.execute(params![folder_id, uid, unread, flagged])?;
+            for (uid, f) in flags {
+                stmt.execute(params![folder_id, uid, f.unread, f.flagged, f.answered])?;
             }
         }
         tx.commit()?;
@@ -785,6 +828,46 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_answered(&self, id: MessageId, answered: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET answered = ?2 WHERE id = ?1",
+            params![id, answered],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_has_attachments(&self, id: MessageId, has: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET has_attachments = ?2 WHERE id = ?1",
+            params![id, has],
+        )?;
+        Ok(())
+    }
+
+    /// Cached copies of the message with this Message-ID in an account.
+    pub fn ids_by_message_id(
+        &self,
+        account: AccountId,
+        message_id: &str,
+    ) -> Result<Vec<MessageId>> {
+        let id = crate::parse::normalize_id(message_id);
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.message_id FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE f.account_id = ?1 AND m.message_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((r.get::<_, MessageId>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mid, value) = row?;
+            if crate::parse::normalize_id(&value) == id {
+                out.push(mid);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_flagged(&self, id: MessageId, flagged: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET flagged = ?2 WHERE id = ?1",
@@ -954,7 +1037,8 @@ fn resolve_thread(
 
 const SUMMARY_COLUMNS: &str =
     "m.id, f.account_id, m.folder_id, m.uid, m.from_addr, m.to_addr, m.cc_addr,
-     m.subject, m.preview, m.date, m.unread, m.flagged, m.message_id, m.thread_key";
+     m.subject, m.preview, m.date, m.unread, m.flagged, m.message_id, m.thread_key,
+     m.answered, m.has_attachments";
 
 /// Reads [`SUMMARY_COLUMNS`] followed by thread size and "any unread".
 fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
@@ -974,11 +1058,13 @@ fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         subject: r.get(7)?,
         preview: r.get(8)?,
         date: Utc.timestamp_opt(date, 0).single().unwrap_or_default(),
-        unread: r.get::<_, bool>(10)? || r.get::<_, bool>(15)?,
+        unread: r.get::<_, bool>(10)? || r.get::<_, bool>(17)?,
         flagged: r.get(11)?,
         message_id: r.get(12)?,
         thread_key: r.get(13)?,
-        thread_count: r.get(14)?,
+        answered: r.get(14)?,
+        has_attachments: r.get(15)?,
+        thread_count: r.get(16)?,
     })
 }
 
@@ -1020,6 +1106,8 @@ mod tests {
             date: Utc::now() - chrono::Duration::hours(hours_ago),
             unread,
             flagged: false,
+            answered: false,
+            has_attachments: false,
         }
     }
 
@@ -1122,12 +1210,48 @@ mod tests {
         let (mut db, _, inbox) = setup();
         db.insert_messages(inbox, &[msg(1, 1, true), msg(2, 2, true)])
             .unwrap();
-        db.update_flags(inbox, &[(1, false, true)]).unwrap();
+        db.update_flags(
+            inbox,
+            &[(
+                1,
+                Flags {
+                    unread: false,
+                    flagged: true,
+                    answered: true,
+                },
+            )],
+        )
+        .unwrap();
         let removed = db.retain_uids(inbox, &[1].into_iter().collect()).unwrap();
         assert_eq!(removed, 1);
         let left = db.messages(inbox, 10).unwrap();
         assert_eq!(left.len(), 1);
         assert!(!left[0].unread && left[0].flagged);
+        assert!(left[0].answered);
+    }
+
+    #[test]
+    fn replied_and_attachment_markers() {
+        let (mut db, account, inbox) = setup();
+        let mut with_files = msg(1, 1, true);
+        with_files.has_attachments = true;
+        db.insert_messages(inbox, &[with_files, msg(2, 2, true)])
+            .unwrap();
+        let ids = db.ids_by_message_id(account.id, "<2@test>").unwrap();
+        assert_eq!(ids.len(), 1);
+        db.set_answered(ids[0], true).unwrap();
+        let list = db.messages(inbox, 10).unwrap();
+        let by_uid = |uid| list.iter().find(|m| m.uid == uid).unwrap();
+        assert!(by_uid(1).has_attachments && !by_uid(1).answered);
+        assert!(by_uid(2).answered && !by_uid(2).has_attachments);
+        // A downloaded body without attachments corrects the guess.
+        db.set_has_attachments(by_uid(1).id, false).unwrap();
+        assert!(
+            !db.messages(inbox, 10)
+                .unwrap()
+                .iter()
+                .any(|m| m.has_attachments)
+        );
     }
 
     #[test]

@@ -272,6 +272,8 @@ mod tests {
             flagged: false,
             message_id: Some("m2@example.org".into()),
             thread_key: Some("m1@example.org".into()),
+            answered: false,
+            has_attachments: false,
             thread_count: 2,
         }
     }

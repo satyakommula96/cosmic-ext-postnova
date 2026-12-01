@@ -19,6 +19,8 @@ pub struct ListStyle {
     pub compact: bool,
     /// Width of the list column, to fit text on one line.
     pub width: f32,
+    /// Selection mode: checkboxes instead of avatars; clicks pick.
+    pub selecting: bool,
 }
 
 /// Approximate width of one character of body and caption text, used to
@@ -35,7 +37,11 @@ pub fn view<'a>(
     searching: bool,
     style: ListStyle,
 ) -> Element<'a, Message> {
-    let ListStyle { compact, width } = style;
+    let ListStyle {
+        compact,
+        width,
+        selecting,
+    } = style;
     let spacing = cosmic::theme::spacing();
 
     if messages.is_empty() {
@@ -53,15 +59,12 @@ pub fn view<'a>(
             .then(|| accounts.iter().find(|a| a.id == m.account_id))
             .flatten()
             .map(Account::title);
+        let highlighted = selected == Some(m.id) || picked.contains(&m.id);
+        let check = selecting.then(|| picked.contains(&m.id));
         if compact {
-            compact_row(m, selected == Some(m.id) || picked.contains(&m.id), account)
+            compact_row(m, highlighted, account, check)
         } else {
-            card(
-                m,
-                selected == Some(m.id) || picked.contains(&m.id),
-                account,
-                width,
-            )
+            card(m, highlighted, account, width, check)
         }
     });
 
@@ -79,6 +82,7 @@ fn card<'a>(
     selected: bool,
     account: Option<&'a str>,
     width: f32,
+    check: Option<bool>,
 ) -> Element<'a, Message> {
     // Text room beside the avatar, minus card and list padding.
     let room = (width - AVATAR - 64.0).max(80.0);
@@ -100,6 +104,7 @@ fn card<'a>(
         top = top.push(dot(None, 7.0));
     }
     top = top.push(widget::space::horizontal());
+    top = top.push_maybe(markers(m));
     if m.flagged {
         top = top.push(icon::from_name("starred-symbolic").size(14));
     }
@@ -149,7 +154,10 @@ fn card<'a>(
     let content = widget::row::with_capacity(2)
         .spacing(spacing.space_s)
         .align_y(Alignment::Start)
-        .push(avatar(m.from.display(), &m.from.email))
+        .push(match check {
+            Some(checked) => picker(m.id, checked, AVATAR),
+            None => avatar(m.from.display(), &m.from.email),
+        })
         .push(text);
 
     widget::button::custom(content)
@@ -165,6 +173,7 @@ fn compact_row<'a>(
     m: &'a MessageSummary,
     selected: bool,
     account: Option<&'a str>,
+    check: Option<bool>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
     let strong = |t: String| {
@@ -191,7 +200,10 @@ fn compact_row<'a>(
     let mut row = widget::row::with_capacity(9)
         .spacing(spacing.space_s)
         .align_y(Alignment::Center)
-        .push(small_avatar(m.from.display(), &m.from.email))
+        .push(match check {
+            Some(checked) => picker(m.id, checked, 24.0),
+            None => small_avatar(m.from.display(), &m.from.email),
+        })
         .push(widget::container(sender).width(Length::Fixed(200.0)))
         .push(widget::container(strong(subject)).width(Length::FillPortion(2)));
     if let Some(chip) = code_chip(m) {
@@ -208,6 +220,7 @@ fn compact_row<'a>(
                 .class(cosmic::theme::Container::Secondary),
         );
     }
+    row = row.push_maybe(markers(m));
     if m.flagged {
         row = row.push(icon::from_name("starred-symbolic").size(14));
     }
@@ -310,6 +323,36 @@ fn card_style(selected: bool, card: bool) -> cosmic::theme::Button {
         hovered: Box::new(move |_, t| style(true, t)),
         pressed: Box::new(move |_, t| style(true, t)),
     }
+}
+
+/// Replied and attachment icons, when either applies.
+fn markers<'a>(m: &MessageSummary) -> Option<Element<'a, Message>> {
+    if !m.answered && !m.has_attachments {
+        return None;
+    }
+    let mut row = widget::row::with_capacity(2).spacing(2);
+    if m.answered {
+        row = row.push(widget::tooltip(
+            icon::from_name("mail-replied-symbolic").size(14),
+            widget::text::caption(fl!("replied")),
+            widget::tooltip::Position::Bottom,
+        ));
+    }
+    if m.has_attachments {
+        row = row.push(widget::tooltip(
+            icon::from_name("mail-attachment-symbolic").size(14),
+            widget::text::caption(fl!("has-attachments")),
+            widget::tooltip::Position::Bottom,
+        ));
+    }
+    Some(row.into())
+}
+
+/// The selection-mode checkbox shown in place of the avatar.
+fn picker<'a>(id: MessageId, checked: bool, size: f32) -> Element<'a, Message> {
+    widget::container(widget::checkbox(checked).on_toggle(move |_| Message::ListClick(id)))
+        .center(Length::Fixed(size))
+        .into()
 }
 
 /// A coloured circle with the sender's initials.

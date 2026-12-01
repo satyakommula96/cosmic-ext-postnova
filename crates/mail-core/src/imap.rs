@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use crate::config::{Security, ServerConfig};
-use crate::db::{Db, NewMessage};
+use crate::db::{Db, Flags, NewMessage};
 use crate::error::{Error, Result};
 use crate::models::{Folder, FolderRole};
 use crate::parse;
@@ -24,7 +24,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many of the newest messages to fetch the first time a folder syncs.
 pub const INITIAL_WINDOW: u32 = 300;
 /// Only the headers the cache uses; full Gmail headers are 5-10 KB each.
-const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)])";
+const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
 /// Bodies larger than this are not downloaded ahead of time.
 const PREFETCH_MAX_BYTES: u32 = 512 * 1024;
 
@@ -308,12 +308,9 @@ pub async fn sync_folder(
             .await?
             .try_collect()
             .await?;
-        let flags: Vec<(u32, bool, bool)> = fetches
+        let flags: Vec<(u32, Flags)> = fetches
             .iter()
-            .filter_map(|f| {
-                let (unread, flagged) = flag_state(f.flags());
-                Some((f.uid?, unread, flagged))
-            })
+            .filter_map(|f| Some((f.uid?, flag_state(f.flags()))))
             .collect();
         let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
         // Messages inside our window that the cache lacks (e.g. a failed
@@ -429,12 +426,9 @@ pub async fn sync_flags_since(
         .try_collect()
         .await?;
     drain(session);
-    let flags: Vec<(u32, bool, bool)> = fetches
+    let flags: Vec<(u32, Flags)> = fetches
         .iter()
-        .filter_map(|f| {
-            let (unread, flagged) = flag_state(f.flags());
-            Some((f.uid?, unread, flagged))
-        })
+        .filter_map(|f| Some((f.uid?, flag_state(f.flags()))))
         .collect();
     db.lock().unwrap().update_flags(folder.id, &flags)?;
     tracing::debug!(
@@ -550,14 +544,34 @@ pub async fn store_flag(
     flag: &str,
     on: bool,
 ) -> Result<()> {
+    store_flags(session, folder, &[uid], flag, on).await
+}
+
+/// Adds or removes a flag on many messages of a folder in one command.
+pub async fn store_flags(
+    session: &mut Session,
+    folder: &str,
+    uids: &[u32],
+    flag: &str,
+    on: bool,
+) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     session.select(folder).await?;
     let op = if on { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
     let _: Vec<_> = session
-        .uid_store(uid.to_string(), format!("{op} ({flag})"))
+        .uid_store(uid_set(uids), format!("{op} ({flag})"))
         .await?
         .try_collect()
         .await?;
-    tracing::debug!(folder, uid, flag, on, "flag stored on server");
+    tracing::debug!(
+        folder,
+        count = uids.len(),
+        flag,
+        on,
+        "flags stored on server"
+    );
     drain(session);
     Ok(())
 }
@@ -610,15 +624,17 @@ pub async fn delete_by_message_id(
 
 fn header_from_fetch(f: &async_imap::types::Fetch) -> Option<NewMessage> {
     let uid = f.uid?;
-    let (unread, flagged) = flag_state(f.flags());
+    let flags = flag_state(f.flags());
     let date = f.internal_date().map(|d| d.with_timezone(&Utc));
-    Some(parse::headers(
+    let mut message = parse::headers(
         uid,
         f.header().unwrap_or_default(),
         date,
-        unread,
-        flagged,
-    ))
+        flags.unread,
+        flags.flagged,
+    );
+    message.answered = flags.answered;
+    Some(message)
 }
 
 /// `1,5,7` style UID set.
@@ -713,17 +729,20 @@ pub async fn create_folder(session: &mut Session, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> (bool, bool) {
-    let mut seen = false;
-    let mut flagged = false;
+fn flag_state<'a>(flags: impl Iterator<Item = Flag<'a>>) -> Flags {
+    let mut state = Flags {
+        unread: true,
+        ..Flags::default()
+    };
     for f in flags {
         match f {
-            Flag::Seen => seen = true,
-            Flag::Flagged => flagged = true,
+            Flag::Seen => state.unread = false,
+            Flag::Flagged => state.flagged = true,
+            Flag::Answered => state.answered = true,
             _ => {}
         }
     }
-    (!seen, flagged)
+    state
 }
 
 /// The library queues untagged responses on a bounded channel; empty it so a

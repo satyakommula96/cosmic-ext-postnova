@@ -120,6 +120,9 @@ pub struct MessageSummary {
     pub flagged: bool,
     pub message_id: Option<String>,
     pub thread_key: Option<String>,
+    /// Replied to (`\Answered`).
+    pub answered: bool,
+    pub has_attachments: bool,
     /// Messages in this message's conversation (1 when not threaded).
     pub thread_count: u32,
 }

@@ -231,3 +231,6 @@ account-label = Account name (e.g. Work)
 account-color = Colour
 new-password = New password (leave empty to keep)
 account-saved = Account saved
+replied = Replied
+has-attachments = Has attachments
+select-messages = Select messages
