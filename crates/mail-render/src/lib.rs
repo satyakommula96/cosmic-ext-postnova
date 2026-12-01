@@ -252,6 +252,11 @@ fn render(
         doc.resolve(0.0);
     }
 
+    // Percentage cell widths include padding in browsers.
+    if percent_cells_border_box(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Columns too narrow for their unbreakable content get widened.
     if widen_squeezed_columns(&mut doc) > 0 {
         doc.resolve(0.0);
@@ -435,6 +440,54 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     targets.len()
 }
 
+/// Browsers treat a table cell's percentage width as including its padding
+/// (`width: 25%` columns add up to the table width); Blitz adds the padding
+/// on top, so a row of percentage columns overflows its table. Such cells
+/// get `box-sizing: border-box`. Returns how many changed.
+fn percent_cells_border_box(doc: &mut BaseDocument) -> usize {
+    let is_percent = |v: &str| {
+        let v = v.trim().trim_end_matches("!important").trim();
+        v.ends_with('%') && v[..v.len() - 1].trim().parse::<f32>().is_ok()
+    };
+    let targets: Vec<(blitz_traits::node_id::NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let el = node.element_data()?;
+            let tag: &str = el.name.local.as_ref();
+            if tag != "td" && tag != "th" {
+                return None;
+            }
+            let style = el.attr(blitz_dom::local_name!("style")).unwrap_or("");
+            let width_in_style = style.split(';').find_map(|decl| {
+                let (prop, value) = decl.split_once(':')?;
+                (prop.trim().eq_ignore_ascii_case("width")).then_some(value)
+            });
+            let percent = match width_in_style {
+                Some(value) => is_percent(value),
+                None => el
+                    .attr(blitz_dom::local_name!("width"))
+                    .is_some_and(is_percent),
+            };
+            percent.then(|| {
+                let style = style.trim().trim_end_matches(';');
+                (id, format!("{style};box-sizing:border-box"))
+            })
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}
+
 /// Table cells whose content overflows them, e.g. `white-space: nowrap`
 /// text in a column given `width: 250px`. Browsers widen such columns to
 /// fit (a column is never narrower than its content); Blitz keeps the
@@ -442,6 +495,7 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
 /// next cell. The first-row cell that sets the column gets `width: auto`,
 /// which lets the column grow to its content. Returns how many changed.
 fn widen_squeezed_columns(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
     use blitz_traits::node_id::NodeId;
     let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
         let el = doc.get_node(id)?.element_data()?;
@@ -495,6 +549,16 @@ fn widen_squeezed_columns(doc: &mut BaseDocument) -> usize {
         t
     };
     for table in tables {
+        // `table-layout: fixed` keeps its column widths in browsers too.
+        let fixed = doc
+            .get_node(table)
+            .and_then(|n| n.primary_styles())
+            .is_some_and(|s| {
+                s.clone_table_layout() == style::computed_values::table_layout::T::Fixed
+            });
+        if fixed {
+            continue;
+        }
         let Some(row) = first_row(doc, table, &tag) else {
             continue;
         };
@@ -834,6 +898,30 @@ mod tests {
             image[0] > 200 && image[1] < 60,
             "image kept red, got {image:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn percentage_columns_fit_their_table() {
+        // Four 25% cells with padding fill the table exactly, as in browsers.
+        let renderer = Renderer::new();
+        let cell = |bg: &str| {
+            format!(r#"<td style="width:25%;padding:8px 12px;background:{bg};height:30px"></td>"#)
+        };
+        let html = format!(
+            r#"<body style="margin:0"><table style="width:100%;table-layout:fixed;border-collapse:collapse"><tr>{}{}{}{}</tr></table></body>"#,
+            cell("#ffffff"),
+            cell("#ffffff"),
+            cell("#ffffff"),
+            cell("#00ff00")
+        );
+        let page = renderer.render(11, html, opts(false)).await.unwrap();
+        assert_eq!(page.width, 400, "no overflow");
+        assert_eq!(
+            pixel(&page, 395, 15)[..3],
+            [0, 255, 0],
+            "last column reaches the edge"
+        );
+        assert_ne!(pixel(&page, 290, 15)[..3], [0, 255, 0], "and starts at 75%");
     }
 
     #[tokio::test]

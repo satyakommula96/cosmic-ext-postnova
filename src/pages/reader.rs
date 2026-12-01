@@ -305,12 +305,12 @@ fn message_panel<'a>(
         let top: Element<'a, Message> = if latest {
             top
         } else {
-            // Clicking the header collapses the message again.
-            widget::button::custom(top)
+            // Clicking the header collapses the message again. A mouse area,
+            // not a button: the header holds buttons of its own, and nested
+            // in another button their text and the plain text lost colour.
+            cosmic::iced::widget::mouse_area(top)
                 .on_press(Message::ToggleExpand(m.id))
-                .class(cosmic::theme::Button::Transparent)
-                .padding(0)
-                .width(Length::Fill)
+                .interaction(cosmic::iced::mouse::Interaction::Pointer)
                 .into()
         };
         column = column
