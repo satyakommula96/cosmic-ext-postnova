@@ -3,9 +3,10 @@
 A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop, built with
 [libcosmic](https://github.com/pop-os/libcosmic) (iced) and Rust.
 
-> **Status:** early development. IMAP accounts with password login work: folders and
-> messages sync into a local cache, messages can be read, marked read/unread and flagged.
-> See [docs/PLAN.md](docs/PLAN.md) for what comes next.
+> **Status:** in active development and usable day to day: IMAP accounts (password, Google or
+> Microsoft sign-in) with push, a native HTML renderer, conversations, search with operators,
+> a composer with send later and an offline outbox, calendar invitations, notifications and a
+> panel applet. Encryption (PGP / S/MIME) is next. See [docs/PLAN.md](docs/PLAN.md).
 
 Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
 
