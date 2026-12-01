@@ -326,6 +326,7 @@ impl Form {
             self.name.trim()
         };
         Ok(AccountConfig {
+            signature: String::new(),
             name: name.into(),
             email: email.into(),
             username: if self.username.trim().is_empty() {

@@ -22,6 +22,7 @@ fn config() -> AccountConfig {
     let host = std::env::var("GREENMAIL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     AccountConfig {
         auth: Default::default(),
+        signature: String::new(),
         name: "Me".into(),
         email: "me@localhost".into(),
         username: "me".into(),

@@ -263,6 +263,9 @@ pub enum Message {
     SettleWidth(u64),
     SetCompactList(bool),
     SetChatView(bool),
+    SignatureAccount(usize),
+    SignatureEdit(cosmic::iced::widget::text_editor::Action),
+    SaveSignature,
     DraftSaved(Result<(), String>, bool),
     /// Autosave timer for edit generation `u64`.
     AutoSave(u64),
@@ -339,6 +342,10 @@ pub struct App {
     show_help: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
+    /// Signature editor in settings, and which account it is for.
+    signature_editor: cosmic::iced::widget::text_editor::Content,
+    signature_account: usize,
+    account_labels: Vec<String>,
     pending: Vec<Pending>,
     pending_gen: u64,
     /// Conversations picked with Ctrl/Shift-click.
@@ -417,6 +424,9 @@ impl cosmic::Application for App {
             show_filters: false,
             show_help: false,
             compose_gen: 0,
+            signature_editor: cosmic::iced::widget::text_editor::Content::new(),
+            signature_account: 0,
+            account_labels: Vec::new(),
             pending: Vec::new(),
             pending_gen: 0,
             picked: HashSet::new(),
@@ -618,6 +628,32 @@ impl cosmic::Application for App {
                                         .on_toggle(Message::SetChatView),
                                 )),
                         )
+                        .push({
+                            let mut section = widget::settings::section().title(fl!("signature"));
+                            if self.accounts.len() > 1 {
+                                section = section.add(widget::settings::item(
+                                    fl!("account"),
+                                    widget::dropdown(
+                                        &self.account_labels,
+                                        Some(self.signature_account),
+                                        Message::SignatureAccount,
+                                    ),
+                                ));
+                            }
+                            section
+                                .add(
+                                    cosmic::iced::widget::text_editor(&self.signature_editor)
+                                        .on_action(Message::SignatureEdit)
+                                        .placeholder(fl!("signature-placeholder"))
+                                        .height(Length::Fixed(110.0)),
+                                )
+                                .add(widget::settings::item_row(vec![
+                                    widget::space::horizontal().into(),
+                                    widget::button::standard(fl!("save"))
+                                        .on_press(Message::SaveSignature)
+                                        .into(),
+                                ]))
+                        })
                         .push({
                             let trusted = self.settings.trusted_image_senders.len()
                                 + self.settings.trusted_image_domains.len();
@@ -1394,7 +1430,31 @@ impl App {
                     self.reload_messages();
                 }
             }
+            Message::SignatureAccount(i) => {
+                self.signature_account = i;
+                self.load_signature_editor();
+            }
+            Message::SignatureEdit(action) => self.signature_editor.perform(action),
+            Message::SaveSignature => {
+                let (Some(account), Ok(service)) =
+                    (self.accounts.get(self.signature_account), &self.service)
+                else {
+                    return Task::none();
+                };
+                let result = service.set_signature(account.id, &self.signature_editor.text());
+                if result.is_ok() {
+                    self.reload();
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!("signature-saved")))
+                        .map(cosmic::Action::App);
+                }
+                return Task::done(cosmic::Action::App(Message::Done(
+                    result.map_err(|e| e.to_string()),
+                )));
+            }
             Message::OpenSettings => {
+                self.load_signature_editor();
                 self.form = None;
                 self.settings_open = true;
                 self.core.window.show_context = true;
@@ -2042,6 +2102,15 @@ impl App {
         })
     }
 
+    fn load_signature_editor(&mut self) {
+        let text = self
+            .accounts
+            .get(self.signature_account)
+            .map(|a| a.config.signature.clone())
+            .unwrap_or_default();
+        self.signature_editor = cosmic::iced::widget::text_editor::Content::with_text(&text);
+    }
+
     /// Loads thumbnails for image attachments of open messages.
     fn load_previews(&mut self) -> Task<Message> {
         const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -2371,6 +2440,11 @@ impl App {
             .map(|a| a.config.email.clone())
             .collect();
         self.rebuild_nav();
+        self.account_labels = self
+            .accounts
+            .iter()
+            .map(|a| a.config.email.clone())
+            .collect();
         self.reload_messages();
     }
 

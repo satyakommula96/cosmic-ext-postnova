@@ -240,6 +240,14 @@ impl Db {
         })
     }
 
+    pub fn update_account_config(&self, id: AccountId, config: &AccountConfig) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET config = ?2 WHERE id = ?1",
+            params![id, to_json(config)],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
         self.conn
             .execute("DELETE FROM accounts WHERE id = ?1", [id])?;

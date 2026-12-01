@@ -202,6 +202,16 @@ impl MailService {
         Ok(account)
     }
 
+    pub fn set_signature(&self, id: AccountId, signature: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut account = db.account(id)?;
+        account.config.signature = signature.trim_end().to_owned();
+        db.update_account_config(id, &account.config)?;
+        drop(db);
+        self.emit(Event::MailboxChanged(id));
+        Ok(())
+    }
+
     pub fn remove_account(&self, id: AccountId) -> Result<()> {
         self.unwatch(id);
         self.pool.lock().unwrap().remove(&id);

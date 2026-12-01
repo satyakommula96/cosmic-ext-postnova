@@ -148,6 +148,40 @@ pub fn format_addresses(list: &[Address]) -> String {
         .join(", ")
 }
 
+/// The signature block: the conventional "-- " separator line, then the
+/// signature.
+pub fn signature_block(signature: &str) -> String {
+    format!("-- \n{}", signature.trim_end())
+}
+
+/// Puts the signature into a message body: before quoted text (a reply's
+/// "On … wrote:" or a forward's header), else at the end. `previous` is
+/// replaced when switching accounts.
+pub fn place_signature(body: &str, previous: &str, signature: &str) -> String {
+    let mut body = body.to_owned();
+    if !previous.trim().is_empty() {
+        let old = format!("\n\n{}", signature_block(previous));
+        if let Some(at) = body.find(&old) {
+            body.replace_range(at..at + old.len(), "");
+        }
+    }
+    if signature.trim().is_empty() {
+        return body;
+    }
+    let block = format!("\n\n{}", signature_block(signature));
+    let quote_at = ["\n\nOn ", "\n\n---------- Forwarded message"]
+        .iter()
+        .filter_map(|m| body.find(m))
+        .min();
+    match quote_at {
+        Some(at) => {
+            body.insert_str(at, &block);
+            body
+        }
+        None => format!("{}{block}", body.trim_end_matches('\n')),
+    }
+}
+
 /// Whether text uses any Markdown formatting worth sending as HTML.
 pub fn has_formatting(text: &str) -> bool {
     let inline = ["**", "__", "~~", "`", "](", "<u>"];
@@ -280,6 +314,20 @@ mod tests {
         assert!(d.body.contains("From: Ada <ada@example.org>"));
         assert!(d.body.ends_with("\nBody"));
         assert!(d.to.is_empty() && d.in_reply_to.is_none());
+    }
+
+    #[test]
+    fn signatures_go_above_quotes_and_swap() {
+        let reply = "\n\nOn Tue, Ada wrote:\n> hi\n";
+        let signed = place_signature(reply, "", "Satya");
+        assert_eq!(signed, "\n\n-- \nSatya\n\nOn Tue, Ada wrote:\n> hi\n");
+        let swapped = place_signature(&signed, "Satya", "S. K.\nExampleCo");
+        assert_eq!(
+            swapped,
+            "\n\n-- \nS. K.\nExampleCo\n\nOn Tue, Ada wrote:\n> hi\n"
+        );
+        assert_eq!(place_signature("", "", "Satya"), "\n\n-- \nSatya");
+        assert_eq!(place_signature("\n\n-- \nSatya", "Satya", ""), "");
     }
 
     #[test]

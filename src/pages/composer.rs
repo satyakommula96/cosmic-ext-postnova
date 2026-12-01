@@ -112,6 +112,8 @@ fn editor_style(theme: &cosmic::Theme, _status: text_editor::Status) -> text_edi
 
 pub struct Composer {
     title: String,
+    /// Each account's signature, by account index.
+    signatures: Vec<String>,
     account_ids: Vec<AccountId>,
     account_labels: Vec<String>,
     account: usize,
@@ -151,11 +153,30 @@ enum AddressField {
 
 impl Composer {
     /// A composer for `draft`, sending from `from` (or the first account).
+    /// A composer for `draft` with the sending account's signature added.
     pub fn new(title: String, accounts: &[Account], from: Option<AccountId>, draft: Draft) -> Self {
+        Self::build(title, accounts, from, draft, true)
+    }
+
+    fn build(
+        title: String,
+        accounts: &[Account],
+        from: Option<AccountId>,
+        mut draft: Draft,
+        sign: bool,
+    ) -> Self {
         let account = from
             .and_then(|id| accounts.iter().position(|a| a.id == id))
             .unwrap_or(0);
+        let signatures: Vec<String> = accounts
+            .iter()
+            .map(|a| a.config.signature.clone())
+            .collect();
+        if sign && let Some(signature) = signatures.get(account) {
+            draft.body = compose::place_signature(&draft.body, "", signature);
+        }
         Self {
+            signatures,
             title,
             account_ids: accounts.iter().map(|a| a.id).collect(),
             account_labels: accounts
@@ -203,7 +224,8 @@ impl Composer {
         draft: Draft,
         draft_id: String,
     ) -> Self {
-        let mut composer = Self::new(fl!("edit-draft"), accounts, Some(from), draft);
+        // A saved draft already has its signature.
+        let mut composer = Self::build(fl!("edit-draft"), accounts, Some(from), draft, false);
         composer.draft_id = draft_id;
         composer.saved_at = Some(chrono::Local::now());
         composer
@@ -426,7 +448,20 @@ impl Composer {
             self.dirty = true;
         }
         match msg {
-            Msg::Account(i) => self.account = i,
+            Msg::Account(i) => {
+                // Swap the signature for the new account's.
+                let previous = self
+                    .signatures
+                    .get(self.account)
+                    .cloned()
+                    .unwrap_or_default();
+                let next = self.signatures.get(i).cloned().unwrap_or_default();
+                if previous != next {
+                    let body = compose::place_signature(&self.body.text(), &previous, &next);
+                    self.body = text_editor::Content::with_text(&body);
+                }
+                self.account = i;
+            }
             Msg::To(v) => {
                 self.to = v;
                 self.active_field = Some(AddressField::To);
