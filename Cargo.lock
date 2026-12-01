@@ -1344,6 +1344,7 @@ dependencies = [
  "futures",
  "i18n-embed",
  "i18n-embed-fl",
+ "image",
  "libcosmic",
  "mail-core",
  "mail-render",

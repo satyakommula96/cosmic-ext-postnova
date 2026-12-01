@@ -3,6 +3,7 @@
 mod app;
 mod i18n;
 mod logging;
+mod logos;
 mod notifications;
 mod pages;
 mod settings;

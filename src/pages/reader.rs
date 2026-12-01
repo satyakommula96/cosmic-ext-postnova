@@ -41,6 +41,8 @@ pub struct Html<'a> {
     pub select_text: &'a HashMap<MessageId, cosmic::iced::widget::text_editor::Content>,
     /// Thumbnails of image attachments, by (message, attachment index).
     pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
+    /// Sender logos, when turned on.
+    pub logos: Option<&'a super::message_list::Logos>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -414,7 +416,11 @@ fn sender_header<'a>(
     widget::row::with_capacity(2)
         .spacing(spacing.space_s)
         .align_y(Alignment::Start)
-        .push(super::message_list::avatar(m.from.display(), &m.from.email))
+        .push(super::message_list::sender_avatar(
+            ctx.logos,
+            m.from.display(),
+            &m.from.email,
+        ))
         .push(details.width(Length::Fill))
         .into()
 }
@@ -647,7 +653,11 @@ fn chat_bubble<'a>(
         row = row.push(gap).push(bubble);
     } else {
         row = row
-            .push(super::message_list::avatar(m.from.display(), &m.from.email))
+            .push(super::message_list::sender_avatar(
+                ctx.logos,
+                m.from.display(),
+                &m.from.email,
+            ))
             .push(bubble)
             .push(gap);
     }

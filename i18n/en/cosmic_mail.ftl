@@ -238,3 +238,5 @@ email-theme = Email colours
 email-theme-original = Original
 email-theme-dark = Dark
 email-theme-match = Match app theme
+sender-logos = Sender logos
+sender-logos-hint = Downloads icons from senders' websites, which can tell them when you read mail

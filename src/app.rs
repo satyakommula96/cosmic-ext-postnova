@@ -275,6 +275,8 @@ pub enum Message {
     SetCompactList(bool),
     SetEmailTheme(usize),
     SetChatView(bool),
+    SetSenderLogos(bool),
+    LogoLoaded(String, Option<Vec<u8>>),
     SignatureAccount(usize),
     SignatureEdit(cosmic::iced::widget::text_editor::Action),
     SaveSignature,
@@ -365,6 +367,9 @@ pub struct App {
     signature_account: usize,
     account_labels: Vec<String>,
     email_theme_labels: Vec<String>,
+    /// Downloaded sender logos, and domains already asked for.
+    logos: message_list::Logos,
+    logos_requested: HashSet<String>,
     pending: Vec<Pending>,
     pending_gen: u64,
     /// Conversations picked with Ctrl/Shift-click.
@@ -450,6 +455,8 @@ impl cosmic::Application for App {
             signature_editor: cosmic::iced::widget::text_editor::Content::new(),
             signature_account: 0,
             account_labels: Vec::new(),
+            logos: Default::default(),
+            logos_requested: HashSet::new(),
             email_theme_labels: vec![
                 fl!("email-theme-original"),
                 fl!("email-theme-dark"),
@@ -638,7 +645,8 @@ impl cosmic::Application for App {
         // Render (or re-render) open HTML messages whose inputs changed.
         let render = self.render_missing();
         let previews = self.load_previews();
-        Task::batch([task, render, previews])
+        let logos = self.load_logos();
+        Task::batch([task, render, previews, logos])
     }
 
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
@@ -686,6 +694,14 @@ impl cosmic::Application for App {
                                     widget::toggler(self.settings.chat_view)
                                         .on_toggle(Message::SetChatView),
                                 ))
+                                .add(
+                                    widget::settings::item::builder(fl!("sender-logos"))
+                                        .description(fl!("sender-logos-hint"))
+                                        .toggler(
+                                            self.settings.sender_logos,
+                                            Message::SetSenderLogos,
+                                        ),
+                                )
                                 .add(widget::settings::item(
                                     fl!("email-theme"),
                                     widget::dropdown(
@@ -900,6 +916,7 @@ impl cosmic::Application for App {
                 width: self.settings.list_width,
                 selecting: self.selecting,
                 folder_label,
+                logos: self.settings.sender_logos.then_some(&self.logos),
             },
         ));
         // While searching: look on the server for mail not downloaded yet.
@@ -955,6 +972,7 @@ impl cosmic::Application for App {
                         previews: &self.previews,
                         select_text: &self.select_text,
                         move_targets: &self.move_targets,
+                        logos: self.settings.sender_logos.then_some(&self.logos),
                     },
                     self.settings.chat_view,
                 );
@@ -1587,6 +1605,17 @@ impl App {
             Message::SetCompactList(on) => {
                 self.settings.compact_list = on;
                 self.settings.save();
+            }
+            Message::SetSenderLogos(on) => {
+                self.settings.sender_logos = on;
+                self.settings.save();
+            }
+            Message::LogoLoaded(domain, pixels) => {
+                if let Some(pixels) = pixels {
+                    let size = crate::logos::SIZE;
+                    self.logos
+                        .insert(domain, widget::image::Handle::from_rgba(size, size, pixels));
+                }
             }
             Message::SetEmailTheme(i) => {
                 self.settings.email_theme = crate::settings::EmailTheme::ALL[i.min(2)];
@@ -2376,6 +2405,38 @@ impl App {
     }
 
     /// Loads thumbnails for image attachments of open messages.
+    /// Starts downloads of sender logos for the listed and open messages,
+    /// when logos are turned on. Each domain is asked for once per run.
+    fn load_logos(&mut self) -> Task<Message> {
+        const PER_PASS: usize = 12;
+        if !self.settings.sender_logos {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        let senders = self
+            .messages
+            .iter()
+            .take(200)
+            .chain(self.conversation.iter())
+            .map(|m| m.from.email.as_str());
+        for email in senders {
+            if tasks.len() >= PER_PASS {
+                break;
+            }
+            let Some(domain) = crate::logos::domain_for(email) else {
+                continue;
+            };
+            if !self.logos_requested.insert(domain.clone()) {
+                continue;
+            }
+            tasks.push(cosmic::task::future(async move {
+                let pixels = crate::logos::load(domain.clone()).await;
+                Message::LogoLoaded(domain, pixels)
+            }));
+        }
+        Task::batch(tasks)
+    }
+
     fn load_previews(&mut self) -> Task<Message> {
         const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
         let Ok(service) = self.service.clone() else {

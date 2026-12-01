@@ -23,7 +23,12 @@ pub struct ListStyle<'a> {
     pub selecting: bool,
     /// The open folder's path; its Gmail label is not shown on cards.
     pub folder_label: Option<&'a str>,
+    /// Sender logos by domain, when turned on.
+    pub logos: Option<&'a Logos>,
 }
+
+/// Downloaded sender logos, by organisation domain.
+pub type Logos = std::collections::HashMap<String, widget::image::Handle>;
 
 /// Approximate width of one character of body and caption text, used to
 /// cut the subject and preview to a single line.
@@ -46,6 +51,7 @@ pub fn view<'a>(
         width,
         selecting,
         folder_label,
+        logos,
     } = style;
     let spacing = cosmic::theme::spacing();
 
@@ -73,10 +79,15 @@ pub fn view<'a>(
             .filter(|l| Some(*l) != folder_label)
             .take(MAX_LABELS)
             .collect();
+        let face = match check {
+            Some(checked) => picker(m.id, checked, if compact { 24.0 } else { AVATAR }),
+            None if compact => small_avatar(logos, m.from.display(), &m.from.email),
+            None => sender_avatar(logos, m.from.display(), &m.from.email),
+        };
         if compact {
-            compact_row(m, highlighted, account, check, labels)
+            compact_row(m, highlighted, account, face, labels)
         } else {
-            card(m, highlighted, account, width, check, labels)
+            card(m, highlighted, account, width, face, labels)
         }
     });
 
@@ -94,7 +105,7 @@ fn card<'a>(
     selected: bool,
     account: Option<&'a str>,
     width: f32,
-    check: Option<bool>,
+    face: Element<'a, Message>,
     labels: Vec<&str>,
 ) -> Element<'a, Message> {
     // Text room beside the avatar, minus card and list padding.
@@ -170,10 +181,7 @@ fn card<'a>(
     let content = widget::row::with_capacity(2)
         .spacing(spacing.space_s)
         .align_y(Alignment::Start)
-        .push(match check {
-            Some(checked) => picker(m.id, checked, AVATAR),
-            None => avatar(m.from.display(), &m.from.email),
-        })
+        .push(face)
         .push(text);
 
     widget::button::custom(content)
@@ -189,7 +197,7 @@ fn compact_row<'a>(
     m: &'a MessageSummary,
     selected: bool,
     account: Option<&'a str>,
-    check: Option<bool>,
+    face: Element<'a, Message>,
     labels: Vec<&str>,
 ) -> Element<'a, Message> {
     let spacing = cosmic::theme::spacing();
@@ -217,10 +225,7 @@ fn compact_row<'a>(
     let mut row = widget::row::with_capacity(9)
         .spacing(spacing.space_s)
         .align_y(Alignment::Center)
-        .push(match check {
-            Some(checked) => picker(m.id, checked, 24.0),
-            None => small_avatar(m.from.display(), &m.from.email),
-        })
+        .push(face)
         .push(widget::container(sender).width(Length::Fixed(200.0)))
         .push(widget::container(strong(subject)).width(Length::FillPortion(2)));
     if let Some(chip) = code_chip(m) {
@@ -279,8 +284,8 @@ fn code_chip<'a>(m: &MessageSummary) -> Option<Element<'a, Message>> {
     )
 }
 
-fn small_avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
-    widget::container(avatar(name, email))
+fn small_avatar<'a>(logos: Option<&Logos>, name: &str, email: &str) -> Element<'a, Message> {
+    widget::container(sender_avatar(logos, name, email))
         .width(Length::Fixed(AVATAR))
         .height(Length::Fixed(AVATAR))
         .into()
@@ -413,6 +418,37 @@ fn picker<'a>(id: MessageId, checked: bool, size: f32) -> Element<'a, Message> {
 }
 
 /// A coloured circle with the sender's initials.
+/// The sender's logo when one was downloaded, otherwise [`avatar`].
+pub(crate) fn sender_avatar<'a>(
+    logos: Option<&Logos>,
+    name: &str,
+    email: &str,
+) -> Element<'a, Message> {
+    let logo = logos.and_then(|l| crate::logos::domain_for(email).and_then(|d| l.get(&d)));
+    let Some(handle) = logo else {
+        return avatar(name, email);
+    };
+    // On a white disc so dark and transparent icons stay visible.
+    widget::container(
+        widget::image(handle.clone())
+            .width(Length::Fixed(AVATAR * 0.7))
+            .height(Length::Fixed(AVATAR * 0.7)),
+    )
+    .center(Length::Fixed(AVATAR))
+    .class(cosmic::theme::Container::custom(|theme| {
+        cosmic::iced::widget::container::Style {
+            background: Some(Color::WHITE.into()),
+            border: cosmic::iced::Border {
+                radius: (AVATAR / 2.0).into(),
+                width: 1.0,
+                color: theme.cosmic().bg_divider().into(),
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
 pub(crate) fn avatar<'a>(name: &str, email: &str) -> Element<'a, Message> {
     const PALETTE: [[u8; 3]; 8] = [
         [0x3d, 0x7e, 0xd9],

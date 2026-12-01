@@ -26,6 +26,8 @@ pub struct Settings {
     pub list_width: f32,
     /// How HTML emails are coloured.
     pub email_theme: EmailTheme,
+    /// Show senders' website icons instead of initials (downloads them).
+    pub sender_logos: bool,
 }
 
 /// Colouring of HTML emails.
@@ -65,6 +67,7 @@ impl Default for Settings {
             sidebar_width: 270.0,
             list_width: 400.0,
             email_theme: EmailTheme::Original,
+            sender_logos: false,
         }
     }
 }
