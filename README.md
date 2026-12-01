@@ -43,6 +43,17 @@ just check        # fmt + clippy + tests
 sudo just install # install binary, desktop file, metainfo and icon
 ```
 
+### Debian package
+
+```sh
+just deb                                        # target/debian/cosmic-mail_<version>_<arch>.deb
+sudo apt install ./target/debian/cosmic-mail_*.deb
+sudo apt remove cosmic-mail                     # uninstall; mail cache and settings stay in ~/.local/share and ~/.config
+```
+
+Passwords are stored in the desktop keyring (Secret Service), so a keyring
+such as gnome-keyring needs to be running.
+
 ## Layout
 
 | Path | What |

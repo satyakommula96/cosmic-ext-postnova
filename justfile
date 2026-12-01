@@ -34,3 +34,7 @@ install:
 
 uninstall:
     rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}}
+
+# Debian package for Pop!_OS / Ubuntu: target/debian/*.deb
+deb:
+    packaging/deb.sh
