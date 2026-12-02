@@ -329,3 +329,8 @@ secure-expired = Signed by { $signer }, but the key has expired or was revoked.
 secure-no-key = Signed, but the signer's key ({ $key }) is not in your keyring.
 secure-check-failed = The signature could not be checked: { $error }
 sign-or-encrypt = Sign or encrypt
+search-results = Search results
+unread-count = { $count ->
+    [one] 1 unread
+   *[other] { $count } unread
+}

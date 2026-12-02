@@ -119,8 +119,9 @@ fn card<'a>(
         ((room - if account.is_some() { 70.0 } else { 0.0 }) / CAPTION_CHAR_PX) as usize;
     let spacing = cosmic::theme::spacing();
 
+    // Unread mail stands out: sender and subject in the accent colour.
     let sender = if m.unread {
-        widget::text::heading(m.from.display())
+        widget::text::heading(m.from.display()).class(cosmic::theme::Text::Accent)
     } else {
         widget::text::body(m.from.display())
     };
@@ -151,7 +152,7 @@ fn card<'a>(
         truncate(&m.subject, subject_chars)
     };
     let subject = if m.unread {
-        widget::text::heading(subject)
+        widget::text::heading(subject).class(cosmic::theme::Text::Accent)
     } else {
         widget::text::body(subject)
     }
@@ -190,7 +191,7 @@ fn card<'a>(
 
     widget::button::custom(content)
         .on_press(Message::ListClick(m.id))
-        .class(card_class(selected))
+        .class(card_class(selected, m.unread))
         .padding([spacing.space_xs, spacing.space_s])
         .width(Length::Fill)
         .into()
@@ -295,17 +296,18 @@ fn small_avatar<'a>(logos: Option<&Logos>, name: &str, email: &str) -> Element<'
         .into()
 }
 
-/// Card background, with an accent outline when selected.
-fn card_class(selected: bool) -> cosmic::theme::Button {
-    card_style(selected, true)
+/// Card background, with an accent outline when selected and a faint
+/// accent wash when unread.
+fn card_class(selected: bool, unread: bool) -> cosmic::theme::Button {
+    card_style(selected, true, unread)
 }
 
 /// Compact rows stay flat; cards get a surface, border and accent outline.
 fn row_class(selected: bool) -> cosmic::theme::Button {
-    card_style(selected, false)
+    card_style(selected, false, false)
 }
 
-fn card_style(selected: bool, card: bool) -> cosmic::theme::Button {
+fn card_style(selected: bool, card: bool, unread: bool) -> cosmic::theme::Button {
     let style = move |hovered: bool, theme: &cosmic::Theme| {
         let cosmic = theme.cosmic();
         let component = &cosmic.background(theme.transparent).component;
@@ -336,9 +338,22 @@ fn card_style(selected: bool, card: bool) -> cosmic::theme::Button {
                 s.border_color = accent;
             }
             (false, true) => {
-                s.background = Some(surface.into());
+                let wash = if unread { 0.07 } else { 0.0 };
+                let mix = |a: f32, b: f32| a * (1.0 - wash) + b * wash;
+                s.background = Some(
+                    Color::from_rgb(
+                        mix(surface.r, accent.r),
+                        mix(surface.g, accent.g),
+                        mix(surface.b, accent.b),
+                    )
+                    .into(),
+                );
                 s.border_width = 1.0;
-                s.border_color = Color::from(cosmic.background(theme.transparent).divider);
+                s.border_color = if unread {
+                    Color { a: 0.45, ..accent }
+                } else {
+                    Color::from(cosmic.background(theme.transparent).divider)
+                };
             }
             (false, false) => {
                 s.background = hovered.then(|| surface.into());

@@ -718,6 +718,21 @@ impl cosmic::Application for App {
         (app, Task::batch([title, sync, watch, mailto]))
     }
 
+    /// Search, in the middle of the header bar.
+    fn header_center(&self) -> Vec<Element<'_, Message>> {
+        if self.accounts.is_empty() {
+            return Vec::new();
+        }
+        let mut search = widget::text_input::search_input(fl!("search-placeholder"), &self.search)
+            .id(search_id())
+            .on_input(Message::Search)
+            .width(Length::Fixed(420.0));
+        if !self.search.is_empty() {
+            search = search.on_clear(Message::Search(String::new()));
+        }
+        vec![search.into()]
+    }
+
     fn dialog(&self) -> Option<Element<'_, Message>> {
         if let Some(id) = self.confirm_unsubscribe {
             let sender = self
@@ -1223,17 +1238,7 @@ impl cosmic::Application for App {
                 })
                 .on_press(Message::ToggleSidebar),
             )
-            .push({
-                let mut search =
-                    widget::text_input::search_input(fl!("search-placeholder"), &self.search)
-                        .id(search_id())
-                        .on_input(Message::Search)
-                        .width(Length::Fill);
-                if !self.search.is_empty() {
-                    search = search.on_clear(Message::Search(String::new()));
-                }
-                search
-            })
+            .push(self.list_heading())
             .push(
                 widget::button::icon(icon::from_name("view-filter-symbolic"))
                     .tooltip(fl!("filter"))
@@ -1431,11 +1436,7 @@ impl cosmic::Application for App {
             // Full width: the list, or the open message in its place.
             if self.show_sidebar {
                 row = row
-                    .push(
-                        widget::container(sidebar())
-                            .width(Length::Fixed(self.settings.sidebar_width))
-                            .height(Length::Fill),
-                    )
+                    .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
                     .push(splitter(Splitter::Sidebar, self.resizing));
             }
             let main: Element<'_, Message> = if selected.is_some() || self.composer.is_some() {
@@ -1443,34 +1444,21 @@ impl cosmic::Application for App {
             } else {
                 list.into()
             };
-            let row = row.push(
-                widget::container(main)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
+            let row = row
+                .push(pane(main).width(Length::Fill))
+                .padding(PANES_PADDING);
             return widget::toaster::toaster(&self.toasts, row);
         }
         if self.show_sidebar {
             row = row
-                .push(
-                    widget::container(sidebar())
-                        .width(Length::Fixed(self.settings.sidebar_width))
-                        .height(Length::Fill),
-                )
+                .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
                 .push(splitter(Splitter::Sidebar, self.resizing));
         }
         let row = row
-            .push(
-                widget::container(list)
-                    .width(Length::Fixed(self.settings.list_width))
-                    .height(Length::Fill),
-            )
+            .push(pane(list).width(Length::Fixed(self.settings.list_width)))
             .push(splitter(Splitter::List, self.resizing))
-            .push(
-                widget::container(reader)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
+            .push(pane(reader).width(Length::Fill))
+            .padding(PANES_PADDING);
         widget::toaster::toaster(&self.toasts, row)
     }
 
@@ -3819,6 +3807,54 @@ impl App {
         Task::batch([opened.discard(), title])
     }
 
+    /// The list's title: the folder (or search) and its unread count.
+    fn list_heading(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let name = if !self.search.trim().is_empty() {
+            fl!("search-results")
+        } else {
+            match self.active {
+                Mailbox::Combined(role) => sidebar::role_label(role),
+                Mailbox::Folder(id) => self
+                    .folders
+                    .values()
+                    .flatten()
+                    .find(|f| f.id == id)
+                    .map(sidebar::folder_label)
+                    .unwrap_or_default(),
+                Mailbox::Starred => fl!("starred"),
+            }
+        };
+        let unread = self.messages.iter().filter(|m| m.unread).count();
+        let mut row = widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .push(widget::text::title3(name).wrapping(cosmic::iced::widget::text::Wrapping::None));
+        if unread > 0 {
+            row = row.push(
+                widget::container(widget::text::caption_heading(fl!(
+                    "unread-count",
+                    count = unread
+                )))
+                .padding([2, spacing.space_xs])
+                .class(cosmic::theme::Container::custom(|theme| {
+                    let accent: cosmic::iced::Color = theme.cosmic().accent.base.into();
+                    cosmic::iced::widget::container::Style {
+                        background: Some(accent.scale_alpha(0.18).into()),
+                        text_color: Some(accent),
+                        border: cosmic::iced::Border {
+                            radius: 10.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })),
+            );
+        }
+        row.into()
+    }
+
     fn reload_outbox(&mut self) {
         if let Ok(service) = &self.service {
             self.queued = service.outbox().unwrap_or_default();
@@ -4304,6 +4340,30 @@ impl App {
 }
 
 /// A divider that can be dragged to resize the columns on either side.
+/// Space around the floating panes (top: the header bar is above).
+const PANES_PADDING: [u16; 4] = [0, 8, 8, 8];
+
+/// A floating pane: a rounded card on the window background.
+fn pane<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    widget::container(content)
+        .height(Length::Fill)
+        .class(cosmic::theme::Container::custom(|theme: &cosmic::Theme| {
+            let cosmic = theme.cosmic();
+            let primary = cosmic.primary(theme.transparent);
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Color::from(primary.base).into()),
+                text_color: Some(primary.on.into()),
+                border: cosmic::iced::Border {
+                    radius: cosmic.corner_radii.radius_m.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+}
+
 fn splitter<'a>(which: Splitter, active: Option<Splitter>) -> Element<'a, Message> {
     let dragging = active == Some(which);
     let line = widget::container(
@@ -4314,10 +4374,12 @@ fn splitter<'a>(which: Splitter, active: Option<Splitter>) -> Element<'a, Messag
     .class(cosmic::theme::Container::custom(
         move |theme: &cosmic::Theme| {
             let cosmic = theme.cosmic();
+            // The gap between the panes is the handle; the line shows
+            // while dragging.
             let color: cosmic::iced::Color = if dragging {
                 cosmic.accent.base.into()
             } else {
-                cosmic.background(theme.transparent).divider.into()
+                cosmic::iced::Color::TRANSPARENT
             };
             cosmic::iced::widget::container::Style {
                 background: Some(color.into()),
