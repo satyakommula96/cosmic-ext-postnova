@@ -1,4 +1,11 @@
-# COSMIC Mail
+<div align="center">
+  <img src="resources/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg" width="128" height="128" alt="COSMIC Mail icon: an envelope in orbit" />
+  <h1>COSMIC Mail</h1>
+  <p><strong>Private, fast email for the COSMIC desktop.</strong></p>
+  <p>
+    Push mail · no JavaScript in your inbox · PGP / S/MIME · calendar invites · send later
+  </p>
+</div>
 
 A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop, built with
 [libcosmic](https://github.com/pop-os/libcosmic) (iced) and Rust.
