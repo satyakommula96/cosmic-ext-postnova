@@ -833,6 +833,8 @@ impl MailService {
             match self.watch_once(id).await {
                 Ok(()) => tracing::debug!(account = id, "watch connection ended"),
                 Err(Error::NotFound("account")) => return,
+                // Waited for the folder list: try again at once.
+                Err(Error::NotFound("inbox")) => continue,
                 Err(e) => tracing::warn!(
                     account = id,
                     retry_s = backoff.as_secs(),
@@ -848,6 +850,8 @@ impl MailService {
     }
 
     async fn watch_once(&self, id: AccountId) -> Result<()> {
+        // Listened to first, so a folder list made in between is not missed.
+        let mut events = self.subscribe();
         let account = self.db.lock().unwrap().account(id)?;
         let Some(inbox) = self
             .db
@@ -855,9 +859,19 @@ impl MailService {
             .unwrap()
             .folder_by_role(id, FolderRole::Inbox)?
         else {
-            // Folders not listed yet; the first full sync creates them.
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            return Ok(());
+            // Folders not listed yet (a new account): start as soon as the
+            // first sync lists them, rather than after a fixed wait.
+            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match events.recv().await {
+                        Ok(Event::MailboxChanged(a)) if a == id => return,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            return Err(Error::NotFound("inbox"));
         };
         // A dedicated connection: an IDLE session cannot do other work.
         let credential = self.credential(&account).await?;
@@ -1003,7 +1017,10 @@ impl MailService {
         folder: &Folder,
         recent_flags: bool,
     ) -> Result<()> {
-        let first_sync = self.db.lock().unwrap().max_uid(folder.id)?.is_none();
+        // Never synced (no UIDVALIDITY recorded yet): its mail is the initial
+        // download, not new mail. An empty folder that was synced before
+        // still announces its first arrival.
+        let first_sync = self.db.lock().unwrap().uid_validity(folder.id)?.is_none();
         let new = imap::sync_folder(session, &self.db, folder, recent_flags).await?;
         if new > 0 {
             self.emit(Event::MailboxChanged(account));

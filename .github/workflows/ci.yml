@@ -32,6 +32,32 @@ jobs:
           sudo apt-get install -y appstream
           appstreamcli validate --no-net target/xdgen/app.metainfo.xml
 
+  integration:
+    name: Integration tests (GreenMail)
+    runs-on: ubuntu-24.04
+    services:
+      greenmail:
+        image: greenmail/standalone:2.1.2
+        ports:
+          - 3025:3025
+          - 3143:3143
+        env:
+          GREENMAIL_OPTS: -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=me:secret@localhost
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: integration
+      - name: Wait for GreenMail
+        run: |
+          for i in $(seq 30); do nc -z localhost 3143 && nc -z localhost 3025 && exit 0; sleep 1; done
+          echo "GreenMail did not start"; exit 1
+      - name: IMAP, SMTP, drafts and IDLE against a real server
+        run: cargo test -p mail-core --test greenmail --locked -- --ignored
+
   coverage:
     name: Test coverage
     runs-on: ubuntu-24.04
