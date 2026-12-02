@@ -745,8 +745,12 @@ impl cosmic::Application for App {
     fn header_start(&self) -> Vec<Element<'_, Message>> {
         use cosmic::widget::menu;
         let key_binds = HashMap::new();
+        // A hamburger button, like other COSMIC apps' main menus.
+        let root = widget::button::custom(icon::from_name("open-menu-symbolic").size(16))
+            .padding([4, 8])
+            .class(cosmic::theme::Button::MenuRoot);
         let bar = menu::bar(vec![menu::Tree::with_children(
-            menu::root(fl!("menu")).apply(Element::from),
+            Element::from(root),
             menu::items(
                 &key_binds,
                 vec![
@@ -760,7 +764,9 @@ impl cosmic::Application for App {
                     menu::Item::Button(fl!("quit"), None, MenuAction::Quit),
                 ],
             ),
-        )]);
+        )])
+        // Wide enough for every entry ("Check for new mail") untruncated.
+        .item_width(menu::ItemWidth::Uniform(240));
         vec![bar.into()]
     }
 
