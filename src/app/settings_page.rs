@@ -242,7 +242,11 @@ impl App {
                 cosmic::iced::widget::text_editor(&self.signature_editor)
                     .on_action(Message::SignatureEdit)
                     .placeholder(fl!("signature-placeholder"))
-                    .height(Length::Fixed(110.0)),
+                    .padding(cosmic::theme::spacing().space_xs)
+                    .height(Length::Fixed(110.0))
+                    .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
+                        field_style,
+                    ))),
             )
             .add(widget::settings::item_row(vec![
                 widget::space::horizontal().into(),
@@ -255,5 +259,33 @@ impl App {
             .push(accounts)
             .push(signature)
             .into()
+    }
+}
+
+/// A text box in COSMIC's style: rounded, a thin border that takes the
+/// accent colour while typing.
+fn field_style(
+    theme: &cosmic::Theme,
+    status: cosmic::iced::widget::text_editor::Status,
+) -> cosmic::iced::widget::text_editor::Style {
+    use cosmic::iced::widget::text_editor::Status;
+    let cosmic = theme.cosmic();
+    let container = cosmic.background(theme.transparent);
+    let on: cosmic::iced::Color = container.component.on.into();
+    let border = match status {
+        Status::Focused { .. } => cosmic::iced::Color::from(cosmic.accent.base),
+        Status::Hovered => cosmic::iced::Color { a: 0.6, ..on },
+        _ => cosmic::iced::Color::from(container.divider),
+    };
+    cosmic::iced::widget::text_editor::Style {
+        background: cosmic::iced::Color::from(container.base).into(),
+        border: cosmic::iced::Border {
+            radius: cosmic.corner_radii.radius_s.into(),
+            width: 1.0,
+            color: border,
+        },
+        placeholder: cosmic::iced::Color { a: 0.55, ..on },
+        value: on,
+        selection: cosmic.accent.base.into(),
     }
 }
