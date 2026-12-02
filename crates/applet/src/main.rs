@@ -2,7 +2,8 @@
 
 //! COSMIC panel applet: COSMIC Mail's icon with the inboxes' unread count.
 //! Clicking it shows the newest unread messages (click one to read it) and
-//! New message, Check for new mail and Open COSMIC Mail.
+//! New message, Check for new mail, Open COSMIC Mail and Quit COSMIC Mail
+//! (which stops its background checks too).
 //!
 //! The mail comes from COSMIC Mail's database (read-only), read at start,
 //! every half minute and when the popup opens; the count also follows the
@@ -300,6 +301,12 @@ impl Applet {
                 "mail-folder-inbox-symbolic",
                 "Open COSMIC Mail",
                 launch(&[]),
+            ))
+            .push(widget::divider::horizontal::light())
+            .push(menu_item(
+                "application-exit-symbolic",
+                "Quit COSMIC Mail",
+                launch(&["--quit"]),
             ))
             .into()
     }

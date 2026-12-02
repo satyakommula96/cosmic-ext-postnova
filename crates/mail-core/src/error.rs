@@ -24,6 +24,8 @@ pub enum Error {
     Timeout,
 }
 
+pub type Result<T> = std::result::Result<T, Error>;
+
 impl Error {
     /// Safe to send again by itself: the message certainly did not reach
     /// the server. Either the server could not be reached at all (no
@@ -111,5 +113,3 @@ mod tests {
         assert!(!Error::Auth("bad password".into()).is_retryable());
     }
 }
-
-pub type Result<T> = std::result::Result<T, Error>;

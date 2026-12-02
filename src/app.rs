@@ -200,6 +200,8 @@ pub struct Flags {
     pub open: Option<MessageId>,
     /// `--refresh`: check for new mail, without showing the window.
     pub refresh: bool,
+    /// `--quit`: stop a running instance (from the panel applet).
+    pub quit: bool,
     /// `open` as typed, handed to a running instance.
     open_arg: Option<String>,
 }
@@ -215,6 +217,7 @@ impl Flags {
                 crate::background::FLAG => flags.hidden = true,
                 "--compose" => flags.compose = true,
                 "--refresh" => flags.refresh = true,
+                "--quit" => flags.quit = true,
                 "--open" => {
                     flags.open_arg = args.next();
                     flags.open = flags.open_arg.as_deref().and_then(|id| id.parse().ok());
@@ -233,7 +236,7 @@ impl Flags {
 
     /// Starts without a window: login start, or just a mail check.
     pub fn without_window(&self) -> bool {
-        (self.hidden || self.refresh)
+        (self.hidden || self.refresh || self.quit)
             && self.mailto.is_none()
             && !self.compose
             && self.open.is_none()
@@ -250,13 +253,17 @@ const COMPOSE_ACTION: &str = "compose";
 const OPEN_ACTION: &str = "open";
 /// Action to check for new mail.
 const REFRESH_ACTION: &str = "refresh";
+/// Action to quit, background checks included.
+const QUIT_ACTION: &str = "quit";
 
 impl cosmic::app::CosmicFlags for Flags {
     type SubCommand = &'static str;
     type Args = Vec<String>;
 
     fn action(&self) -> Option<&Self::SubCommand> {
-        if self.mailto.is_some() || self.compose {
+        if self.quit {
+            Some(&QUIT_ACTION)
+        } else if self.mailto.is_some() || self.compose {
             Some(&COMPOSE_ACTION)
         } else if self.open.is_some() {
             Some(&OPEN_ACTION)
@@ -715,6 +722,10 @@ impl cosmic::Application for App {
             _ if flags.compose => app.compose_new(),
             _ => Task::none(),
         };
+        // `--quit` with nothing running: nothing to stop.
+        if flags.quit {
+            return (app, cosmic::iced::exit());
+        }
         (app, Task::batch([title, sync, watch, mailto]))
     }
 
@@ -974,6 +985,7 @@ impl cosmic::Application for App {
                 }
             }
             Details::ActivateAction { action, .. } if action == REFRESH_ACTION => self.sync_all(),
+            Details::ActivateAction { action, .. } if action == QUIT_ACTION => self.quit(),
             Details::Open { url } => {
                 match url
                     .iter()
@@ -4467,6 +4479,9 @@ mod tests {
         let mailto = parse(&["MAILTO:a@b.org"]);
         assert_eq!(mailto.args(), ["MAILTO:a@b.org"]);
         assert!(parse(&["--background"]).without_window());
+        let quit = parse(&["--quit"]);
+        assert!(quit.without_window());
+        assert_eq!(quit.action(), Some(&"quit"));
         assert_eq!(parse(&[]).action(), None);
     }
 
