@@ -295,6 +295,10 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// A retry while offline is due (its generation).
+    RetrySync(u64),
+    /// Retry now, from the offline bar.
+    RetryNow,
     /// Typing in the chat view's reply bar.
     QuickReplyEdit(String),
     /// Send what is in the reply bar to everyone in the conversation.
@@ -571,6 +575,12 @@ pub struct App {
     composer_popped: bool,
     /// What is typed in the chat view's reply bar.
     quick_reply: String,
+    /// Accounts whose server could not be reached (no network).
+    offline: HashSet<AccountId>,
+    /// While offline: the wait before the next retry, which grows.
+    retry_after: Option<Duration>,
+    /// Ignores scheduled retries made stale by a newer one.
+    retry_gen: u64,
     /// Older mail being downloaded: folder, cached, total.
     backfill: Option<(String, u32, u32)>,
     /// Messages shown dark (`true`) or light against the email colours
@@ -717,6 +727,9 @@ impl cosmic::Application for App {
             dark_override: HashMap::new(),
             backfill: None,
             quick_reply: String::new(),
+            offline: HashSet::new(),
+            retry_after: None,
+            retry_gen: 0,
             composer_window: None,
             composer_docked: false,
             composer_popped: false,
@@ -961,6 +974,10 @@ impl cosmic::Application for App {
         }
         subs.push(Subscription::run(|| {
             futures::StreamExt::map(crate::resume::wakeups(), |()| Message::Resumed)
+        }));
+        // The network coming back: sync, reconnect push, send the outbox.
+        subs.push(Subscription::run(|| {
+            futures::StreamExt::map(crate::resume::network_up(), |()| Message::Resumed)
         }));
         if let Ok(service) = &self.service {
             subs.push(Subscription::run_with(Events(service.clone()), |events| {
@@ -1213,6 +1230,9 @@ impl cosmic::Application for App {
                     .push(chip(fl!("starred"), ListFilter::Starred)),
             );
         }
+        if !self.offline.is_empty() {
+            list = list.push(self.offline_bar());
+        }
         if let Some(notice) = &self.notice {
             list = list.push(
                 widget::container(
@@ -1429,6 +1449,16 @@ impl App {
                     }
                     Event::SyncFinished(id) => {
                         self.syncing.remove(&id);
+                        // Back online: the offline bar goes, retries stop.
+                        if self.offline.remove(&id) && self.offline.is_empty() {
+                            self.retry_after = None;
+                            self.retry_gen += 1;
+                        }
+                    }
+                    Event::SyncOffline(id) => {
+                        self.syncing.remove(&id);
+                        self.offline.insert(id);
+                        return self.retry_later();
                     }
                     Event::SyncFailed(id, error) => {
                         self.syncing.remove(&id);
@@ -2252,6 +2282,22 @@ impl App {
             }
             Message::Quit => return self.quit(),
             Message::QuickReplyEdit(text) => self.quick_reply = text,
+            Message::RetrySync(generation) => {
+                if generation == self.retry_gen && !self.offline.is_empty() {
+                    return self.sync_all();
+                }
+            }
+            Message::RetryNow => {
+                self.retry_gen += 1;
+                let rewatch = match self.service.clone() {
+                    Ok(service) => cosmic::task::future(async move {
+                        service.rewatch_all();
+                        Message::Done(Ok(()))
+                    }),
+                    Err(_) => Task::none(),
+                };
+                return Task::batch([rewatch, self.sync_all()]);
+            }
             Message::QuickReplySend => {
                 let text = self.quick_reply.trim().to_owned();
                 let Some(latest) = self.conversation.last().map(|m| m.id) else {

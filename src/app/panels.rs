@@ -191,4 +191,39 @@ impl App {
             .padding(spacing.space_l)
             .into()
     }
+
+    /// Shown while the mail server cannot be reached: calm, with what
+    /// happens next and Retry now.
+    pub(super) fn offline_bar(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let mut text = widget::column::with_capacity(2)
+            .spacing(spacing.space_xxxs)
+            .width(Length::Fill)
+            .push(widget::text::body(fl!("offline-title")))
+            .push(widget::text::caption(fl!("offline-retrying")));
+        if !self.queued.is_empty() {
+            text = text.push(widget::text::caption(fl!(
+                "offline-outbox",
+                count = self.queued.len()
+            )));
+        }
+        widget::container(
+            widget::container(
+                widget::row::with_capacity(3)
+                    .spacing(spacing.space_s)
+                    .align_y(Alignment::Center)
+                    .push(icon::from_name("network-offline-symbolic").size(20))
+                    .push(text)
+                    .push(
+                        widget::button::standard(fl!("retry-now"))
+                            .on_press_maybe(self.syncing.is_empty().then_some(Message::RetryNow)),
+                    ),
+            )
+            .padding(spacing.space_s)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::Secondary),
+        )
+        .padding([spacing.space_xxs, spacing.space_s])
+        .into()
+    }
 }

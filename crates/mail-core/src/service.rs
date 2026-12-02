@@ -457,6 +457,11 @@ impl MailService {
                 self.emit(Event::SyncFinished(id));
                 Ok(())
             }
+            Err(e) if e.is_network() => {
+                tracing::info!(account = id, "sync: server not reachable: {e}");
+                self.emit(Event::SyncOffline(id));
+                Err(e)
+            }
             Err(e) => {
                 tracing::warn!(account = id, "sync failed: {e}");
                 self.emit(Event::SyncFailed(id, e.to_string()));

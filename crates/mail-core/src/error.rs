@@ -41,6 +41,18 @@ impl Error {
         }
     }
 
+    /// The network is the problem (no connection, unknown host, a dropped
+    /// or timed-out connection), not the account or the server's answer:
+    /// shown as being offline, and tried again soon.
+    pub fn is_network(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Timeout => true,
+            Self::Imap(async_imap::error::Error::Io(_)) => true,
+            Self::Smtp(e) => never_connected(e) || e.is_timeout(),
+            _ => false,
+        }
+    }
+
     /// The message may have gone out although sending reported a failure
     /// (the connection broke or timed out after it was handed over).
     pub fn may_have_been_sent(&self) -> bool {
@@ -111,5 +123,8 @@ mod tests {
         }
         assert!(!Error::Timeout.is_retryable());
         assert!(!Error::Auth("bad password".into()).is_retryable());
+        assert!(Error::Io(Io::other("failed to lookup address information")).is_network());
+        assert!(Error::Timeout.is_network());
+        assert!(!Error::Auth("bad password".into()).is_network());
     }
 }

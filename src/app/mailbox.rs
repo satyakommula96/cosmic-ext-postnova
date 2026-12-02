@@ -408,4 +408,22 @@ impl App {
             }
         }
     }
+
+    /// Schedules another sync while offline: after 15 s, then 30 s, 1, 2,
+    /// and every 5 minutes.
+    pub(super) fn retry_later(&mut self) -> Task<Message> {
+        const FIRST: Duration = Duration::from_secs(15);
+        const LONGEST: Duration = Duration::from_secs(300);
+        let wait = match self.retry_after {
+            Some(previous) => (previous * 2).min(LONGEST),
+            None => FIRST,
+        };
+        self.retry_after = Some(wait);
+        self.retry_gen += 1;
+        let generation = self.retry_gen;
+        cosmic::task::future(async move {
+            tokio::time::sleep(wait).await;
+            Message::RetrySync(generation)
+        })
+    }
 }

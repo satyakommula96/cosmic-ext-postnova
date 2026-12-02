@@ -365,3 +365,10 @@ settings-privacy = Mail & privacy
 privacy = Privacy
 notify-folders-count = { $on } of { $all } folders notify
 reply-placeholder = Reply to everyone…
+offline-title = You're offline
+offline-retrying = Can't reach the mail server. Trying again automatically.
+offline-outbox = { $count ->
+    [one] 1 message in the Outbox will be sent when you're back online.
+   *[other] { $count } messages in the Outbox will be sent when you're back online.
+}
+retry-now = Retry now

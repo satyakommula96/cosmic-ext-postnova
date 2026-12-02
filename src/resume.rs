@@ -48,3 +48,42 @@ async fn subscribe() -> zbus::Result<futures::stream::BoxStream<'static, ()>> {
         })
         .boxed())
 }
+
+/// One item each time NetworkManager reports a full connection again
+/// (state 70, connected with internet). Ends quietly without NetworkManager.
+pub fn network_up() -> impl Stream<Item = ()> {
+    futures::stream::once(async {
+        match network_events().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::info!("not watching the network: {e}");
+                futures::stream::empty().boxed()
+            }
+        }
+    })
+    .flatten()
+}
+
+async fn network_events() -> zbus::Result<futures::stream::BoxStream<'static, ()>> {
+    const CONNECTED_GLOBAL: u32 = 70;
+    let connection = zbus::Connection::system().await?;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.NetworkManager")
+        .interface("org.freedesktop.NetworkManager")
+        .member("StateChanged")
+        .build()?;
+    let messages = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
+    tracing::debug!("watching the network");
+    Ok(messages
+        .filter_map(|message| async move {
+            let state: u32 = message.ok()?.body().deserialize().ok()?;
+            (state == CONNECTED_GLOBAL).then_some(())
+        })
+        .then(|()| async {
+            tracing::info!("network is back; syncing");
+            // A moment for DNS and routes to settle.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        })
+        .boxed())
+}
