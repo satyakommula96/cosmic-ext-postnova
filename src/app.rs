@@ -296,7 +296,7 @@ pub enum Message {
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
     /// A settings tab was picked.
-    SettingsTab(cosmic::widget::segmented_button::Entity),
+    SettingsTab(settings_page::SettingsTab),
     /// Show or hide the list of folders that can notify.
     ToggleNotifyFolders,
     SetFullHistory(bool),
@@ -570,8 +570,9 @@ pub struct App {
     /// Messages shown dark (`true`) or light against the email colours
     /// setting.
     dark_override: HashMap<MessageId, bool>,
-    /// Settings tabs (General, Notifications, Mail & privacy, Accounts).
-    settings_tabs: cosmic::widget::segmented_button::SingleSelectModel,
+    /// The settings tab shown (General, Notifications, Mail & privacy,
+    /// Accounts).
+    settings_tab: settings_page::SettingsTab,
     /// The folders that can notify are listed.
     notify_folders_open: bool,
     /// The About page (libcosmic's about widget) and whether it is shown.
@@ -705,7 +706,7 @@ impl cosmic::Application for App {
                     (fl!("about-releases"), format!("{REPOSITORY}/releases")),
                 ]),
             about_open: false,
-            settings_tabs: settings_page::tabs(),
+            settings_tab: settings_page::SettingsTab::default(),
             notify_folders_open: false,
             dark_override: HashMap::new(),
             backfill: None,
@@ -2259,7 +2260,7 @@ impl App {
                     self.dark_override.insert(id, !dark);
                 }
             }
-            Message::SettingsTab(entity) => self.settings_tabs.activate(entity),
+            Message::SettingsTab(tab) => self.settings_tab = tab,
             Message::ToggleNotifyFolders => self.notify_folders_open = !self.notify_folders_open,
             Message::OpenAbout => {
                 self.form = None;

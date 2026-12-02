@@ -3,42 +3,39 @@
 //! The settings drawer, in tabs: General, Notifications, Mail & privacy and
 //! Accounts, so each fits without a long scroll.
 
-use cosmic::widget::segmented_button::{self, SingleSelectModel};
-
 use super::*;
 
 /// The settings drawer's tabs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
+    #[default]
     General,
     Notifications,
     Privacy,
     Accounts,
 }
 
-pub(super) fn tabs() -> SingleSelectModel {
-    segmented_button::ModelBuilder::default()
-        .insert(|b| {
-            b.text(fl!("settings-general"))
-                .data(SettingsTab::General)
-                .activate()
-        })
-        .insert(|b| {
-            b.text(fl!("notifications"))
-                .data(SettingsTab::Notifications)
-        })
-        .insert(|b| b.text(fl!("settings-privacy")).data(SettingsTab::Privacy))
-        .insert(|b| b.text(fl!("accounts")).data(SettingsTab::Accounts))
-        .build()
+impl SettingsTab {
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::Notifications,
+        Self::Privacy,
+        Self::Accounts,
+    ];
+
+    fn label(self) -> String {
+        match self {
+            Self::General => fl!("settings-general"),
+            Self::Notifications => fl!("notifications"),
+            Self::Privacy => fl!("settings-privacy"),
+            Self::Accounts => fl!("accounts"),
+        }
+    }
 }
 
 impl App {
     pub(super) fn settings_view(&self) -> Element<'_, Message> {
-        let tab = self
-            .settings_tabs
-            .active_data::<SettingsTab>()
-            .copied()
-            .unwrap_or(SettingsTab::General);
+        let tab = self.settings_tab;
         let page: Element<'_, Message> = match tab {
             SettingsTab::General => self.general_settings(),
             SettingsTab::Notifications => self.notification_settings(),
@@ -48,8 +45,24 @@ impl App {
         widget::column::with_capacity(2)
             .spacing(cosmic::theme::spacing().space_m)
             .push(
-                widget::segmented_control::horizontal(&self.settings_tabs)
-                    .on_activate(Message::SettingsTab),
+                // Buttons sized to their labels (a segmented control squeezes
+                // them to equal widths and cuts long names), wrapping when
+                // the drawer is narrow.
+                widget::flex_row(
+                    SettingsTab::ALL
+                        .into_iter()
+                        .map(|t| {
+                            let button = if t == tab {
+                                widget::button::suggested(t.label())
+                            } else {
+                                widget::button::text(t.label())
+                            };
+                            button.on_press(Message::SettingsTab(t)).into()
+                        })
+                        .collect(),
+                )
+                .row_spacing(cosmic::theme::spacing().space_xxs)
+                .column_spacing(cosmic::theme::spacing().space_xxs),
             )
             .push(page)
             .into()
