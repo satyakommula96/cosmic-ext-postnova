@@ -1246,20 +1246,24 @@ impl cosmic::Application for App {
                     .on_press(Message::ToggleFilters),
             )
             .push(
-                widget::button::icon(icon::from_name("checkbox-checked-symbolic"))
-                    .tooltip(fl!("select-messages"))
-                    .selected(self.selecting)
-                    .on_press(Message::ToggleSelecting),
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../res/icons/toolbar/select-messages-symbolic.svg"
+                )))
+                .tooltip(fl!("select-messages"))
+                .selected(self.selecting)
+                .on_press(Message::ToggleSelecting),
             )
             .push(
-                widget::button::icon(icon::from_name("mail-mark-read-symbolic"))
-                    .tooltip(fl!("mark-all-read"))
-                    .on_press_maybe(
-                        self.messages
-                            .iter()
-                            .any(|m| m.unread)
-                            .then_some(Message::MarkAllRead),
-                    ),
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../res/icons/toolbar/mark-all-read-symbolic.svg"
+                )))
+                .tooltip(fl!("mark-all-read"))
+                .on_press_maybe(
+                    self.messages
+                        .iter()
+                        .any(|m| m.unread)
+                        .then_some(Message::MarkAllRead),
+                ),
             )
             .push(
                 widget::button::icon(icon::from_name("view-refresh-symbolic"))
@@ -3833,10 +3837,10 @@ impl App {
             .push(widget::text::title3(name).wrapping(cosmic::iced::widget::text::Wrapping::None));
         if unread > 0 {
             row = row.push(
-                widget::container(widget::text::caption_heading(fl!(
-                    "unread-count",
-                    count = unread
-                )))
+                widget::container(
+                    widget::text::caption_heading(fl!("unread-count", count = unread))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
                 .padding([2, spacing.space_xs])
                 .class(cosmic::theme::Container::custom(|theme| {
                     let accent: cosmic::iced::Color = theme.cosmic().accent.base.into();
@@ -4342,6 +4346,14 @@ impl App {
 /// A divider that can be dragged to resize the columns on either side.
 /// Space around the floating panes (top: the header bar is above).
 const PANES_PADDING: [u16; 4] = [0, 8, 8, 8];
+
+/// An icon shipped in the binary, drawn in the text colour: COSMIC's theme
+/// has no clear icons for some actions (its mail-status icons are circles).
+fn bundled_icon(svg: &'static [u8]) -> widget::icon::Handle {
+    let mut handle = widget::icon::from_svg_bytes(svg);
+    handle.symbolic = true;
+    handle
+}
 
 /// A floating pane: a rounded card on the window background.
 fn pane<'a>(
