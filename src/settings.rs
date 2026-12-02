@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! User preferences, kept in `~/.config/cosmic-mail/settings.json`.
+//! User preferences, kept with cosmic-config like other COSMIC apps
+//! (`~/.config/cosmic/io.github.satyakommula96.CosmicMail/v1/`, one file
+//! per setting). Settings from earlier versions
+//! (`~/.config/cosmic-mail/settings.json`) are taken over once.
 
 use std::path::PathBuf;
 
+use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, CosmicConfigEntry)]
+#[version = 1]
 #[serde(default)]
 pub struct Settings {
     /// Show a desktop notification for new mail.
@@ -99,7 +104,8 @@ impl Settings {
             || (!domain.is_empty() && self.trusted_image_domains.contains(&domain))
     }
 
-    fn path() -> Option<PathBuf> {
+    /// Where earlier versions kept settings.
+    fn legacy_path() -> Option<PathBuf> {
         Some(
             dirs::config_dir()?
                 .join("cosmic-mail")
@@ -107,31 +113,54 @@ impl Settings {
         )
     }
 
+    fn config() -> Option<cosmic_config::Config> {
+        cosmic_config::Config::new(crate::app::APP_ID, Self::VERSION)
+            .map_err(|e| tracing::warn!("settings are not available: {e}"))
+            .ok()
+    }
+
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
+        let Some(config) = Self::config() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("settings file is invalid, using defaults: {e}");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+        // Nothing stored yet (cosmic-config makes the folder, empty): take
+        // over an earlier version's file.
+        let stored = dirs::config_dir()
+            .map(|d| {
+                d.join("cosmic")
+                    .join(crate::app::APP_ID)
+                    .join(format!("v{}", Self::VERSION))
+            })
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .is_some_and(|mut entries| entries.next().is_some());
+        if !stored && let Some(legacy) = Self::load_legacy() {
+            tracing::info!("settings taken over from settings.json");
+            legacy.save();
+            return legacy;
+        }
+        match Self::get_entry(&config) {
+            Ok(settings) => settings,
+            // Settings never changed are "not found" and keep their defaults.
+            Err((errors, settings)) => {
+                for e in errors.iter().filter(|e| e.is_err()) {
+                    tracing::warn!("a setting could not be read: {e}");
+                }
+                settings
+            }
         }
     }
 
+    fn load_legacy() -> Option<Self> {
+        let text = std::fs::read_to_string(Self::legacy_path()?).ok()?;
+        serde_json::from_str(&text)
+            .map_err(|e| tracing::warn!("old settings file is invalid: {e}"))
+            .ok()
+    }
+
     pub fn save(&self) {
-        let Some(path) = Self::path() else { return };
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                std::fs::write(
-                    &path,
-                    serde_json::to_string_pretty(self).expect("settings serialize"),
-                )
-            });
-        if let Err(e) = result {
+        if let Some(config) = Self::config()
+            && let Err(e) = self.write_entry(&config)
+        {
             tracing::warn!("could not save settings: {e}");
         }
     }

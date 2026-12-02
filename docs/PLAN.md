@@ -8,7 +8,7 @@ Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
 | --- | --- |
 | UI | libcosmic (iced); a separate libcosmic panel applet for the unread count |
 | Protocols | `async-imap` (with IDLE), `lettre` (SMTP and message building), `mail-parser` |
-| Storage | `rusqlite` + FTS5; settings as JSON in `~/.config/cosmic-mail` |
+| Storage | `rusqlite` + FTS5; settings with `cosmic-config` |
 | Auth | OAuth 2.0 with a loopback redirect (Google, Microsoft, custom); Secret Service via `keyring` |
 | HTML mail | Blitz (`blitz-dom`, `blitz-html`, `blitz-paint`) → `vello_cpu` raster → iced images, painted in strips, first screen first; no WebView, no scripts, remote content blocked until allowed |
 | Composer | Markdown in a text editor, sent as plain text plus HTML (`pulldown-cmark`) |
