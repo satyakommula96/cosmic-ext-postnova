@@ -1296,10 +1296,12 @@ impl cosmic::Application for App {
             )
             .push(self.list_heading())
             .push(
-                widget::button::icon(icon::from_name("view-filter-symbolic"))
-                    .tooltip(fl!("filter"))
-                    .selected(self.show_filters || self.list_filter != ListFilter::All)
-                    .on_press(Message::ToggleFilters),
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../resources/icons/toolbar/filter-symbolic.svg"
+                )))
+                .tooltip(fl!("filter"))
+                .selected(self.show_filters || self.list_filter != ListFilter::All)
+                .on_press(Message::ToggleFilters),
             )
             .push(
                 widget::button::icon(bundled_icon(include_bytes!(
