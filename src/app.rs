@@ -230,6 +230,36 @@ struct Ahead {
     trusted: bool,
 }
 
+/// Where the source and issues live.
+const REPOSITORY: &str = "https://github.com/satyakommula96/cosmic-mail";
+
+/// The header menu's entries (libcosmic's menu bar, as in the COSMIC app
+/// template).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    NewMessage,
+    Refresh,
+    Settings,
+    Shortcuts,
+    About,
+    Quit,
+}
+
+impl cosmic::widget::menu::action::MenuAction for MenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        match self {
+            Self::NewMessage => Message::Compose(ComposeKind::New),
+            Self::Refresh => Message::Refresh,
+            Self::Settings => Message::OpenSettings,
+            Self::Shortcuts => Message::Shortcut(Shortcut::Help),
+            Self::About => Message::OpenAbout,
+            Self::Quit => Message::Quit,
+        }
+    }
+}
+
 /// A signed or encrypted message being checked, or the result.
 #[derive(Debug, Clone)]
 pub enum Secure {
@@ -256,6 +286,8 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// Show the About page.
+    OpenAbout,
     /// A popup (right-click menu) asks libcosmic to show or hide itself.
     Surface(cosmic::surface::Action<Message>),
     /// Copy an email address to the clipboard.
@@ -517,6 +549,9 @@ pub struct App {
     composer_docked: bool,
     /// The open message was moved to its own window by hand.
     composer_popped: bool,
+    /// The About page (libcosmic's about widget) and whether it is shown.
+    about: cosmic::widget::about::About,
+    about_open: bool,
     /// Messages waiting in the outbox (scheduled, or kept while offline).
     queued: Vec<mail_core::db::Queued>,
     outbox_open: bool,
@@ -630,6 +665,21 @@ impl cosmic::Application for App {
             invite_answers: HashMap::new(),
             secure: HashMap::new(),
             queued: Vec::new(),
+            about: cosmic::widget::about::About::default()
+                .name(fl!("app-title"))
+                .icon(widget::icon::from_svg_bytes(include_bytes!(
+                    "../res/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg"
+                )))
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments(fl!("about-comments"))
+                .license(env!("CARGO_PKG_LICENSE"))
+                .license_url("https://www.gnu.org/licenses/gpl-3.0.html")
+                .links([
+                    (fl!("about-repository"), REPOSITORY.to_owned()),
+                    (fl!("about-report-issue"), format!("{REPOSITORY}/issues")),
+                    (fl!("about-releases"), format!("{REPOSITORY}/releases")),
+                ]),
+            about_open: false,
             composer_window: None,
             composer_docked: false,
             composer_popped: false,
@@ -668,6 +718,30 @@ impl cosmic::Application for App {
             return (app, cosmic::iced::exit());
         }
         (app, Task::batch([title, sync, watch, mailto]))
+    }
+
+    /// The header menu: new message, refresh, settings, shortcuts, about,
+    /// quit.
+    fn header_start(&self) -> Vec<Element<'_, Message>> {
+        use cosmic::widget::menu;
+        let key_binds = HashMap::new();
+        let bar = menu::bar(vec![menu::Tree::with_children(
+            menu::root(fl!("menu")).apply(Element::from),
+            menu::items(
+                &key_binds,
+                vec![
+                    menu::Item::Button(fl!("new-message"), None, MenuAction::NewMessage),
+                    menu::Item::Button(fl!("refresh"), None, MenuAction::Refresh),
+                    menu::Item::Divider,
+                    menu::Item::Button(fl!("settings"), None, MenuAction::Settings),
+                    menu::Item::Button(fl!("keyboard-shortcuts"), None, MenuAction::Shortcuts),
+                    menu::Item::Button(fl!("about"), None, MenuAction::About),
+                    menu::Item::Divider,
+                    menu::Item::Button(fl!("quit"), None, MenuAction::Quit),
+                ],
+            ),
+        )]);
+        vec![bar.into()]
     }
 
     /// Search, in the middle of the header bar.
@@ -932,6 +1006,13 @@ impl cosmic::Application for App {
     fn context_drawer(&self) -> Option<ContextDrawer<'_, Message>> {
         if !self.core.window.show_context {
             return None;
+        }
+        if self.about_open && self.form.is_none() {
+            return Some(context_drawer::about(
+                &self.about,
+                |url| Message::OpenLink(url.to_owned()),
+                Message::CloseDrawer,
+            ));
         }
         if self.outbox_open && self.form.is_none() {
             return Some(
@@ -1415,6 +1496,7 @@ impl cosmic::Application for App {
             self.form = None;
             self.settings_open = false;
             self.outbox_open = false;
+            self.about_open = false;
             self.core.window.show_context = false;
         } else if self.composer.as_ref().is_some_and(Composer::is_blank) {
             self.composer = None;
@@ -1664,6 +1746,7 @@ impl App {
             }
             Message::OpenOutbox => {
                 self.reload_outbox();
+                self.about_open = false;
                 self.form = None;
                 self.settings_open = false;
                 self.outbox_open = true;
@@ -2263,9 +2346,17 @@ impl App {
                 )));
             }
             Message::Quit => return self.quit(),
+            Message::OpenAbout => {
+                self.form = None;
+                self.settings_open = false;
+                self.outbox_open = false;
+                self.about_open = true;
+                self.core.window.show_context = true;
+            }
             Message::OpenSettings => {
                 self.load_signature_editor();
                 self.outbox_open = false;
+                self.about_open = false;
                 self.form = None;
                 self.settings_open = true;
                 self.core.window.show_context = true;
@@ -2598,6 +2689,7 @@ impl App {
                 self.form = None;
                 self.settings_open = false;
                 self.outbox_open = false;
+                self.about_open = false;
                 self.core.window.show_context = false;
             }
             Message::Form(msg) => {
