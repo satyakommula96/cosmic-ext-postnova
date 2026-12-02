@@ -286,6 +286,8 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// Show one message dark or light (or back to the setting).
+    ToggleMessageTheme(MessageId),
     /// Show the About page.
     OpenAbout,
     /// A popup (right-click menu) asks libcosmic to show or hide itself.
@@ -549,6 +551,9 @@ pub struct App {
     composer_docked: bool,
     /// The open message was moved to its own window by hand.
     composer_popped: bool,
+    /// Messages shown dark (`true`) or light against the email colours
+    /// setting.
+    dark_override: HashMap<MessageId, bool>,
     /// The About page (libcosmic's about widget) and whether it is shown.
     about: cosmic::widget::about::About,
     about_open: bool,
@@ -680,6 +685,7 @@ impl cosmic::Application for App {
                     (fl!("about-releases"), format!("{REPOSITORY}/releases")),
                 ]),
             about_open: false,
+            dark_override: HashMap::new(),
             composer_window: None,
             composer_docked: false,
             composer_popped: false,
@@ -1408,6 +1414,8 @@ impl cosmic::Application for App {
                         move_menu: self.move_menu,
                         show_all: self.show_all_messages,
                         invite_answers: &self.invite_answers,
+                        dark_override: &self.dark_override,
+                        dark_default: self.settings.email_theme.dark(cosmic::theme::is_dark()),
                         secure: &self.secure,
                     },
                     self.settings.chat_view,
@@ -2346,6 +2354,13 @@ impl App {
                 )));
             }
             Message::Quit => return self.quit(),
+            Message::ToggleMessageTheme(id) => {
+                // First press: the other way from the setting; second: back.
+                if self.dark_override.remove(&id).is_none() {
+                    let dark = self.settings.email_theme.dark(cosmic::theme::is_dark());
+                    self.dark_override.insert(id, !dark);
+                }
+            }
             Message::OpenAbout => {
                 self.form = None;
                 self.settings_open = false;
@@ -3527,6 +3542,8 @@ impl App {
                         .iter()
                         .find(|m| m.id == id)
                         .is_some_and(|m| self.settings.trusts_images_from(&m.from.email)),
+                // Shown dark or light for this message only, when asked.
+                dark: self.dark_override.get(&id).copied().unwrap_or(base.dark),
                 ..base
             };
             let current = match self.pages.get_mut(&id) {

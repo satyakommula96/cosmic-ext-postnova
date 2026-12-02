@@ -351,3 +351,5 @@ about-comments = A mail client for the COSMIC desktop: push mail, a built-in HTM
 about-repository = Source code
 about-report-issue = Report an issue
 about-releases = Releases
+show-dark = Show this message dark
+show-light = Show this message light

@@ -52,6 +52,9 @@ pub struct Html<'a> {
     pub invite_answers: &'a HashMap<MessageId, Option<PartStat>>,
     /// Signed or encrypted messages: what checking them found.
     pub secure: &'a HashMap<MessageId, crate::app::Secure>,
+    /// Messages shown dark or light against the setting, and the setting.
+    pub dark_override: &'a HashMap<MessageId, bool>,
+    pub dark_default: bool,
 }
 use mail_core::compose::ReplyKind;
 
@@ -614,15 +617,36 @@ fn body_view<'a>(
                         .push(super::document_view::view(blocks))
                         .into(),
                 ),
-                (Some(_), false, Some(state)) => Some(html_view::view(
-                    id,
-                    state,
-                    html.remote_allowed.contains(&id),
-                    html.sheet_width,
-                    sender,
-                    html.fit_width.contains(&id),
-                    text_tools(id),
-                )),
+                (Some(_), false, Some(state)) => {
+                    let dark = html
+                        .dark_override
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(html.dark_default);
+                    let mut tools = vec![html_view::tool(
+                        if dark {
+                            "weather-clear-symbolic"
+                        } else {
+                            "weather-clear-night-symbolic"
+                        },
+                        if dark {
+                            fl!("show-light")
+                        } else {
+                            fl!("show-dark")
+                        },
+                        Message::ToggleMessageTheme(id),
+                    )];
+                    tools.extend(text_tools(id));
+                    Some(html_view::view(
+                        id,
+                        state,
+                        html.remote_allowed.contains(&id),
+                        html.sheet_width,
+                        sender,
+                        html.fit_width.contains(&id),
+                        tools,
+                    ))
+                }
                 (Some(_), false, None) => Some(widget::text::body(fl!("rendering")).into()),
                 _ => None,
             };
