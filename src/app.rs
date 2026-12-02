@@ -93,73 +93,8 @@ struct Outgoing {
     sending: bool,
 }
 
-/// A keyboard shortcut's action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shortcut {
-    Compose,
-    Reply,
-    ReplyAll,
-    Forward,
-    Archive,
-    Delete,
-    Junk,
-    Star,
-    ToggleRead,
-    Next,
-    Previous,
-    Search,
-    Refresh,
-    Send,
-    Help,
-    SelectAll,
-    Quit,
-}
-
-/// Maps a key press to a shortcut. Plain keys only count when no text
-/// field took them; Ctrl+Enter (send) works from inside the composer.
-fn shortcut_for(
-    key: &cosmic::iced::keyboard::Key,
-    modifiers: cosmic::iced::keyboard::Modifiers,
-    captured: bool,
-) -> Option<Shortcut> {
-    use cosmic::iced::keyboard::{Key, key::Named};
-    if modifiers.control() {
-        return match key {
-            Key::Named(Named::Enter) => Some(Shortcut::Send),
-            Key::Character(c) if c.as_str() == "n" => Some(Shortcut::Compose),
-            Key::Character(c) if c.as_str() == "f" => Some(Shortcut::Search),
-            Key::Character(c) if c.as_str() == "q" => Some(Shortcut::Quit),
-            Key::Character(c) if c.as_str() == "a" && !captured => Some(Shortcut::SelectAll),
-            _ => None,
-        };
-    }
-    if captured || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
-    Some(match key {
-        Key::Named(Named::ArrowDown) => Shortcut::Next,
-        Key::Named(Named::ArrowUp) => Shortcut::Previous,
-        Key::Named(Named::Delete) => Shortcut::Delete,
-        Key::Named(Named::F5) => Shortcut::Refresh,
-        Key::Character(c) => match c.as_str() {
-            "c" => Shortcut::Compose,
-            "r" => Shortcut::Reply,
-            "a" => Shortcut::ReplyAll,
-            "f" => Shortcut::Forward,
-            "e" => Shortcut::Archive,
-            "#" => Shortcut::Delete,
-            "!" => Shortcut::Junk,
-            "s" => Shortcut::Star,
-            "u" => Shortcut::ToggleRead,
-            "j" => Shortcut::Next,
-            "k" => Shortcut::Previous,
-            "/" => Shortcut::Search,
-            "?" => Shortcut::Help,
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
+pub use crate::shortcuts::Shortcut;
+use crate::shortcuts::shortcut_for;
 
 /// Narrows the message list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -773,43 +708,30 @@ impl cosmic::Application for App {
             );
         }
         if self.show_help {
-            let rows = [
-                ("c, Ctrl+N", fl!("new-message")),
+            let (mut rows, composer) = crate::shortcuts::help_rows();
+            rows.extend([
                 (
-                    "r / a / f",
-                    format!(
-                        "{} / {} / {}",
-                        fl!("reply"),
-                        fl!("reply-all"),
-                        fl!("forward")
-                    ),
+                    "from:  to:  cc:  subject:".to_owned(),
+                    fl!("search-help-fields"),
                 ),
-                ("e", fl!("archive")),
-                ("#, Delete", fl!("delete")),
-                ("!", fl!("junk")),
-                ("s", fl!("flag")),
-                ("u", fl!("mark-unread")),
                 (
-                    "j / k, ↓ / ↑",
-                    format!("{} / {}", fl!("next"), fl!("previous")),
-                ),
-                ("/, Ctrl+F", fl!("search-placeholder")),
-                ("from:  to:  cc:  subject:", fl!("search-help-fields")),
-                (
-                    "has:attachment  is:unread  is:starred",
+                    "has:attachment  is:unread  is:starred".to_owned(),
                     fl!("search-help-state"),
                 ),
                 (
-                    "before:2024-05-01  after:  in:folder",
+                    "before:2024-05-01  after:  in:folder".to_owned(),
                     fl!("search-help-when"),
                 ),
-                ("-word  \"exact phrase\"", fl!("search-help-words")),
-                ("F5", fl!("refresh")),
-                ("Ctrl+A, Ctrl/Shift+click", fl!("select-all")),
-                ("Ctrl+Enter", fl!("send")),
-                ("Ctrl+Q", fl!("quit")),
-                ("Esc", fl!("close")),
-            ];
+                (
+                    "-word  \"exact phrase\"".to_owned(),
+                    fl!("search-help-words"),
+                ),
+                ("Ctrl/Shift+click".to_owned(), fl!("select-all")),
+                ("Esc".to_owned(), fl!("close")),
+            ]);
+            rows.push((String::new(), String::new()));
+            rows.push((fl!("shortcut-while-writing"), String::new()));
+            rows.extend(composer);
             let mut list = widget::column::with_capacity(rows.len())
                 .spacing(cosmic::theme::spacing().space_xxs);
             for (keys, what) in rows {
@@ -818,11 +740,12 @@ impl cosmic::Application for App {
                         .push(
                             widget::text::body(keys)
                                 .font(cosmic::font::mono())
-                                .width(Length::Fixed(140.0)),
+                                .width(Length::Fixed(220.0)),
                         )
                         .push(widget::text::body(what)),
                 );
             }
+            let list = widget::scrollable(list).height(Length::Fixed(420.0));
             return Some(
                 widget::dialog()
                     .title(fl!("keyboard-shortcuts"))
@@ -3318,6 +3241,31 @@ impl App {
             Shortcut::SelectAll => Message::PickAll,
             Shortcut::Next => Message::Step(1),
             Shortcut::Previous => Message::Step(-1),
+            Shortcut::Settings => Message::OpenSettings,
+            Shortcut::Folder(n) => {
+                const ORDER: [FolderRole; 6] = [
+                    FolderRole::Inbox,
+                    FolderRole::Sent,
+                    FolderRole::Archive,
+                    FolderRole::Junk,
+                    FolderRole::Trash,
+                    FolderRole::Drafts,
+                ];
+                let role = *ORDER.get(usize::from(n).checked_sub(1)?)?;
+                Message::SelectMailbox(Mailbox::Combined(role))
+            }
+            Shortcut::SaveDraft => {
+                self.composer.as_ref()?;
+                Message::Composer(composer::Msg::SaveDraft)
+            }
+            Shortcut::Attach => {
+                self.composer.as_ref()?;
+                Message::Composer(composer::Msg::Attach)
+            }
+            Shortcut::Discard => {
+                self.composer.as_ref()?;
+                Message::Composer(composer::Msg::Discard)
+            }
             Shortcut::Help | Shortcut::Search | Shortcut::Quit => return None,
             // The rest act on the open conversation, not while writing.
             _ if self.composer.is_some() => return None,
@@ -3327,6 +3275,16 @@ impl App {
             Shortcut::Archive => Message::Move(head?, Destination::Archive),
             Shortcut::Delete => Message::Delete(head?),
             Shortcut::Junk => Message::Move(head?, Destination::Junk),
+            Shortcut::MoveToInbox => Message::Move(head?, Destination::Inbox),
+            Shortcut::CopySender => Message::CopyAddress(summary()?.from.email.clone()),
+            Shortcut::CloseMessage => {
+                let id = head?;
+                if self.tabs.iter().any(|t| t.0 == id) {
+                    Message::CloseTab(id)
+                } else {
+                    Message::CloseReader
+                }
+            }
             Shortcut::Star => {
                 let m = summary()?;
                 Message::SetFlagged(m.id, !m.flagged)

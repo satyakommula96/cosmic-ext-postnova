@@ -10,6 +10,7 @@ mod notifications;
 mod pages;
 mod resume;
 mod settings;
+mod shortcuts;
 mod sound;
 
 fn main() -> cosmic::iced::Result {

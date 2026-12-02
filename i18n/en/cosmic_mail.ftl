@@ -341,3 +341,7 @@ menu-write-to = Write to sender
 menu-star = Star
 menu-unstar = Remove star
 address-copied = Address copied
+shortcut-move-to-inbox = Move to Inbox
+shortcut-folders = Go to Inbox, Sent, Archive, Junk, Trash, Drafts
+shortcut-close-message = Close the open message
+shortcut-while-writing = While writing a message
