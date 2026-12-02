@@ -73,6 +73,12 @@ impl ReadyPage {
         }
     }
 
+    /// Painted at the screen's scale (very tall pages are painted lower to
+    /// save memory).
+    pub fn full_resolution(&self) -> bool {
+        (self.scale - self.options.scale.max(0.5)).abs() < 0.001
+    }
+
     /// Logical height not painted yet.
     fn unpainted(&self) -> f32 {
         let painted: f32 = self.tiles.iter().map(|(_, h)| h).sum();
@@ -197,6 +203,15 @@ pub fn view<'a>(
             // Never wider than the pane: wide layouts are scaled down.
             let shown = page.display_width(available, fit_width);
             let factor = shown / page.width;
+            // At 100%, pixels are drawn as painted: smoothing would blur the
+            // whole page when the sheet sits at a fractional position.
+            // Scaled down to fit (or painted below the screen's scale), it
+            // is smoothed.
+            let filter = if (factor - 1.0).abs() < 0.001 && page.full_resolution() {
+                cosmic::iced::widget::image::FilterMethod::Nearest
+            } else {
+                cosmic::iced::widget::image::FilterMethod::Linear
+            };
             let mut sheet =
                 widget::column::with_capacity(page.tiles.len() + 1).width(Length::Fixed(shown));
             for (handle, height) in &page.tiles {
@@ -204,7 +219,8 @@ pub fn view<'a>(
                     widget::image(handle.clone())
                         .width(Length::Fixed(shown))
                         .height(Length::Fixed(height * factor))
-                        .content_fit(cosmic::iced::ContentFit::Fill),
+                        .content_fit(cosmic::iced::ContentFit::Fill)
+                        .filter_method(filter),
                 );
             }
             // The rest of a long page is still being painted: hold its
