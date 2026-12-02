@@ -28,6 +28,8 @@ pub struct Settings {
     pub email_theme: EmailTheme,
     /// Show senders' website icons instead of initials (downloads them).
     pub sender_logos: bool,
+    /// Download every folder's older mail (headers), not just the newest.
+    pub full_history: bool,
     /// New messages are written in a window of their own.
     pub composer_window: bool,
     /// Folders besides the inboxes that notify of new mail.
@@ -76,6 +78,7 @@ impl Default for Settings {
             list_width: 400.0,
             email_theme: EmailTheme::Original,
             sender_logos: false,
+            full_history: false,
             composer_window: false,
             notify_folders: Vec::new(),
             run_in_background: true,

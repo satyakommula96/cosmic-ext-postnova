@@ -286,6 +286,7 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    SetFullHistory(bool),
     /// Show one message dark or light (or back to the setting).
     ToggleMessageTheme(MessageId),
     /// Show the About page.
@@ -551,6 +552,8 @@ pub struct App {
     composer_docked: bool,
     /// The open message was moved to its own window by hand.
     composer_popped: bool,
+    /// Older mail being downloaded: folder, cached, total.
+    backfill: Option<(String, u32, u32)>,
     /// Messages shown dark (`true`) or light against the email colours
     /// setting.
     dark_override: HashMap<MessageId, bool>,
@@ -686,6 +689,7 @@ impl cosmic::Application for App {
                 ]),
             about_open: false,
             dark_override: HashMap::new(),
+            backfill: None,
             composer_window: None,
             composer_docked: false,
             composer_popped: false,
@@ -705,10 +709,12 @@ impl cosmic::Application for App {
             None => Task::none(),
         };
         let sync = app.sync_all();
+        let full_history = app.settings.full_history;
         let watch = match app.service.clone() {
             Ok(service) => cosmic::task::future(async move {
                 service.watch_all();
                 service.run_outbox();
+                service.set_full_history(full_history);
                 Message::Done(Ok(()))
             }),
             Err(_) => Task::none(),
@@ -1136,6 +1142,14 @@ impl cosmic::Application for App {
                                         .on_toggle(Message::SetComposerWindow),
                                 ))
                                 .add(
+                                    widget::settings::item::builder(fl!("full-history"))
+                                        .description(fl!("full-history-hint"))
+                                        .toggler(
+                                            self.settings.full_history,
+                                            Message::SetFullHistory,
+                                        ),
+                                )
+                                .add(
                                     widget::settings::item::builder(fl!("sender-logos"))
                                         .description(fl!("sender-logos-hint"))
                                         .toggler(
@@ -1302,7 +1316,23 @@ impl cosmic::Application for App {
                     })
                     .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh)),
             );
-        let mut list = widget::column::with_capacity(4).push(toolbar);
+        let mut list = widget::column::with_capacity(5).push(toolbar);
+        if let Some((folder, have, total)) = &self.backfill {
+            list = list.push(
+                widget::container(widget::text::caption(fl!(
+                    "full-history-progress",
+                    folder = folder.clone(),
+                    have = have.to_string(),
+                    total = total.to_string()
+                )))
+                .padding([
+                    0,
+                    spacing.space_s,
+                    spacing.space_xxs,
+                    spacing.space_s,
+                ]),
+            );
+        }
         if self.show_filters || self.list_filter != ListFilter::All {
             let chip = |label: String, filter: ListFilter| {
                 let button = if self.list_filter == filter {
@@ -1547,6 +1577,9 @@ impl App {
                         self.notice = Some(format!("{}: {error}", name.unwrap_or_default()));
                     }
                     Event::OutboxChanged => self.reload_outbox(),
+                    Event::Backfill(_, folder, have, total) => {
+                        self.backfill = (have < total).then_some((folder, have, total));
+                    }
                     Event::OutboxSent(account, subject) => {
                         self.reload_outbox();
                         let toast = self
@@ -2354,6 +2387,17 @@ impl App {
                 )));
             }
             Message::Quit => return self.quit(),
+            Message::SetFullHistory(on) => {
+                self.settings.full_history = on;
+                self.settings.save();
+                if let Ok(service) = &self.service {
+                    service.set_full_history(on);
+                }
+                if on {
+                    return self.sync_all();
+                }
+                self.backfill = None;
+            }
             Message::ToggleMessageTheme(id) => {
                 // First press: the other way from the setting; second: back.
                 if self.dark_override.remove(&id).is_none() {

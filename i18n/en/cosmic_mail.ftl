@@ -357,3 +357,6 @@ about-report-issue = Report an issue
 about-releases = Releases
 show-dark = Show this message dark
 show-light = Show this message light
+full-history = Download all older mail
+full-history-hint = Fetches every folder's older messages (headers), a few thousand per sync, so the list and search reach back further. Junk and Trash are left out.
+full-history-progress = Downloading older mail: { $folder }, { $have } of { $total }

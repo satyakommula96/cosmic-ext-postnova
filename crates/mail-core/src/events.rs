@@ -14,6 +14,9 @@ pub enum Event {
     /// folders (Gmail labels), all from one folder. Not sent for the first
     /// sync of a folder, so adding an account does not flood notifications.
     NewMail(AccountId, Vec<MessageSummary>),
+    /// Older mail is being downloaded: account, folder name, messages
+    /// cached and in the folder ("Download all older mail").
+    Backfill(AccountId, String, u32, u32),
     /// The outbox gained, lost or retried a message.
     OutboxChanged,
     /// A message from the outbox was sent (its subject).

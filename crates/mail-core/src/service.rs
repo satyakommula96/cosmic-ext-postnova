@@ -71,6 +71,8 @@ pub struct MailService {
     /// Wakes the outbox sender (a message was queued or is wanted now).
     outbox_wake: Arc<tokio::sync::Notify>,
     outbox_started: Arc<std::sync::atomic::AtomicBool>,
+    /// Download every folder's older mail too, not just the newest.
+    full_history: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MailService {
@@ -95,6 +97,7 @@ impl MailService {
             events: broadcast::channel(64).0,
             outbox_wake: Arc::default(),
             outbox_started: Arc::default(),
+            full_history: Arc::default(),
         }
     }
 
@@ -620,6 +623,47 @@ impl MailService {
         );
     }
 
+    /// Downloads every folder's older mail too (headers), a few thousand
+    /// messages per sync, or only the newest (the default).
+    pub fn set_full_history(&self, on: bool) {
+        self.full_history
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Part of a folder's older mail, when asked for; Junk and Trash are
+    /// left alone.
+    async fn backfill(&self, session: &mut Session, account: AccountId, folder: &Folder) {
+        const BATCH: u32 = 500;
+        const BATCHES_PER_SYNC: usize = 10;
+        if !self.full_history.load(std::sync::atomic::Ordering::Relaxed)
+            || matches!(folder.role, Some(FolderRole::Junk | FolderRole::Trash))
+        {
+            return;
+        }
+        let mut fetched_any = false;
+        for _ in 0..BATCHES_PER_SYNC {
+            match imap::backfill(session, &self.db, folder, BATCH).await {
+                Ok((fetched, have, total)) => {
+                    if fetched == 0 {
+                        break;
+                    }
+                    fetched_any = true;
+                    self.emit(Event::Backfill(account, folder.name.clone(), have, total));
+                    if have >= total {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(folder = folder.path, "older mail not downloaded: {e}");
+                    break;
+                }
+            }
+        }
+        if fetched_any {
+            self.emit(Event::MailboxChanged(account));
+        }
+    }
+
     // ---- outbox -----------------------------------------------------------
 
     /// Keeps `out` in the outbox, sent from `account` at `send_at` (now, for
@@ -931,7 +975,17 @@ impl MailService {
         condstore: bool,
     ) -> Result<()> {
         let now = imap::status(session, &folder.path, condstore).await?;
-        self.sync_one(session, account, folder).await?;
+        let since = self.db.lock().unwrap().folder_state(folder.id)?.modseq;
+        // With CONDSTORE only the newest messages' flags are re-read; flag
+        // changes to older ones since the last sync come from CHANGEDSINCE.
+        let changes_since = since.filter(|_| condstore);
+        self.sync_one(session, account, folder, changes_since.is_some())
+            .await?;
+        if let Some(since) = changes_since
+            && imap::sync_flags_since(session, &self.db, folder, since).await? > 0
+        {
+            self.emit(Event::MailboxChanged(account));
+        }
         // Changes after the STATUS show up as a difference next time.
         self.db.lock().unwrap().set_folder_state(folder.id, now)?;
         Ok(())
@@ -942,12 +996,14 @@ impl MailService {
         session: &mut Session,
         account: AccountId,
         folder: &Folder,
+        recent_flags: bool,
     ) -> Result<()> {
         let first_sync = self.db.lock().unwrap().max_uid(folder.id)?.is_none();
-        let new = imap::sync_folder(session, &self.db, folder).await?;
+        let new = imap::sync_folder(session, &self.db, folder, recent_flags).await?;
         if new > 0 {
             self.emit(Event::MailboxChanged(account));
         }
+        self.backfill(session, account, folder).await;
         match folder.role {
             Some(FolderRole::Inbox) => {
                 // Bodies first, so notifications can show a preview.
@@ -1387,7 +1443,7 @@ impl MailService {
                 &message.formatted(),
             )
             .await?;
-            imap::sync_folder(&mut session, &self.db, &drafts).await
+            imap::sync_folder(&mut session, &self.db, &drafts, false).await
         }
         .await;
         self.release(account.id, session, &result);
@@ -1411,7 +1467,7 @@ impl MailService {
         let mut session = self.session(&account).await?;
         let result = async {
             imap::delete_by_message_id(&mut session, &drafts.path, draft_id).await?;
-            imap::sync_folder(&mut session, &self.db, &drafts).await
+            imap::sync_folder(&mut session, &self.db, &drafts, false).await
         }
         .await;
         self.release(account.id, session, &result);

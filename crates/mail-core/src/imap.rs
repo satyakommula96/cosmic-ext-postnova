@@ -303,10 +303,14 @@ pub async fn list_folders(
 
 /// Brings one folder's cache up to date: new headers, changed flags and
 /// removed messages. Returns how many new messages arrived.
+/// Syncs a folder: flags of cached messages, removals, and new messages.
+/// With `recent_flags`, flags are re-read for the newest messages only
+/// (the caller catches the rest with CONDSTORE's CHANGEDSINCE).
 pub async fn sync_folder(
     session: &mut Session,
     db: &std::sync::Mutex<Db>,
     folder: &Folder,
+    recent_flags: bool,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
     let gmail = is_gmail(db, folder);
@@ -324,15 +328,15 @@ pub async fn sync_folder(
 
     // Flags of everything we already know, and which UIDs still exist.
     if let Some(max) = known_max {
-        // Only the cached window: re-reading flags of a whole 20k-message
-        // folder on every sync is what made syncs slow.
-        let lowest = db
-            .lock()
-            .unwrap()
-            .uids(folder.id)?
-            .into_iter()
-            .min()
-            .unwrap_or(max);
+        // Flags are re-read for the newest messages only: re-reading those of
+        // a whole 20k-message folder (with older mail downloaded) on every
+        // sync is what makes syncs slow.
+        let mut cached = db.lock().unwrap().uids(folder.id)?;
+        cached.sort_unstable();
+        let lowest = match cached.len().checked_sub(INITIAL_WINDOW as usize) {
+            Some(i) if recent_flags => cached[i],
+            _ => cached.first().copied().unwrap_or(max),
+        };
         let fetches: Vec<_> = session
             .uid_fetch(format!("{lowest}:{max}"), flags_query(gmail))
             .await?
@@ -342,7 +346,13 @@ pub async fn sync_folder(
             .iter()
             .filter_map(|f| Some((f.uid?, flag_state(f))))
             .collect();
-        let alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
+        let mut alive: HashSet<u32> = flags.iter().map(|f| f.0).collect();
+        // Older cached mail: which still exists, from one cheap search.
+        if cached.first().is_some_and(|&first| first < lowest) {
+            let all = session.uid_search("ALL").await?;
+            drain(session);
+            alive.extend(all.into_iter().filter(|u| *u < lowest));
+        }
         // Messages inside our window that the cache lacks (e.g. a failed
         // insert, or one moved back here) are fetched again.
         let mut missing: Vec<u32> = {
@@ -515,6 +525,44 @@ pub async fn search_and_cache(
         "server search results cached"
     );
     Ok(new.len())
+}
+
+/// Downloads the headers of up to `batch` messages older than any cached
+/// ("Download all older mail"). Returns (fetched, cached, total): cached
+/// reaches total when everything is in.
+pub async fn backfill(
+    session: &mut Session,
+    db: &std::sync::Mutex<Db>,
+    folder: &Folder,
+    batch: u32,
+) -> Result<(usize, u32, u32)> {
+    let gmail = is_gmail(db, folder);
+    let mailbox = session.examine(&folder.path).await?;
+    drain(session);
+    let total = mailbox.exists;
+    let have = db.lock().unwrap().uids(folder.id)?.len() as u32;
+    if have >= total {
+        return Ok((0, total, total));
+    }
+    // The cache holds the newest messages, sequence numbers
+    // total-have+1 … total; the batch ends just below them.
+    let end = total - have;
+    let start = end.saturating_sub(batch.saturating_sub(1)).max(1);
+    let fetches: Vec<_> = session
+        .fetch(format!("{start}:{end}"), header_query(gmail))
+        .await?
+        .try_collect()
+        .await?;
+    drain(session);
+    let older: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
+    if older.is_empty() {
+        // Nothing more to get (the counts disagree): stop asking.
+        return Ok((0, total, total));
+    }
+    db.lock().unwrap().insert_messages(folder.id, &older)?;
+    let have = db.lock().unwrap().uids(folder.id)?.len() as u32;
+    tracing::debug!(folder = folder.path, have, total, "older mail downloaded");
+    Ok((older.len(), have.min(total), total))
 }
 
 /// Downloads several messages in one round trip, skipping very large ones.
