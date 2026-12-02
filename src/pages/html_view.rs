@@ -19,6 +19,8 @@ pub enum PageState {
 
 pub struct ReadyPage {
     pub options: mail_render::Options,
+    /// Layout width in CSS pixels, for finding links under the pointer.
+    pub css_width: f32,
     /// The render this page came from, for painting its remaining strips.
     pub generation: u64,
     /// Logical (CSS) size of the whole page.
@@ -39,8 +41,12 @@ pub struct ReadyPage {
 
 impl ReadyPage {
     pub fn new(page: mail_render::Page) -> Self {
-        let scale = page.scale.max(0.5);
+        // Shown at the screen's scale, one painted pixel per screen pixel: a
+        // very tall page painted at a lower scale (to save memory) shows a
+        // little smaller but sharp, rather than stretched and blurred.
+        let scale = page.options.scale.max(0.5);
         let mut ready = Self {
+            css_width: page.width as f32 / page.scale.max(0.5),
             options: page.options,
             generation: page.generation,
             width: page.width as f32 / scale,
@@ -71,12 +77,6 @@ impl ReadyPage {
                 h as f32 / self.scale,
             ));
         }
-    }
-
-    /// Painted at the screen's scale (very tall pages are painted lower to
-    /// save memory).
-    pub fn full_resolution(&self) -> bool {
-        (self.scale - self.options.scale.max(0.5)).abs() < 0.001
     }
 
     /// Logical height not painted yet.
@@ -207,7 +207,7 @@ pub fn view<'a>(
             // whole page when the sheet sits at a fractional position.
             // Scaled down to fit (or painted below the screen's scale), it
             // is smoothed.
-            let filter = if (factor - 1.0).abs() < 0.001 && page.full_resolution() {
+            let filter = if (factor - 1.0).abs() < 0.001 {
                 cosmic::iced::widget::image::FilterMethod::Nearest
             } else {
                 cosmic::iced::widget::image::FilterMethod::Linear

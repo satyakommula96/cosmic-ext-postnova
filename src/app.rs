@@ -1986,10 +1986,11 @@ impl App {
                 if hovered != id {
                     return Task::none();
                 }
-                // The page may be shown scaled down to fit the pane.
+                // The page may be shown scaled down to fit the pane, or
+                // smaller than laid out (painted at a lower scale).
                 let factor = match self.pages.get(&id) {
                     Some(PageState::Ready(page)) => {
-                        page.width
+                        page.css_width
                             / page.display_width(self.sheet_width(), self.fit_width.contains(&id))
                     }
                     _ => 1.0,
