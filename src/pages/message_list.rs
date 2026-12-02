@@ -25,6 +25,8 @@ pub struct ListStyle<'a> {
     pub folder_label: Option<&'a str>,
     /// Sender logos by domain, when turned on.
     pub logos: Option<&'a Logos>,
+    /// The window the list is in, for right-click menus.
+    pub window: Option<cosmic::iced::window::Id>,
 }
 
 /// Downloaded sender logos, by organisation domain.
@@ -52,6 +54,7 @@ pub fn view<'a>(
         selecting,
         folder_label,
         logos,
+        window,
     } = style;
     let spacing = cosmic::theme::spacing();
 
@@ -89,9 +92,12 @@ pub fn view<'a>(
         } else {
             card(m, highlighted, account, width, face, labels)
         };
-        // Middle-click opens the message in a new tab.
-        cosmic::iced::widget::mouse_area(item)
-            .on_middle_press(Message::OpenInTab(m.id))
+        // Middle-click opens the message in a new tab; right-click shows
+        // what can be done with it.
+        let item = cosmic::iced::widget::mouse_area(item).on_middle_press(Message::OpenInTab(m.id));
+        widget::context_menu(item, Some(row_menu(m)))
+            .window_id(window.unwrap_or(cosmic::iced::window::Id::NONE))
+            .on_surface_action(Message::Surface)
             .into()
     });
 
@@ -102,6 +108,69 @@ pub fn view<'a>(
     )
     .height(Length::Fill)
     .into()
+}
+
+/// The right-click menu of a message in the list.
+fn row_menu(m: &MessageSummary) -> Vec<widget::menu::Tree<Message>> {
+    use crate::app::ComposeKind;
+    use mail_core::compose::ReplyKind;
+    use mail_core::service::Destination;
+    let item = |label: String, message: Message| {
+        widget::menu::Tree::new(Element::from(
+            widget::menu::menu_button(vec![widget::text::body(label).into()]).on_press(message),
+        ))
+    };
+    let divider = || widget::menu::Tree::new(Element::from(widget::divider::horizontal::light()));
+    let mut items = vec![
+        item(fl!("menu-open"), Message::Open(m.id)),
+        item(fl!("menu-open-in-tab"), Message::OpenInTab(m.id)),
+        divider(),
+        item(
+            fl!("reply"),
+            Message::Compose(ComposeKind::Reply(m.id, ReplyKind::Sender)),
+        ),
+        item(
+            fl!("reply-all"),
+            Message::Compose(ComposeKind::Reply(m.id, ReplyKind::All)),
+        ),
+        item(fl!("forward"), Message::Compose(ComposeKind::Forward(m.id))),
+    ];
+    if !m.from.email.is_empty() {
+        items.extend([
+            item(
+                fl!("menu-copy-address"),
+                Message::CopyAddress(m.from.email.clone()),
+            ),
+            item(
+                fl!("menu-write-to"),
+                Message::ComposeTo(m.from.email.clone()),
+            ),
+        ]);
+    }
+    items.extend([
+        divider(),
+        item(
+            if m.unread {
+                fl!("mark-read")
+            } else {
+                fl!("mark-unread")
+            },
+            Message::SetUnread(m.id, !m.unread),
+        ),
+        item(
+            if m.flagged {
+                fl!("menu-unstar")
+            } else {
+                fl!("menu-star")
+            },
+            Message::SetFlagged(m.id, !m.flagged),
+        ),
+        divider(),
+        item(fl!("archive"), Message::Move(m.id, Destination::Archive)),
+        item(fl!("junk"), Message::Move(m.id, Destination::Junk)),
+        item(fl!("delete"), Message::Delete(m.id)),
+    ]);
+    items
 }
 
 fn card<'a>(

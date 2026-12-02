@@ -321,6 +321,12 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// A popup (right-click menu) asks libcosmic to show or hide itself.
+    Surface(cosmic::surface::Action<Message>),
+    /// Copy an email address to the clipboard.
+    CopyAddress(String),
+    /// Write a new message to this address.
+    ComposeTo(String),
     /// A signed or encrypted message was checked / opened.
     Unlocked(MessageId, Result<mail_core::crypto::Unlocked, String>),
     OpenOutbox,
@@ -1336,6 +1342,7 @@ impl cosmic::Application for App {
                 selecting: self.selecting,
                 folder_label,
                 logos: self.settings.sender_logos.then_some(&self.logos),
+                window: self.core.main_window_id(),
             },
         ));
         // While searching: look on the server for mail not downloaded yet.
@@ -2455,6 +2462,19 @@ impl App {
                     self.secure.insert(id, Secure::Failed(e));
                 }
             },
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
+            }
+            Message::CopyAddress(address) => {
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!("address-copied")))
+                    .map(cosmic::Action::App);
+                return Task::batch([cosmic::iced::clipboard::write(address), toast]);
+            }
+            Message::ComposeTo(address) => {
+                return self.compose_mailto(&format!("mailto:{address}"));
+            }
             Message::SetNotifyFolder(folder, on) => {
                 self.settings.notify_folders.retain(|f| *f != folder);
                 if on {

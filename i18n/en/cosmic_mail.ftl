@@ -334,3 +334,10 @@ unread-count = { $count ->
     [one] 1 unread
    *[other] { $count } unread
 }
+menu-open = Open
+menu-open-in-tab = Open in new tab
+menu-copy-address = Copy sender's address
+menu-write-to = Write to sender
+menu-star = Star
+menu-unstar = Remove star
+address-copied = Address copied
