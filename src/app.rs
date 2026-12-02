@@ -98,6 +98,7 @@ mod keys;
 mod mailbox;
 mod panels;
 mod rendering;
+mod settings_page;
 mod tabs;
 mod window;
 
@@ -294,6 +295,10 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// A settings tab was picked.
+    SettingsTab(cosmic::widget::segmented_button::Entity),
+    /// Show or hide the list of folders that can notify.
+    ToggleNotifyFolders,
     SetFullHistory(bool),
     /// Show one message dark or light (or back to the setting).
     ToggleMessageTheme(MessageId),
@@ -565,6 +570,10 @@ pub struct App {
     /// Messages shown dark (`true`) or light against the email colours
     /// setting.
     dark_override: HashMap<MessageId, bool>,
+    /// Settings tabs (General, Notifications, Mail & privacy, Accounts).
+    settings_tabs: cosmic::widget::segmented_button::SingleSelectModel,
+    /// The folders that can notify are listed.
+    notify_folders_open: bool,
     /// The About page (libcosmic's about widget) and whether it is shown.
     about: cosmic::widget::about::About,
     about_open: bool,
@@ -696,6 +705,8 @@ impl cosmic::Application for App {
                     (fl!("about-releases"), format!("{REPOSITORY}/releases")),
                 ]),
             about_open: false,
+            settings_tabs: settings_page::tabs(),
+            notify_folders_open: false,
             dark_override: HashMap::new(),
             backfill: None,
             composer_window: None,
@@ -1047,182 +1058,9 @@ impl cosmic::Application for App {
             );
         }
         if self.settings_open && self.form.is_none() {
-            let section = widget::settings::section()
-                .title(fl!("notifications"))
-                .add(widget::settings::item(
-                    fl!("show-notifications"),
-                    widget::toggler(self.settings.notifications)
-                        .on_toggle(Message::SetNotifications),
-                ))
-                .add(widget::settings::item(
-                    fl!("notification-sound"),
-                    widget::toggler(self.settings.notification_sound)
-                        .on_toggle(Message::SetNotificationSound),
-                ));
-            // The user's own folders (Gmail labels); inboxes always notify.
-            let several = self.accounts.len() > 1;
-            let mut folders = self
-                .accounts
-                .iter()
-                .flat_map(|a| {
-                    self.folders
-                        .get(&a.id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|f| f.role.is_none())
-                        .map(move |f| (a, f))
-                })
-                .peekable();
-            let notify_folders = folders.peek().is_some().then(|| {
-                folders.fold(
-                    widget::settings::section().title(fl!("notify-folders")),
-                    |section, (account, folder)| {
-                        let label = sidebar::folder_label(folder);
-                        let label = if several {
-                            fl!(
-                                "notify-folder-in-account",
-                                folder = label,
-                                account = account.config.email.clone()
-                            )
-                        } else {
-                            label
-                        };
-                        let id = folder.id;
-                        section.add(widget::settings::item(
-                            label,
-                            widget::toggler(self.settings.notify_folders.contains(&id))
-                                .on_toggle_maybe(
-                                    self.settings
-                                        .notifications
-                                        .then_some(move |on| Message::SetNotifyFolder(id, on)),
-                                ),
-                        ))
-                    },
-                )
-            });
-            let background = widget::settings::section()
-                .title(fl!("background"))
-                .add(widget::settings::item(
-                    fl!("run-in-background"),
-                    widget::toggler(self.settings.run_in_background)
-                        .on_toggle(Message::SetRunInBackground),
-                ))
-                .add(widget::settings::item(
-                    fl!("quit-app"),
-                    widget::button::standard(fl!("quit")).on_press(Message::Quit),
-                ))
-                .add(widget::settings::item(
-                    fl!("start-at-login"),
-                    // Starting hidden only makes sense when the app runs on.
-                    widget::toggler(crate::background::starts_at_login()).on_toggle_maybe(
-                        self.settings
-                            .run_in_background
-                            .then_some(Message::SetStartAtLogin),
-                    ),
-                ));
             return Some(
-                context_drawer::context_drawer(
-                    widget::column::with_capacity(6)
-                        .spacing(cosmic::theme::spacing().space_m)
-                        .push(self.accounts.iter().fold(
-                            widget::settings::section().title(fl!("accounts")),
-                            |section, account| {
-                                section.add(widget::settings::flex_item(
-                                    format!("{} — {}", account.title(), account.config.email),
-                                    widget::button::standard(fl!("edit"))
-                                        .on_press(Message::EditAccount(account.id)),
-                                ))
-                            },
-                        ))
-                        .push(section)
-                        .push_maybe(notify_folders)
-                        .push(background)
-                        .push(
-                            widget::settings::section()
-                                .title(fl!("appearance"))
-                                .add(widget::settings::item(
-                                    fl!("compact-list"),
-                                    widget::toggler(self.settings.compact_list)
-                                        .on_toggle(Message::SetCompactList),
-                                ))
-                                .add(widget::settings::item(
-                                    fl!("chat-view"),
-                                    widget::toggler(self.settings.chat_view)
-                                        .on_toggle(Message::SetChatView),
-                                ))
-                                .add(widget::settings::item(
-                                    fl!("composer-window"),
-                                    widget::toggler(self.settings.composer_window)
-                                        .on_toggle(Message::SetComposerWindow),
-                                ))
-                                .add(
-                                    widget::settings::item::builder(fl!("full-history"))
-                                        .description(fl!("full-history-hint"))
-                                        .toggler(
-                                            self.settings.full_history,
-                                            Message::SetFullHistory,
-                                        ),
-                                )
-                                .add(
-                                    widget::settings::item::builder(fl!("sender-logos"))
-                                        .description(fl!("sender-logos-hint"))
-                                        .toggler(
-                                            self.settings.sender_logos,
-                                            Message::SetSenderLogos,
-                                        ),
-                                )
-                                .add(widget::settings::item(
-                                    fl!("email-theme"),
-                                    widget::dropdown(
-                                        &self.email_theme_labels,
-                                        crate::settings::EmailTheme::ALL
-                                            .iter()
-                                            .position(|t| *t == self.settings.email_theme),
-                                        Message::SetEmailTheme,
-                                    ),
-                                )),
-                        )
-                        .push({
-                            let mut section = widget::settings::section().title(fl!("signature"));
-                            if self.accounts.len() > 1 {
-                                section = section.add(widget::settings::item(
-                                    fl!("account"),
-                                    widget::dropdown(
-                                        &self.account_labels,
-                                        Some(self.signature_account),
-                                        Message::SignatureAccount,
-                                    ),
-                                ));
-                            }
-                            section
-                                .add(
-                                    cosmic::iced::widget::text_editor(&self.signature_editor)
-                                        .on_action(Message::SignatureEdit)
-                                        .placeholder(fl!("signature-placeholder"))
-                                        .height(Length::Fixed(110.0)),
-                                )
-                                .add(widget::settings::item_row(vec![
-                                    widget::space::horizontal().into(),
-                                    widget::button::standard(fl!("save"))
-                                        .on_press(Message::SaveSignature)
-                                        .into(),
-                                ]))
-                        })
-                        .push({
-                            let trusted = self.settings.trusted_image_senders.len()
-                                + self.settings.trusted_image_domains.len();
-                            widget::settings::section().title(fl!("remote-images")).add(
-                                widget::settings::flex_item(
-                                    fl!("trusted-senders", count = trusted),
-                                    widget::button::standard(fl!("forget-all")).on_press_maybe(
-                                        (trusted > 0).then_some(Message::ForgetTrustedImages),
-                                    ),
-                                ),
-                            )
-                        }),
-                    Message::CloseDrawer,
-                )
-                .title(fl!("settings")),
+                context_drawer::context_drawer(self.settings_view(), Message::CloseDrawer)
+                    .title(fl!("settings")),
             );
         }
         let form = self.form.as_ref()?;
@@ -2421,6 +2259,8 @@ impl App {
                     self.dark_override.insert(id, !dark);
                 }
             }
+            Message::SettingsTab(entity) => self.settings_tabs.activate(entity),
+            Message::ToggleNotifyFolders => self.notify_folders_open = !self.notify_folders_open,
             Message::OpenAbout => {
                 self.form = None;
                 self.settings_open = false;
