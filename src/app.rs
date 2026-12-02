@@ -295,6 +295,10 @@ pub enum Message {
     /// A window has closed.
     WindowClosed(cosmic::iced::window::Id),
     SetRunInBackground(bool),
+    /// Typing in the chat view's reply bar.
+    QuickReplyEdit(String),
+    /// Send what is in the reply bar to everyone in the conversation.
+    QuickReplySend,
     /// A settings tab was picked.
     SettingsTab(settings_page::SettingsTab),
     /// Show or hide the list of folders that can notify.
@@ -565,6 +569,8 @@ pub struct App {
     composer_docked: bool,
     /// The open message was moved to its own window by hand.
     composer_popped: bool,
+    /// What is typed in the chat view's reply bar.
+    quick_reply: String,
     /// Older mail being downloaded: folder, cached, total.
     backfill: Option<(String, u32, u32)>,
     /// Messages shown dark (`true`) or light against the email colours
@@ -710,6 +716,7 @@ impl cosmic::Application for App {
             notify_folders_open: false,
             dark_override: HashMap::new(),
             backfill: None,
+            quick_reply: String::new(),
             composer_window: None,
             composer_docked: false,
             composer_popped: false,
@@ -1300,6 +1307,7 @@ impl cosmic::Application for App {
                         show_all: self.show_all_messages,
                         invite_answers: &self.invite_answers,
                         dark_override: &self.dark_override,
+                        quick_reply: &self.quick_reply,
                         dark_default: self.settings.email_theme.dark(cosmic::theme::is_dark()),
                         secure: &self.secure,
                     },
@@ -2243,6 +2251,28 @@ impl App {
                 )));
             }
             Message::Quit => return self.quit(),
+            Message::QuickReplyEdit(text) => self.quick_reply = text,
+            Message::QuickReplySend => {
+                let text = self.quick_reply.trim().to_owned();
+                let Some(latest) = self.conversation.last().map(|m| m.id) else {
+                    return Task::none();
+                };
+                if text.is_empty() {
+                    return Task::none();
+                }
+                // A reply to everyone, with the signature and quote, sent
+                // the usual way (undo window, outbox when offline).
+                let save = self.save_replaced_composer();
+                self.open_composer(ComposeKind::Reply(latest, ReplyKind::All));
+                let Some(composer) = &mut self.composer else {
+                    return save;
+                };
+                composer.begin_with(&text);
+                self.quick_reply.clear();
+                let send =
+                    cosmic::Application::update(self, Message::Composer(composer::Msg::Send));
+                return Task::batch([save, send]);
+            }
             Message::SetFullHistory(on) => {
                 self.settings.full_history = on;
                 self.settings.save();

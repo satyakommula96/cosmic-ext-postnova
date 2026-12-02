@@ -55,6 +55,8 @@ pub struct Html<'a> {
     /// Messages shown dark or light against the setting, and the setting.
     pub dark_override: &'a HashMap<MessageId, bool>,
     pub dark_default: bool,
+    /// What is typed in the chat view's reply bar.
+    pub quick_reply: &'a str,
 }
 use mail_core::compose::ReplyKind;
 
@@ -96,7 +98,11 @@ pub fn view<'a>(
                 page = page.push(chat_bubble(message, bodies.get(&message.id), html));
             }
         }
-        return widget::scrollable(page).height(Length::Fill).into();
+        // A reply bar under the conversation, as in chat apps.
+        return widget::column::with_capacity(2)
+            .push(widget::scrollable(page).height(Length::Fill))
+            .push(reply_bar(html.quick_reply))
+            .into();
     }
     // Collapsed messages are grouped into one card of compact rows; a long
     // run of them folds into an "N older messages" row until expanded.
@@ -932,6 +938,48 @@ fn text_tools<'a>(id: MessageId) -> Vec<Element<'a, Message>> {
         ),
         html_view::tool("edit-copy-symbolic", fl!("copy-all"), Message::CopyText(id)),
     ]
+}
+
+/// The chat view's reply bar: a rounded field and a send button; Enter
+/// sends to everyone in the conversation.
+fn reply_bar(text: &str) -> Element<'_, Message> {
+    let spacing = cosmic::theme::spacing();
+    let ready = !text.trim().is_empty();
+    let field = widget::container(
+        widget::text_input(fl!("reply-placeholder"), text)
+            .on_input(Message::QuickReplyEdit)
+            .on_submit(|_| Message::QuickReplySend)
+            .style(cosmic::theme::TextInput::Inline)
+            .width(Length::Fill),
+    )
+    .padding([spacing.space_xxxs, spacing.space_s])
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::custom(|theme| {
+        let cosmic = theme.cosmic();
+        let component = &cosmic.background(theme.transparent).component;
+        cosmic::iced::widget::container::Style {
+            background: Some(cosmic::iced::Color::from(component.base).into()),
+            border: cosmic::iced::Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: cosmic.background(theme.transparent).divider.into(),
+            },
+            ..Default::default()
+        }
+    }));
+    let send = widget::button::icon(icon::from_name("mail-send-symbolic"))
+        .class(cosmic::theme::Button::Suggested)
+        .on_press_maybe(ready.then_some(Message::QuickReplySend));
+    widget::container(
+        widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(field)
+            .push(send),
+    )
+    .padding([spacing.space_s, spacing.space_l])
+    .width(Length::Fill)
+    .into()
 }
 
 /// What signing and encryption tell about a message: a line with an icon,

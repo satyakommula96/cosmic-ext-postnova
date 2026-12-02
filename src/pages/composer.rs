@@ -825,6 +825,14 @@ impl Composer {
     }
 
     /// Whether discarding would lose anything typed.
+    /// Puts `text` at the start of the message, before the signature (the
+    /// chat view's reply bar).
+    pub fn begin_with(&mut self, text: &str) {
+        let rest = self.body.text();
+        self.body = text_editor::Content::with_text(&format!("{}{rest}", text.trim_end()));
+        self.dirty = true;
+    }
+
     pub fn is_blank(&self) -> bool {
         self.to.trim().is_empty()
             && self.subject.trim().is_empty()
@@ -1367,6 +1375,15 @@ mod tests {
         );
         assert_eq!(typed("2020-01-01 10:00"), None, "not in the past");
         assert_eq!(typed("soon"), None);
+    }
+
+    #[test]
+    fn reply_bar_text_goes_before_the_signature() {
+        let mut c = Composer::new(String::new(), &[], None, compose::Draft::default());
+        c.body = text_editor::Content::with_text("\n\n-- \nAda");
+        c.begin_with("Sounds good!  ");
+        assert_eq!(c.body.text(), "Sounds good!\n\n-- \nAda");
+        assert!(c.dirty);
     }
 
     #[test]

@@ -364,3 +364,4 @@ settings-general = General
 settings-privacy = Mail & privacy
 privacy = Privacy
 notify-folders-count = { $on } of { $all } folders notify
+reply-placeholder = Reply to everyone…
