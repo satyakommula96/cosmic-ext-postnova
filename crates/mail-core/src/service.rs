@@ -655,6 +655,10 @@ impl MailService {
                 self.outbox_wake.notify_one();
                 Ok(true)
             }
+            // Not queued: it may already have been delivered.
+            Err(e) if e.may_have_been_sent() => Err(Error::Message(format!(
+                "{e}. The message may have been sent anyway: check Sent before sending it again."
+            ))),
             Err(e) => Err(e),
         }
     }
@@ -712,10 +716,19 @@ impl MailService {
                     Err(e) => {
                         // Network trouble: try again, less and less often.
                         // A rejection waits for the user (Send now, or edit).
+                        // A send that broke part-way may have been delivered:
+                        // never repeated without the user.
                         let wait = if e.is_retryable() {
                             chrono::Duration::seconds((60_i64 << item.attempts.min(6)).min(3600))
                         } else {
                             chrono::Duration::days(365 * 100)
+                        };
+                        let note = if e.may_have_been_sent() {
+                            format!(
+                                "{e}. It may have been sent anyway: check Sent before Send now."
+                            )
+                        } else {
+                            e.to_string()
                         };
                         tracing::warn!(
                             id = item.id,
@@ -724,7 +737,7 @@ impl MailService {
                         );
                         let _ = self.db.lock().unwrap().queue_failed(
                             item.id,
-                            &e.to_string(),
+                            &note,
                             chrono::Utc::now() + wait,
                         );
                     }

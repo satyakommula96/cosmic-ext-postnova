@@ -337,6 +337,71 @@ mod tests {
     use super::*;
     use crate::config::guess_config;
 
+    /// A server that takes the whole message, then hangs up instead of
+    /// answering: the message may have been delivered, so it must not be
+    /// sent again by itself.
+    #[tokio::test]
+    async fn a_send_cut_off_after_the_data_is_not_retried() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"220 fake ESMTP\r\n").await.unwrap();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if in_data {
+                    if line == "." {
+                        return; // the message is in; hang up without a reply
+                    }
+                    continue;
+                }
+                let upper = line.to_ascii_uppercase();
+                let reply: &[u8] = if upper.starts_with("EHLO") {
+                    b"250-fake\r\n250 AUTH PLAIN\r\n"
+                } else if upper.starts_with("AUTH") {
+                    b"235 ok\r\n"
+                } else if upper.starts_with("DATA") {
+                    in_data = true;
+                    b"354 go on\r\n"
+                } else {
+                    b"250 ok\r\n"
+                };
+                write.write_all(reply).await.unwrap();
+            }
+        });
+        let mut account = guess_config("Me", "me@example.org");
+        account.smtp = crate::config::ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::None,
+        };
+        let out = Outgoing {
+            to: vec![Address {
+                name: None,
+                email: "you@example.org".into(),
+            }],
+            subject: "Hi".into(),
+            text: "Hello".into(),
+            ..Default::default()
+        };
+        let message = build(&account, &out).unwrap();
+        let credential = crate::imap::Credential::Password("secret".into());
+        let err = send(&account, &credential, &message).await.unwrap_err();
+        assert!(!err.is_retryable(), "{err}");
+        assert!(err.may_have_been_sent(), "{err}");
+
+        // Nobody listening: certainly not sent, so it is retried later.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        account.smtp.port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let err = send(&account, &credential, &message).await.unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        assert!(!err.may_have_been_sent(), "{err}");
+    }
+
     #[test]
     fn invitation_answers_carry_the_calendar_part() {
         let account = crate::config::guess_config("Bob", "bob@example.org");
