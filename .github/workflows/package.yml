@@ -1,10 +1,9 @@
 name: Package
 on:
-  # Every push to main leaves a .deb to download from the run's Artifacts;
-  # a version tag (v0.1.0) also attaches it to a release.
+  # Every push to main leaves a .deb to download from the run's Artifacts.
+  # Version tags are published by release.yml.
   push:
     branches: [main]
-    tags: ["v*"]
   # Or run it by hand from the Actions tab to get the .deb as an artifact.
   workflow_dispatch:
 
@@ -33,11 +32,3 @@ jobs:
         with:
           name: cosmic-mail-deb
           path: target/debian/*.deb
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" target/debian/*.deb --clobber

@@ -1,0 +1,68 @@
+name: Release
+# Pushing a version tag (just tag 0.2.0, then git push origin v0.2.0)
+# publishes a GitHub release with the .deb, an AppImage, the binaries and
+# their checksums.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned by checksum: a changed download fails the build.
+  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+  APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libexpat1-dev libfontconfig-dev libfreetype-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dist
+      - name: Debian package
+        run: just deb
+      - name: AppImage
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/appimagetool" "$APPIMAGETOOL_URL"
+          echo "$APPIMAGETOOL_SHA256  $RUNNER_TEMP/appimagetool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" just appimage
+      - name: Binaries and checksums
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p dist
+          tar czf "dist/cosmic-mail-$version-x86_64-linux.tar.gz" \
+            -C target/dist cosmic-mail cosmic-mail-applet \
+            -C ../../target xdgen \
+            -C .. resources LICENSE README.md
+          cp target/debian/*.deb target/appimage/*.AppImage dist/
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - name: Check the AppImage
+        run: |
+          image=$(ls dist/*.AppImage)
+          chmod +x "$image"
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$image" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/cosmic-mail
+          test -f squashfs-root/io.github.satyakommula96.CosmicMail.desktop
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/*
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "COSMIC Mail ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
