@@ -54,6 +54,18 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-02">
+      <description>
+        <p>Fixes and polish:</p>
+        <ul>
+          <li>Push mail starts right after adding an account, and the first mail in an empty inbox is announced</li>
+          <li>Offline is shown calmly with automatic retries, and mail syncs as soon as the network is back</li>
+          <li>A message whose sending was cut off is never sent twice</li>
+          <li>Chat view has a reply bar; settings are grouped in tabs; sharper large emails</li>
+          <li>Right-click menu on messages, more keyboard shortcuts, About page and header menu</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-02">
       <description>
         <p>First release.</p>
