@@ -35,12 +35,12 @@ coverage:
 
 install:
     install -Dm0755 {{target-dir}}/{{name}} {{bin-dst}}
-    install -Dm0644 res/{{appid}}.desktop {{desktop-dst}}
-    install -Dm0644 res/{{appid}}.metainfo.xml {{metainfo-dst}}
-    install -Dm0644 res/icons/hicolor/scalable/apps/{{appid}}.svg {{icon-dst}}
-    install -Dm0644 res/icons/hicolor/symbolic/apps/{{appid}}-symbolic.svg {{symbolic-dst}}
+    install -Dm0644 target/xdgen/app.desktop {{desktop-dst}}
+    install -Dm0644 target/xdgen/app.metainfo.xml {{metainfo-dst}}
+    install -Dm0644 resources/icons/hicolor/scalable/apps/{{appid}}.svg {{icon-dst}}
+    install -Dm0644 resources/icons/hicolor/symbolic/apps/{{appid}}-symbolic.svg {{symbolic-dst}}
     install -Dm0755 {{target-dir}}/{{applet}} {{applet-dst}}
-    install -Dm0644 res/{{appid}}.Applet.desktop {{applet-desktop-dst}}
+    install -Dm0644 target/xdgen/applet.desktop {{applet-desktop-dst}}
 
 uninstall:
     rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}} {{applet-dst}} {{applet-desktop-dst}}

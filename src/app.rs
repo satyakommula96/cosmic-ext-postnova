@@ -673,7 +673,7 @@ impl cosmic::Application for App {
             about: cosmic::widget::about::About::default()
                 .name(fl!("app-title"))
                 .icon(widget::icon::from_svg_bytes(include_bytes!(
-                    "../res/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg"
+                    "../resources/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg"
                 )))
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments(fl!("about-comments"))
@@ -1275,7 +1275,7 @@ impl cosmic::Application for App {
             )
             .push(
                 widget::button::icon(bundled_icon(include_bytes!(
-                    "../res/icons/toolbar/select-messages-symbolic.svg"
+                    "../resources/icons/toolbar/select-messages-symbolic.svg"
                 )))
                 .tooltip(fl!("select-messages"))
                 .selected(self.selecting)
@@ -1283,7 +1283,7 @@ impl cosmic::Application for App {
             )
             .push(
                 widget::button::icon(bundled_icon(include_bytes!(
-                    "../res/icons/toolbar/mark-all-read-symbolic.svg"
+                    "../resources/icons/toolbar/mark-all-read-symbolic.svg"
                 )))
                 .tooltip(fl!("mark-all-read"))
                 .on_press_maybe(

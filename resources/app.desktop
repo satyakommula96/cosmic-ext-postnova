@@ -9,3 +9,8 @@ Categories=Network;Email;COSMIC;
 Keywords=Email;Mail;IMAP;SMTP;
 MimeType=x-scheme-handler/mailto;
 StartupNotify=true
+Actions=compose;
+
+[Desktop Action compose]
+Name=New Message
+Exec=cosmic-mail --compose

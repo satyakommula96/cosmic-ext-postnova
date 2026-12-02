@@ -29,7 +29,7 @@ const RECENT: usize = 5;
 /// COSMIC Mail's own symbolic icon (an envelope): the icon theme's mail
 /// status icons are plain circles in COSMIC's theme.
 const ICON: &[u8] = include_bytes!(
-    "../../../res/icons/hicolor/symbolic/apps/io.github.satyakommula96.CosmicMail-symbolic.svg"
+    "../../../resources/icons/hicolor/symbolic/apps/io.github.satyakommula96.CosmicMail-symbolic.svg"
 );
 
 fn main() -> cosmic::iced::Result {

@@ -1,13 +1,14 @@
 [Desktop Entry]
 Name=COSMIC Mail
-Comment=Unread mail count; opens COSMIC Mail
+Comment=Unread mail in the panel
 Type=Application
 Exec=cosmic-mail-applet
-Icon=mail-unread-symbolic
+Icon=io.github.satyakommula96.CosmicMail-symbolic
 Terminal=false
 Categories=COSMIC;
 Keywords=COSMIC;Applet;Mail;Email;Unread;
 NoDisplay=true
 X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
 X-CosmicShrinkable=true
 X-OverflowPriority=10

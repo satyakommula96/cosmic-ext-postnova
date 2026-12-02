@@ -74,7 +74,7 @@ such as gnome-keyring needs to be running.
 | `src/` | The COSMIC application: sidebar, message list, reader |
 | `crates/mail-core/` | Accounts, sync, storage and sending (UI-independent) |
 | `i18n/` | Fluent translations |
-| `res/` | Desktop file, metainfo, icon |
+| `resources/` | Desktop entries and AppStream metadata (templates; `build.rs` adds translations into `target/xdgen/`), icons |
 
 ## License
 

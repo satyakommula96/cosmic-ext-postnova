@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.satyakommula96.CosmicMail</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>COSMIC Mail</name>
+  <summary>Read and send email</summary>
+  <developer id="io.github.satyakommula96">
+    <name>Satya Kommula</name>
+  </developer>
+  <description>
+    <p>
+      A native mail client for the COSMIC desktop, written in Rust with libcosmic. It keeps your
+      mail private and fast: messages are drawn without running any code from them, and
+      everything is cached locally for instant search.
+    </p>
+    <ul>
+      <li>IMAP accounts with push (IDLE), password or Google and Microsoft sign-in</li>
+      <li>HTML email drawn by a built-in renderer with no JavaScript, remote images blocked until allowed, and a dark mode</li>
+      <li>Conversations, search with operators, notifications with quick actions</li>
+      <li>Undo send, send later and an offline outbox</li>
+      <li>Calendar invitations with Accept, Maybe and Decline</li>
+      <li>PGP and S/MIME signing and encryption through GnuPG</li>
+      <li>Keeps checking for mail in the background, with a panel applet for unread mail</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.satyakommula96.CosmicMail.desktop</launchable>
+  <url type="homepage">https://github.com/satyakommula96/cosmic-mail</url>
+  <url type="bugtracker">https://github.com/satyakommula96/cosmic-mail/issues</url>
+  <url type="vcs-browser">https://github.com/satyakommula96/cosmic-mail</url>
+  <provides>
+    <id>com.system76.CosmicApplication</id>
+    <binary>cosmic-mail</binary>
+    <binary>cosmic-mail-applet</binary>
+    <mediatype>x-scheme-handler/mailto</mediatype>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>Network</category>
+    <category>Email</category>
+  </categories>
+  <keywords>
+    <keyword>Email</keyword>
+    <keyword>Mail</keyword>
+    <keyword>IMAP</keyword>
+    <keyword>SMTP</keyword>
+  </keywords>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-02">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

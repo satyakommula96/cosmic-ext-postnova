@@ -1012,12 +1012,12 @@ impl Composer {
             // Icons of our own: COSMIC's theme has no list icons, and a
             // "•" text button is too small to see.
             bundled_tool(
-                include_bytes!("../../res/icons/toolbar/list-bullet-symbolic.svg"),
+                include_bytes!("../../resources/icons/toolbar/list-bullet-symbolic.svg"),
                 fl!("bullet-list"),
                 Format::Bullets,
             ),
             bundled_tool(
-                include_bytes!("../../res/icons/toolbar/list-ordered-symbolic.svg"),
+                include_bytes!("../../resources/icons/toolbar/list-ordered-symbolic.svg"),
                 fl!("numbered-list"),
                 Format::Numbers,
             ),

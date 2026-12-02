@@ -75,6 +75,9 @@ strip = true
 [dev-dependencies]
 tempfile = "3.27.0"
 
+[build-dependencies]
+xdgen = "0.1"
+
 # Dependencies (Blitz, Stylo, vello, iced…) are optimized even in debug
 # builds: the email renderer is ~20x slower without it. Our own crates stay
 # unoptimized so they rebuild quickly.

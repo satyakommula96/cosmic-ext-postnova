@@ -1,4 +1,8 @@
 app-title = COSMIC Mail
+app-comment = Read and send email
+app-keywords = Email;Mail;IMAP;SMTP;
+applet-comment = Unread mail in the panel
+applet-keywords = COSMIC;Applet;Mail;Email;Unread;
 app-title-unread = COSMIC Mail ({ $count })
 all-inboxes = All Inboxes
 no-messages = No messages
