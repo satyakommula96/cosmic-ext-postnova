@@ -76,6 +76,17 @@
     <color type="primary" scheme_preference="dark">#3B2E8C</color>
   </branding>
   <releases>
+    <release version="0.2.1" date="2026-12-03">
+      <description>
+        <p>New and fixed:</p>
+        <ul>
+          <li>Import encryption keys: from a file in Settings or the composer, or with one click on a key someone emailed you</li>
+          <li>The composer's formatting toolbar wraps in a narrow window instead of hiding buttons behind a scrollbar</li>
+          <li>Start at login works inside the Flatpak sandbox (through the Background portal)</li>
+          <li>Fewer meaningless warnings in the log for newsletters with complex tables</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-03">
       <description>
         <p>Fixes:</p>
