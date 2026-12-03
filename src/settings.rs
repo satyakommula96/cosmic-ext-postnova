@@ -157,13 +157,76 @@ impl Settings {
             .ok()
     }
 
+    /// Stores the settings. The files are written on a thread of their own
+    /// (one per setting, which can take a while), the latest settings when
+    /// several saves come quickly.
     pub fn save(&self) {
+        if writer().send(Write::Save(Box::new(self.clone()))).is_err() {
+            self.write_now();
+        }
+    }
+
+    /// Waits (briefly) for saved settings to be written, before quitting.
+    pub fn flush() {
+        let (done, wait) = std::sync::mpsc::channel();
+        if writer().send(Write::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+
+    fn write_now(&self) {
         if let Some(config) = Self::config()
             && let Err(e) = self.write_entry(&config)
         {
             tracing::warn!("could not save settings: {e}");
         }
     }
+}
+
+enum Write {
+    Save(Box<Settings>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// The thread settings are written on.
+fn writer() -> &'static std::sync::mpsc::Sender<Write> {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<Write>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Write>();
+        let spawned = std::thread::Builder::new()
+            .name("settings".into())
+            .spawn(move || {
+                let mut next = receive.recv().ok();
+                while let Some(write) = next.take() {
+                    match write {
+                        Write::Save(mut settings) => {
+                            // Only the latest of saves made meanwhile.
+                            loop {
+                                match receive.try_recv() {
+                                    Ok(Write::Save(newer)) => settings = newer,
+                                    Ok(other) => {
+                                        next = Some(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            settings.write_now();
+                        }
+                        Write::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                    if next.is_none() {
+                        next = receive.recv().ok();
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("settings are written on the main thread: {e}");
+        }
+        send
+    })
 }
 
 #[cfg(test)]

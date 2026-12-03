@@ -43,10 +43,11 @@ fn slow_log_enabled() -> bool {
 
 /// Ends the process once Postnova's own work is done. Letting the windowing
 /// and graphics libraries tear down could crash (a segfault after the
-/// window closed); nothing of ours needs it: settings are saved as they
-/// change, the log is written straight to its file, and the database is
-/// consistent without being closed.
+/// window closed); nothing of ours needs it: settings still being written
+/// are waited for, the log is written straight to its file, and the
+/// database is consistent without being closed.
 fn exit_now() -> ! {
+    crate::settings::Settings::flush();
     tracing::info!("Postnova quitting");
     std::process::exit(0)
 }
@@ -508,6 +509,10 @@ pub enum Message {
     PageClick(MessageId),
     /// Left button up on a message body: a click, unless it became a drag.
     PageRelease(MessageId),
+    /// The renderer applied a selection to a page (render generation).
+    PageSelected(MessageId, u64, Result<mail_render::Selection, String>),
+    /// Copies the text selected in a rendered message.
+    CopySelection,
     /// The pointer left a message body.
     PageLeave(MessageId),
     /// Show a message as selectable text (a drag or a right click).
@@ -623,8 +628,10 @@ pub struct App {
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
     /// Where the left button went down on a message body: a click opens a
-    /// link, a drag switches the message to selectable text.
+    /// link, a drag selects text.
     press: Option<(MessageId, cosmic::iced::Point)>,
+    /// Text selected (or being selected) in a rendered message.
+    page_select: Option<PageSelect>,
     /// The open conversation's subject as selectable text, while selecting.
     subject_select: Option<(String, cosmic::iced::widget::text_editor::Content)>,
     /// Where the left button went down on the subject, and the pointer.
@@ -784,6 +791,7 @@ impl cosmic::Application for App {
             show_quoted: HashSet::new(),
             previews: HashMap::new(),
             select_text: HashMap::new(),
+            page_select: None,
             previews_requested: HashSet::new(),
             hover: None,
             press: None,
@@ -2052,13 +2060,73 @@ impl App {
             }
             Message::PageHover(id, point) => {
                 self.hover = Some((id, point));
+                let css = self.page_css(id, point);
+                if let (Some(select), Some((focus, _))) = (&mut self.page_select, css)
+                    && select.id == id
+                    && select.dragging
+                {
+                    select.focus = focus;
+                    return self.request_selection();
+                }
                 if let Some((pressed, start)) = self.press
                     && pressed == id
                     && start.distance(point) > DRAG_DISTANCE
                 {
                     self.press = None;
-                    self.show_selectable(id);
+                    // A rendered page selects where dragged; the simple
+                    // view becomes selectable text.
+                    let Some(((anchor, generation), (focus, _))) =
+                        self.page_css(id, start).zip(css)
+                    else {
+                        self.show_selectable(id);
+                        return Task::none();
+                    };
+                    let clear = self.clear_selection();
+                    self.page_select = Some(PageSelect {
+                        id,
+                        generation,
+                        anchor,
+                        focus,
+                        dragging: true,
+                        busy: false,
+                        stale: false,
+                        text: None,
+                    });
+                    return Task::batch([clear, self.request_selection()]);
                 }
+            }
+            Message::PageSelected(id, generation, result) => {
+                let mut text = None;
+                if let Ok(selection) = result {
+                    if let Some(PageState::Ready(page)) = self.pages.get_mut(&id)
+                        && page.generation == generation
+                    {
+                        page.apply_patches(selection.patches);
+                    }
+                    text = Some(selection.text);
+                }
+                if let Some(select) = &mut self.page_select
+                    && select.id == id
+                    && select.generation == generation
+                {
+                    select.busy = false;
+                    if let Some(text) = text {
+                        select.text = text;
+                    }
+                    if select.stale {
+                        return self.request_selection();
+                    }
+                }
+            }
+            Message::CopySelection => {
+                let Some(text) = self.page_select.as_ref().and_then(|s| s.text.clone()) else {
+                    return Task::none();
+                };
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!("text-copied")))
+                    .map(cosmic::Action::App);
+                return Task::batch([cosmic::iced::clipboard::write(text), toast]);
             }
             Message::PageClick(id) => {
                 self.press = self
@@ -2070,8 +2138,22 @@ impl App {
                 if self.press.is_some_and(|(pressed, _)| pressed == id) {
                     self.press = None;
                 }
+                // The button may be let go outside: the selection stays.
+                if let Some(select) = &mut self.page_select
+                    && select.id == id
+                {
+                    select.dragging = false;
+                }
             }
             Message::SelectText(id) => self.show_selectable(id),
+            Message::PageRightClick(id)
+                if self
+                    .page_select
+                    .as_ref()
+                    .is_some_and(|s| s.id == id && s.text.is_some()) =>
+            {
+                return cosmic::Application::update(self, Message::CopySelection);
+            }
             Message::PageRightClick(id) => {
                 let Some((_, point)) = self.hover.filter(|(h, _)| *h == id) else {
                     self.show_selectable(id);
@@ -2145,33 +2227,37 @@ impl App {
                 }
             }
             Message::PageRelease(id) => {
+                // The end of a drag: the text stays selected.
+                if let Some(select) = &mut self.page_select
+                    && select.id == id
+                    && select.dragging
+                {
+                    select.dragging = false;
+                    self.press = None;
+                    return Task::none();
+                }
                 // Only a click (not a drag) on a rendered page opens a link.
                 if self.press.take().is_none_or(|(pressed, _)| pressed != id) {
                     return Task::none();
                 }
-                let Some((hovered, point)) = self.hover else {
-                    return Task::none();
+                // A click lets go of selected text.
+                let clear = self.clear_selection();
+                let Some((hovered, point)) = self.hover.filter(|(h, _)| *h == id) else {
+                    return clear;
                 };
-                if hovered != id {
-                    return Task::none();
-                }
                 // The page may be shown scaled down to fit the pane, or
                 // smaller than laid out (painted at a lower scale).
-                let factor = match self.pages.get(&id) {
-                    Some(PageState::Ready(page)) if !self.simple_view.contains(&id) => {
-                        page.css_width
-                            / page.display_width(self.sheet_width(), self.fit_width.contains(&id))
-                    }
-                    _ => return Task::none(),
+                let Some(((x, y), _)) = self.page_css(hovered, point) else {
+                    return clear;
                 };
-                let (x, y) = (point.x * factor, point.y * factor);
                 let renderer = self.renderer.clone();
-                return cosmic::task::future(async move {
+                let link = cosmic::task::future(async move {
                     match renderer.link_at(id as u64, x, y).await {
                         Some(url) => Message::OpenLink(url),
                         None => Message::Done(Ok(())),
                     }
                 });
+                return Task::batch([clear, link]);
             }
             Message::PageRendered(id, options, result) => {
                 let wanted = matches!(
@@ -2184,6 +2270,10 @@ impl App {
                 }
                 match result {
                     Ok(page) => {
+                        // A selection in the previous render is gone.
+                        if self.page_select.as_ref().is_some_and(|s| s.id == id) {
+                            self.page_select = None;
+                        }
                         self.pages
                             .insert(id, PageState::Ready(ReadyPage::new(page)));
                     }
@@ -2691,6 +2781,12 @@ impl App {
                         let body = service.body(summary.id).await.map_err(|e| e.to_string());
                         Message::EditDraft(summary, body)
                     });
+                }
+                // A message being written in the pane moves to a window of
+                // its own (as typed), so the one clicked shows.
+                if self.composer.is_some() && self.composer_window.is_none() {
+                    self.composer_docked = false;
+                    self.composer_popped = true;
                 }
                 let previous = self.selected.replace(id);
                 if previous != Some(id) {
@@ -3746,5 +3842,77 @@ impl App {
             .push(pane(reader).width(Length::Fill))
             .padding(PANES_PADDING);
         widget::toaster::toaster(&self.toasts, row)
+    }
+}
+
+/// Text selected in a rendered message: from where a drag started to where
+/// the pointer went (CSS pixels of render `generation`).
+struct PageSelect {
+    id: MessageId,
+    generation: u64,
+    anchor: (f32, f32),
+    focus: (f32, f32),
+    /// The button is still down.
+    dragging: bool,
+    /// A selection is with the renderer; `stale` when the pointer moved
+    /// since, so the latest is asked for when it is done.
+    busy: bool,
+    stale: bool,
+    text: Option<String>,
+}
+
+impl App {
+    /// A pointer position over message `id`'s rendered page, in its CSS
+    /// pixels, and the render's generation.
+    fn page_css(&self, id: MessageId, point: cosmic::iced::Point) -> Option<((f32, f32), u64)> {
+        match self.pages.get(&id) {
+            Some(PageState::Ready(page)) if !self.simple_view.contains(&id) => {
+                let factor = page.css_width
+                    / page.display_width(self.sheet_width(), self.fit_width.contains(&id));
+                Some(((point.x * factor, point.y * factor), page.generation))
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks the renderer for the current selection, unless one is on its
+    /// way (the latest is asked for when it arrives).
+    fn request_selection(&mut self) -> Task<Message> {
+        let Some(select) = &mut self.page_select else {
+            return Task::none();
+        };
+        if select.busy {
+            select.stale = true;
+            return Task::none();
+        }
+        select.busy = true;
+        select.stale = false;
+        let (id, generation) = (select.id, select.generation);
+        let span = (select.anchor, select.focus);
+        let renderer = self.renderer.clone();
+        cosmic::task::future(async move {
+            Message::PageSelected(
+                id,
+                generation,
+                renderer.select(id as u64, generation, Some(span)).await,
+            )
+        })
+    }
+
+    /// Lets go of selected text, painting its highlight away.
+    fn clear_selection(&mut self) -> Task<Message> {
+        let Some(select) = self.page_select.take() else {
+            return Task::none();
+        };
+        let renderer = self.renderer.clone();
+        cosmic::task::future(async move {
+            Message::PageSelected(
+                select.id,
+                select.generation,
+                renderer
+                    .select(select.id as u64, select.generation, None)
+                    .await,
+            )
+        })
     }
 }

@@ -26,6 +26,8 @@ pub enum Shortcut {
     Search,
     Refresh,
     SelectAll,
+    /// Copies text selected in a message.
+    Copy,
     /// The n-th combined folder (Inbox, Sent, Archive, Junk, Trash, Drafts).
     Folder(u8),
     CloseMessage,
@@ -97,6 +99,7 @@ const BINDINGS: &[Binding] = &[
     b(Plain, N(Named::F5), Shortcut::Refresh),
     b(Ctrl, Char("r"), Shortcut::Refresh),
     b(Ctrl, Char("a"), Shortcut::SelectAll),
+    b(Ctrl, Char("c"), Shortcut::Copy),
     b(Alt, Char("1"), Shortcut::Folder(1)),
     b(Alt, Char("2"), Shortcut::Folder(2)),
     b(Alt, Char("3"), Shortcut::Folder(3)),
@@ -117,7 +120,7 @@ impl Shortcut {
     /// Works while a text field has the keyboard (typing a message or a
     /// search). Plain keys never do; Ctrl+A selects text there.
     fn while_typing(self, mods: Mods) -> bool {
-        mods != Plain && self != Shortcut::SelectAll
+        mods != Plain && !matches!(self, Shortcut::SelectAll | Shortcut::Copy)
     }
 
     fn describe(self) -> String {
@@ -138,6 +141,7 @@ impl Shortcut {
             Self::Search => fl!("search-placeholder"),
             Self::Refresh => fl!("refresh"),
             Self::SelectAll => fl!("select-all"),
+            Self::Copy => fl!("copy-selection"),
             Self::Folder(_) => fl!("shortcut-folders"),
             Self::CloseMessage => fl!("shortcut-close-message"),
             Self::Settings => fl!("settings"),

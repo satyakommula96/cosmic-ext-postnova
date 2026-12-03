@@ -26,17 +26,28 @@ pub struct ReadyPage {
     /// Logical (CSS) size of the whole page.
     pub width: f32,
     pub height: f32,
-    /// Painted strips from the top, with their logical heights.
-    pub tiles: Vec<(widget::image::Handle, f32)>,
+    /// Painted strips from the top.
+    pub tiles: Vec<Tile>,
+    /// Logical width of strips without wide content (the pane's width when
+    /// rendered).
+    pub narrow_width: f32,
     /// Strips below `tiles` are still to be painted.
     pub more: bool,
     /// A request for more strips is on its way.
     pub painting: bool,
     pub blocked: usize,
     pub truncated: bool,
-    /// Physical width and scale, for turning strips into images.
-    physical_width: u32,
+    /// Scale the strips were painted at.
     scale: f32,
+}
+
+/// A painted strip, in logical pixels.
+pub struct Tile {
+    pub handle: widget::image::Handle,
+    pub width: f32,
+    pub height: f32,
+    /// Holds content wider than the pane: it scrolls sideways on its own.
+    pub wide: bool,
 }
 
 impl ReadyPage {
@@ -52,11 +63,16 @@ impl ReadyPage {
             width: page.width as f32 / scale,
             height: page.height as f32 / scale,
             tiles: Vec::with_capacity(page.tiles.len()),
+            narrow_width: page
+                .tiles
+                .iter()
+                .find(|t| !t.wide)
+                .map_or(page.width, |t| t.width) as f32
+                / scale,
             more: page.more,
             painting: false,
             blocked: page.blocked,
             truncated: page.truncated,
-            physical_width: page.width,
             scale,
         };
         ready.push_tiles(page.tiles);
@@ -69,31 +85,78 @@ impl ReadyPage {
     }
 
     fn push_tiles(&mut self, tiles: Vec<mail_render::Strip>) {
-        for (pixels, h) in tiles {
+        for strip in tiles {
             // The renderer keeps no copy, so the pixels move without one.
-            let pixels = std::sync::Arc::try_unwrap(pixels).unwrap_or_else(|p| (*p).clone());
-            self.tiles.push((
-                widget::image::Handle::from_rgba(self.physical_width, h, pixels),
-                h as f32 / self.scale,
-            ));
+            let pixels = std::sync::Arc::try_unwrap(strip.pixels).unwrap_or_else(|p| (*p).clone());
+            self.tiles.push(Tile {
+                handle: widget::image::Handle::from_rgba(strip.width, strip.height, pixels),
+                width: strip.width as f32 / self.scale,
+                height: strip.height as f32 / self.scale,
+                wide: strip.wide,
+            });
+            if !strip.wide {
+                self.narrow_width = strip.width as f32 / self.scale;
+            }
+        }
+    }
+
+    /// Puts repainted rows (the text selection changed) into the strips.
+    pub fn apply_patches(&mut self, patches: Vec<mail_render::Patch>) {
+        for patch in patches {
+            let Some(tile) = self.tiles.get_mut(patch.strip) else {
+                continue;
+            };
+            let widget::image::Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } = &tile.handle
+            else {
+                continue;
+            };
+            let (width, height) = (*width, *height);
+            if width != patch.width || patch.top + patch.height > height {
+                continue;
+            }
+            let mut copy = pixels.to_vec();
+            let start = (patch.top * width * 4) as usize;
+            let Some(rows) = copy.get_mut(start..start + patch.pixels.len()) else {
+                continue;
+            };
+            rows.copy_from_slice(&patch.pixels);
+            tile.handle = widget::image::Handle::from_rgba(width, height, copy);
         }
     }
 
     /// Logical height not painted yet.
     fn unpainted(&self) -> f32 {
-        let painted: f32 = self.tiles.iter().map(|(_, h)| h).sum();
+        let painted: f32 = self.tiles.iter().map(|t| t.height).sum();
         (self.height - painted).max(0.0)
     }
 }
 
 impl ReadyPage {
-    /// Width the page is shown at: its own width (100%), or narrower when
-    /// fitted to the pane.
+    /// Width the whole page (its widest strip) is shown at: its own width
+    /// (100%, wide stretches scrolling sideways), or narrower when fitted
+    /// to the pane.
     pub fn display_width(&self, available: f32, fit_width: bool) -> f32 {
         if fit_width {
             self.width.min(available.max(200.0))
         } else {
             self.width
+        }
+    }
+
+    /// Width of the sheet in the reader: at 100% only wide stretches go
+    /// past the pane's width, and they scroll inside it.
+    fn sheet_width(&self, available: f32, fit_width: bool) -> f32 {
+        if fit_width {
+            self.display_width(available, true)
+        } else {
+            self.narrow_width
+                .min(self.width)
+                .max(self.width.min(available.max(200.0)))
         }
     }
 
@@ -200,9 +263,16 @@ pub fn view<'a>(
             tools.extend(extra_tools);
             column = column.push(toolbar(tools));
 
-            // Never wider than the pane: wide layouts are scaled down.
-            let shown = page.display_width(available, fit_width);
-            let factor = shown / page.width;
+            // 100%: the page as painted; stretches wider than the pane
+            // (wide tables) scroll sideways on their own. Fitted: the whole
+            // page is scaled down to the pane.
+            let fitted = fit_width && page.is_wide(available);
+            let factor = if fitted {
+                page.display_width(available, true) / page.width
+            } else {
+                1.0
+            };
+            let sheet_width = page.sheet_width(available, fitted);
             // At 100%, pixels are drawn as painted: smoothing would blur the
             // whole page when the sheet sits at a fractional position.
             // Scaled down to fit (or painted below the screen's scale), it
@@ -212,28 +282,52 @@ pub fn view<'a>(
             } else {
                 cosmic::iced::widget::image::FilterMethod::Linear
             };
-            let mut sheet =
-                widget::column::with_capacity(page.tiles.len() + 1).width(Length::Fixed(shown));
-            for (handle, height) in &page.tiles {
-                sheet = sheet.push(
-                    widget::image(handle.clone())
-                        .width(Length::Fixed(shown))
-                        .height(Length::Fixed(height * factor))
-                        .content_fit(cosmic::iced::ContentFit::Fill)
-                        .filter_method(filter),
-                );
+            // Runs of strips that scroll together (or not at all). Each
+            // reports the pointer from the page's top-left, scrolled
+            // sideways or not, for finding links and selecting.
+            let mut sheet = widget::column::with_capacity(page.tiles.len() + 1)
+                .width(Length::Fixed(sheet_width));
+            let mut top = 0.0;
+            let mut tiles = page.tiles.iter().peekable();
+            while let Some(first) = tiles.next() {
+                let wide = first.wide && !fitted;
+                let mut run = vec![first];
+                while let Some(next) = tiles.next_if(|t| t.wide == first.wide) {
+                    run.push(next);
+                }
+                let mut strips = widget::column::with_capacity(run.len());
+                let mut height = 0.0;
+                for tile in run {
+                    strips = strips.push(
+                        widget::image(tile.handle.clone())
+                            .width(Length::Fixed(tile.width * factor))
+                            .height(Length::Fixed(tile.height * factor))
+                            .content_fit(cosmic::iced::ContentFit::Fill)
+                            .filter_method(filter),
+                    );
+                    height += tile.height * factor;
+                }
+                let offset = top;
+                let tracked = cosmic::iced::widget::mouse_area(strips).on_move(move |p| {
+                    Message::PageHover(id, cosmic::iced::Point::new(p.x, p.y + offset))
+                });
+                sheet = sheet.push(if wide {
+                    Element::from(widget::scrollable::horizontal(tracked).width(Length::Fill))
+                } else {
+                    Element::from(tracked)
+                });
+                top += height;
             }
             // The rest of a long page is still being painted: hold its
             // place so the scrollbar and the layout below do not jump.
             if page.more {
                 sheet = sheet.push(
                     widget::Space::new()
-                        .width(Length::Fixed(shown))
+                        .width(Length::Fixed(sheet_width))
                         .height(Length::Fixed(page.unpainted() * factor)),
                 );
             }
             let clickable = cosmic::iced::widget::mouse_area(sheet)
-                .on_move(move |p| Message::PageHover(id, p))
                 .on_press(Message::PageClick(id))
                 .on_release(Message::PageRelease(id))
                 .on_exit(Message::PageLeave(id))
@@ -256,14 +350,7 @@ pub fn view<'a>(
                     }
                 }))
                 .padding(0);
-            // At actual size a wide email scrolls sideways; the vertical
-            // wheel still scrolls the page.
-            // 100% (the default): a wide email scrolls sideways too.
-            column = if !fit_width && page.is_wide(available) {
-                column.push(widget::scrollable::horizontal(paper).width(Length::Fill))
-            } else {
-                column.push(paper)
-            };
+            column = column.push(paper);
             if page.truncated {
                 column = column.push(widget::text::caption(fl!("page-truncated")));
             }

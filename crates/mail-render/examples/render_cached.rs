@@ -26,12 +26,7 @@ async fn main() {
             .unwrap();
         println!("{}x{}", page.width, page.height);
         if let Some((_, path)) = &dump {
-            let bytes: Vec<u8> = page
-                .tiles
-                .iter()
-                .flat_map(|(t, _)| t.iter().copied())
-                .collect();
-            std::fs::write(path, bytes).unwrap();
+            std::fs::write(path, padded(&page)).unwrap();
         }
         return;
     }
@@ -102,7 +97,7 @@ async fn main() {
                 let sum = page
                     .tiles
                     .iter()
-                    .flat_map(|(t, _)| t.iter())
+                    .flat_map(|t| t.pixels.iter())
                     .fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
                         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
                     });
@@ -113,14 +108,7 @@ async fn main() {
                 if let Some((n, path)) = &dump
                     && *n == index
                 {
-                    std::fs::write(
-                        path,
-                        page.tiles
-                            .iter()
-                            .flat_map(|(t, _)| t.iter().copied())
-                            .collect::<Vec<u8>>(),
-                    )
-                    .unwrap();
+                    std::fs::write(path, padded(&page)).unwrap();
                     println!("wrote {path} ({}x{})", page.width, page.height);
                 }
             }
@@ -136,4 +124,19 @@ async fn main() {
         total_ms.checked_div(ok).unwrap_or(0),
         total_first_ms.checked_div(ok).unwrap_or(0)
     );
+}
+
+/// The page's strips as one `page.width`-wide RGBA image (narrow strips
+/// padded with grey, to show where wide stretches start and stop).
+fn padded(page: &mail_render::Page) -> Vec<u8> {
+    let mut out = Vec::new();
+    for strip in &page.tiles {
+        for row in strip.pixels.chunks_exact(strip.width as usize * 4) {
+            out.extend_from_slice(row);
+            for _ in strip.width..page.width {
+                out.extend_from_slice(&[128, 128, 128, 255]);
+            }
+        }
+    }
+    out
 }
