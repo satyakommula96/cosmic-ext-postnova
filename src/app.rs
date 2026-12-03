@@ -366,6 +366,8 @@ pub enum Message {
     OpenLink(String),
     Compose(ComposeKind),
     Composer(composer::Msg),
+    /// What the keyring says for the message being written.
+    KeysChecked(composer::KeyCheck, (bool, String)),
     /// The result of sending the outbox message of this generation: its
     /// account, and whether it was kept for later (no connection).
     Sent(u64, Result<(AccountId, bool), String>),
@@ -535,6 +537,8 @@ pub struct App {
     server_searching: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
+    /// The keyring lookup under way for the composer, if any.
+    key_check_pending: Option<composer::KeyCheck>,
     /// Signature editor in settings, and which account it is for.
     confirm_unsubscribe: Option<MessageId>,
     signature_editor: cosmic::iced::widget::text_editor::Content,
@@ -680,6 +684,7 @@ impl cosmic::Application for App {
             show_help: false,
             server_searching: false,
             compose_gen: 0,
+            key_check_pending: None,
             confirm_unsubscribe: None,
             signature_editor: cosmic::iced::widget::text_editor::Content::new(),
             signature_account: 0,
@@ -1741,13 +1746,47 @@ impl App {
                     .map(cosmic::Action::App);
                 return Task::batch([save, toast, self.show_window()]);
             }
+            Message::KeysChecked(check, note) => {
+                if self.key_check_pending.as_ref() == Some(&check) {
+                    self.key_check_pending = None;
+                }
+                // Only the answer for the message as it still stands.
+                if let Some(composer) = &mut self.composer
+                    && key_check(&self.accounts, composer).as_ref() == Some(&check)
+                {
+                    composer.key_note = Some(note);
+                }
+            }
             Message::Composer(msg) => {
                 let address_edit = matches!(
                     msg,
                     composer::Msg::To(_) | composer::Msg::Cc(_) | composer::Msg::Bcc(_)
                 );
+                let mut tasks = Vec::new();
                 if let Some(composer) = &mut self.composer {
+                    let keys_before = key_check(&self.accounts, composer);
                     composer.update(msg);
+                    // Signing or encrypting: look the keys up again when what
+                    // they depend on changed (or no answer is shown yet).
+                    let keys = key_check(&self.accounts, composer);
+                    if keys != keys_before {
+                        composer.key_note = None;
+                    }
+                    if let Some(check) = keys
+                        && composer.key_note.is_none()
+                        && self.key_check_pending.as_ref() != Some(&check)
+                    {
+                        self.key_check_pending = Some(check.clone());
+                        tasks.push(cosmic::task::future(async move {
+                            let note = tokio::task::spawn_blocking({
+                                let check = check.clone();
+                                move || check.run()
+                            })
+                            .await
+                            .unwrap_or_else(|e| (true, e.to_string()));
+                            Message::KeysChecked(check, note)
+                        }));
+                    }
                     if address_edit {
                         // Suggest people as an address is typed.
                         composer.suggestions = match (composer.address_query(), &self.service) {
@@ -1768,12 +1807,13 @@ impl App {
                         // Save once typing pauses.
                         self.compose_gen += 1;
                         let generation = self.compose_gen;
-                        return cosmic::task::future(async move {
+                        tasks.push(cosmic::task::future(async move {
                             tokio::time::sleep(AUTOSAVE_AFTER).await;
                             Message::AutoSave(generation)
-                        });
+                        }));
                     }
                 }
+                return Task::batch(tasks);
             }
             Message::Sent(generation, result) => {
                 let Some(index) = self.outbox.iter().position(|o| o.generation == generation)
@@ -3114,6 +3154,13 @@ async fn pick_files() -> Result<Vec<mail_core::models::OutgoingAttachment>, Stri
 /// The search field, so a shortcut can focus it.
 fn search_id() -> widget::Id {
     widget::Id::new("message-search")
+}
+
+/// The keyring lookup the composer's signing/encryption choice needs.
+fn key_check(accounts: &[Account], composer: &composer::Composer) -> Option<composer::KeyCheck> {
+    let id = composer.account_id()?;
+    let me = &accounts.iter().find(|a| a.id == id)?.config.email;
+    composer.key_check(me)
 }
 
 #[cfg(test)]

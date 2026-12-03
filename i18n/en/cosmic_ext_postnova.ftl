@@ -333,6 +333,12 @@ secure-expired = Signed by { $signer }, but the key has expired or was revoked.
 secure-no-key = Signed, but the signer's key ({ $key }) is not in your keyring.
 secure-check-failed = The signature could not be checked: { $error }
 sign-or-encrypt = Sign or encrypt
+keys-checking = Checking keys…
+keys-no-gpg = { $program } is not installed, so messages cannot be signed or encrypted here.
+keys-no-own-secret = You have no key of your own for { $email }, so the message cannot be signed. Create one in a key manager such as Kleopatra or Seahorse (or run: gpg --quick-generate-key { $email }), or import yours.
+keys-no-own-public = Your own key for { $email } is missing, so you could not read the copy kept in Sent. Create or import a key for this address.
+keys-missing = No key for { $emails }: they could not read an encrypted message. Import their public key, or send without encryption.
+keys-ok = Keys found for everyone.
 search-results = Search results
 unread-count = { $count ->
     [one] 1 unread

@@ -62,6 +62,7 @@
           <li>Mail that arrives while push mail is reconnecting is no longer missed</li>
           <li>Replies to your messages are grouped with them in other people's email apps: sent mail now carries a Message-ID</li>
           <li>When the server refuses part of a request, it is reported instead of passing for success, so cached mail is no longer dropped by mistake and failed flag changes are not shown as done</li>
+          <li>When signing or encrypting, the composer tells you right away which keys are missing and how to add them, instead of failing on Send</li>
         </ul>
       </description>
     </release>

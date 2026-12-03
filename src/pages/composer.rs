@@ -233,6 +233,9 @@ pub struct Composer {
     references: Vec<String>,
     pub sending: bool,
     pub error: Option<String>,
+    /// What the keyring says about signing and encrypting this message:
+    /// (problem, text). Filled by the app after [`Composer::key_check`].
+    pub key_note: Option<(bool, String)>,
     /// Message-ID of this message's draft; stable so saving replaces it.
     pub draft_id: String,
     /// When the draft was last saved to the server.
@@ -277,7 +280,71 @@ pub enum AddressField {
     Bcc,
 }
 
+/// What to look up in the keyring for a message about to be signed or
+/// encrypted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCheck {
+    scheme: mail_core::crypto::Scheme,
+    sign: bool,
+    encrypt: bool,
+    me: String,
+    recipients: Vec<String>,
+}
+
+impl KeyCheck {
+    /// Asks GnuPG (blocking: run off the UI thread). Returns (problem, text).
+    pub fn run(&self) -> (bool, String) {
+        use mail_core::crypto::{Gpg, Scheme};
+        let gpg = Gpg::default();
+        if !gpg.available(self.scheme) {
+            let program = match self.scheme {
+                Scheme::Pgp => "GnuPG (gpg)",
+                Scheme::Smime => "GnuPG S/MIME (gpgsm)",
+            };
+            return (true, fl!("keys-no-gpg", program = program));
+        }
+        if self.sign && !gpg.has_secret_key(self.scheme, &self.me) {
+            return (true, fl!("keys-no-own-secret", email = self.me.clone()));
+        }
+        if self.encrypt {
+            if !gpg
+                .missing_keys(self.scheme, std::slice::from_ref(&self.me))
+                .is_empty()
+            {
+                return (true, fl!("keys-no-own-public", email = self.me.clone()));
+            }
+            let missing = gpg.missing_keys(self.scheme, &self.recipients);
+            if !missing.is_empty() {
+                return (true, fl!("keys-missing", emails = missing.join(", ")));
+            }
+        }
+        (false, fl!("keys-ok"))
+    }
+}
+
 impl Composer {
+    /// What to check in the keyring, when signing or encrypting is chosen.
+    pub fn key_check(&self, me: &str) -> Option<KeyCheck> {
+        if !self.sign && !self.encrypt {
+            return None;
+        }
+        let mut recipients: Vec<String> = [&self.to, &self.cc, &self.bcc]
+            .into_iter()
+            .flat_map(|field| compose::parse_addresses(field).unwrap_or_default())
+            .map(|a| a.email)
+            .filter(|e| !e.eq_ignore_ascii_case(me))
+            .collect();
+        recipients.sort_unstable_by_key(|e| e.to_lowercase());
+        recipients.dedup_by_key(|e| e.to_lowercase());
+        Some(KeyCheck {
+            scheme: self.scheme,
+            sign: self.sign,
+            encrypt: self.encrypt,
+            me: me.to_owned(),
+            recipients,
+        })
+    }
+
     /// A composer for `draft`, sending from `from` (or the first account).
     /// A composer for `draft` with the sending account's signature added.
     pub fn new(title: String, accounts: &[Account], from: Option<AccountId>, draft: Draft) -> Self {
@@ -321,6 +388,7 @@ impl Composer {
             references: draft.references,
             sending: false,
             error: None,
+            key_note: None,
             draft_id: new_draft_id(
                 accounts
                     .get(account)
@@ -1284,6 +1352,16 @@ impl Composer {
                 )
                 .padding([spacing.space_xs, spacing.space_m]),
             );
+            if self.sign || self.encrypt {
+                let note: Element<'_, Msg> = match &self.key_note {
+                    Some((true, text)) => widget::warning(text.as_str()).into(),
+                    Some((false, text)) => widget::text::caption(text.as_str()).into(),
+                    None => widget::text::caption(fl!("keys-checking")).into(),
+                };
+                card = card.push(widget::container(note).padding(
+                    cosmic::iced::Padding::from([0, spacing.space_m]).bottom(spacing.space_xs),
+                ));
+            }
         }
         card = card.push(divider()).push(footer);
 
