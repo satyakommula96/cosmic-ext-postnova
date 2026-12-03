@@ -13,8 +13,6 @@ A lightweight email client for the [COSMIC™](https://system76.com/cosmic) desk
 > Postnova is an independent project. It is not affiliated with, endorsed by, or official
 > software of System76; COSMIC™ is a trademark of System76, used here only to name the desktop
 > Postnova is made for ([trademark policy](https://github.com/pop-os/cosmic-epoch/blob/master/TRADEMARK.md)).
-> It was first released as "COSMIC Mail" and renamed to follow that policy; data from it is moved
-> over on first start.
 
 > **Status:** in active development and usable day to day: IMAP accounts (password, Google or
 > Microsoft sign-in) with push, a native HTML renderer, conversations, search with operators,

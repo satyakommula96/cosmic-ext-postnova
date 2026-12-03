@@ -50,8 +50,6 @@ Description: Email client for the COSMIC(TM) desktop
  Passwords are kept in the desktop keyring (Secret Service), so a keyring
  such as gnome-keyring must be running.
  .
- Formerly called COSMIC Mail; data from it is moved over on first start.
- .
  Includes a panel applet with the unread count (Settings > Desktop >
  Panel > Applets).
 EOF
