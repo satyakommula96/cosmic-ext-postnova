@@ -19,7 +19,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [dependencies.libcosmic]
-git = "https://github.com/pop-os/libcosmic.git"
-rev = "12ae9ef3a8b9e36e6fb8459444341b680c2ccc7a"
+# The same source cosmic-panel-config uses for cosmic-config (pinned by
+# Cargo.lock), so one copy of libcosmic is built and the offline Flatpak
+# build can map every git source.
+git = "https://github.com/pop-os/libcosmic"
 default-features = false
 features = ["applet", "applet-token", "tokio", "wayland"]

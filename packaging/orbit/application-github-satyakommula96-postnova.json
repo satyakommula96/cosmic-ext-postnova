@@ -1,0 +1,9 @@
+{
+  "category": "applications",
+  "name": "Postnova",
+  "description": "A fast email client for the COSMIC™ desktop: push mail, conversations, offline sending, OpenPGP and a panel applet.",
+  "repo": "https://github.com/satyakommula96/postnova",
+  "icon": "https://raw.githubusercontent.com/satyakommula96/postnova/HEAD/resources/icons/hicolor/scalable/apps/io.github.satyakommula96.Postnova.svg",
+  "developer": "Satya Kommula",
+  "created_at": "2026-12-03"
+}

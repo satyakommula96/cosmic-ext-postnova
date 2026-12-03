@@ -240,7 +240,7 @@ struct Ahead {
 }
 
 /// Where the source and issues live.
-const REPOSITORY: &str = "https://github.com/satyakommula96/cosmic-ext-postnova";
+const REPOSITORY: &str = "https://github.com/satyakommula96/postnova";
 
 /// The header menu's entries (libcosmic's menu bar, as in the COSMIC app
 /// template).
@@ -366,6 +366,11 @@ pub enum Message {
     OpenLink(String),
     Compose(ComposeKind),
     Composer(composer::Msg),
+    /// Screenshot tour: show step `usize` ([`crate::screenshots`]).
+    Tour(usize),
+    /// Screenshot tour: capture the window for step `usize`.
+    TourShot(usize),
+    TourSaved(usize, cosmic::iced::window::Screenshot),
     /// What the keyring says for the message being written.
     KeysChecked(composer::KeyCheck, (bool, String)),
     /// The result of sending the outbox message of this generation: its
@@ -781,7 +786,15 @@ impl cosmic::Application for App {
         if flags.quit {
             return (app, cosmic::iced::exit());
         }
-        (app, Task::batch([title, sync, watch, mailto]))
+        let tour = if crate::screenshots::dir().is_some() {
+            cosmic::task::future(async {
+                tokio::time::sleep(crate::screenshots::START).await;
+                Message::Tour(0)
+            })
+        } else {
+            Task::none()
+        };
+        (app, Task::batch([title, sync, watch, mailto, tour]))
     }
 
     /// The header menu: new message, refresh, settings, shortcuts, about,
@@ -1827,6 +1840,55 @@ impl App {
                     .map(cosmic::Action::App);
                 return Task::batch([save, toast, self.show_window()]);
             }
+            Message::Tour(step) => {
+                use crate::screenshots::{SETTLE, TOUR};
+                let Some((what, _)) = TOUR.get(step) else {
+                    return cosmic::iced::exit();
+                };
+                let found = self
+                    .messages
+                    .iter()
+                    .find(|m| m.subject.contains(what.subject))
+                    .map(|m| m.id);
+                let show = match found {
+                    Some(id) => {
+                        self.composer = None;
+                        if what.fit {
+                            self.fit_width.insert(id);
+                        }
+                        cosmic::Application::update(self, Message::Open(id))
+                    }
+                    None => {
+                        tracing::warn!(
+                            subject = what.subject,
+                            "screenshot tour: message not found"
+                        );
+                        Task::none()
+                    }
+                };
+                let shot = cosmic::task::future(async move {
+                    tokio::time::sleep(SETTLE).await;
+                    Message::TourShot(step)
+                });
+                return Task::batch([show, shot]);
+            }
+            Message::TourShot(step) => {
+                let Some(id) = self.core.main_window_id() else {
+                    return cosmic::iced::exit();
+                };
+
+                return cosmic::iced::window::screenshot(id)
+                    .map(move |shot| cosmic::Action::App(Message::TourSaved(step, shot)));
+            }
+            Message::TourSaved(step, shot) => {
+                if let Some((_, file)) = crate::screenshots::TOUR.get(step) {
+                    match crate::screenshots::save(&shot, file) {
+                        Ok(path) => tracing::info!(path = %path.display(), "screenshot saved"),
+                        Err(e) => tracing::warn!("screenshot not saved: {e}"),
+                    }
+                }
+                return cosmic::Application::update(self, Message::Tour(step + 1));
+            }
             Message::KeysChecked(check, note) => {
                 if self.key_check_pending.as_ref() == Some(&check) {
                     self.key_check_pending = None;
@@ -2602,11 +2664,21 @@ impl App {
                 if !on && let Err(e) = crate::background::set_start_at_login(false) {
                     tracing::warn!("could not remove the autostart entry: {e}");
                 }
+                if !on && crate::background::in_flatpak() {
+                    return cosmic::task::future(async {
+                        Message::Done(crate::background::request_portal_autostart(false).await)
+                    });
+                }
             }
             Message::SetStartAtLogin(on) => {
                 if let Err(e) = crate::background::set_start_at_login(on) {
                     tracing::warn!("could not change the autostart entry: {e}");
                     self.notice = Some(e.to_string());
+                }
+                if crate::background::in_flatpak() {
+                    return cosmic::task::future(async move {
+                        Message::Done(crate::background::request_portal_autostart(on).await)
+                    });
                 }
             }
             Message::SetNotifications(on) => {

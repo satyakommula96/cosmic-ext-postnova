@@ -5,8 +5,8 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/satyakommula96/cosmic-ext-postnova"
-rust-version = "1.89"
+repository = "https://github.com/satyakommula96/postnova"
+rust-version = "1.93"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -45,8 +45,10 @@ zbus = { version = "6", default-features = false, features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
 
 [dependencies.libcosmic]
-git = "https://github.com/pop-os/libcosmic.git"
-rev = "12ae9ef3a8b9e36e6fb8459444341b680c2ccc7a"
+# The same source cosmic-panel-config uses for cosmic-config (pinned by
+# Cargo.lock), so one copy of libcosmic is built and the offline Flatpak
+# build can map every git source.
+git = "https://github.com/pop-os/libcosmic"
 default-features = false
 features = [
     "a11y",
@@ -100,3 +102,4 @@ debug-assertions = false
 
 [profile.dev.package.parley]
 debug-assertions = false
+

@@ -56,13 +56,51 @@ fn autostart_path() -> Option<PathBuf> {
     )
 }
 
+/// Running inside a Flatpak sandbox (where `~/.config/autostart` is out of
+/// reach and the Background portal starts the app at login instead).
+pub fn in_flatpak() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
+/// Asks the Background portal to start the app at login (hidden), or to
+/// stop doing so. The desktop may ask the user the first time.
+pub async fn request_portal_autostart(on: bool) -> Result<(), String> {
+    use std::collections::HashMap;
+    use zbus::Variant;
+    let connection = zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("reason", Variant::from(crate::fl!("autostart-comment")));
+    options.insert("autostart", Variant::from(on));
+    options.insert(
+        "commandline",
+        Variant::from(vec!["cosmic-ext-postnova".to_owned(), FLAG.to_owned()]),
+    );
+    options.insert("dbus-activatable", Variant::from(false));
+    connection
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Background"),
+            "RequestBackground",
+            &("", options),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::info!(on, "asked the Background portal to start at login");
+    Ok(())
+}
+
 /// Whether the app starts at login. Read from the entry itself, so removing
 /// it in the desktop's startup settings shows here too.
 pub fn starts_at_login() -> bool {
     autostart_path().is_some_and(|p| p.exists())
 }
 
-/// Adds or removes the autostart entry.
+/// Adds or removes the autostart entry. In a Flatpak the entry stays in
+/// the sandbox and only records the choice; call
+/// [`request_portal_autostart`] too.
 pub fn set_start_at_login(on: bool) -> std::io::Result<()> {
     let Some(path) = autostart_path() else {
         return Ok(());

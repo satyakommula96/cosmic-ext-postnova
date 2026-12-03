@@ -7,6 +7,8 @@
   </p>
 </div>
 
+![Postnova: a conversation, the message list and folders](resources/screenshots/1-conversation.png)
+
 A lightweight email client for the [COSMIC™](https://system76.com/cosmic) desktop, built with
 [libcosmic](https://github.com/pop-os/libcosmic) (iced) and Rust.
 

@@ -40,7 +40,7 @@ Conflicts: cosmic-mail
 Provides: cosmic-mail
 Section: mail
 Priority: optional
-Homepage: https://github.com/satyakommula96/cosmic-ext-postnova
+Homepage: https://github.com/satyakommula96/postnova
 Description: Email client for the COSMIC(TM) desktop
  A native mail client built with libcosmic: IMAP sync with push (IDLE),
  SMTP sending, Gmail and Microsoft sign-in, conversations, full-text

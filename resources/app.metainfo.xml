@@ -25,9 +25,9 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.github.satyakommula96.Postnova.desktop</launchable>
-  <url type="homepage">https://github.com/satyakommula96/cosmic-ext-postnova</url>
-  <url type="bugtracker">https://github.com/satyakommula96/cosmic-ext-postnova/issues</url>
-  <url type="vcs-browser">https://github.com/satyakommula96/cosmic-ext-postnova</url>
+  <url type="homepage">https://github.com/satyakommula96/postnova</url>
+  <url type="bugtracker">https://github.com/satyakommula96/postnova/issues</url>
+  <url type="vcs-browser">https://github.com/satyakommula96/postnova</url>
   <provides>
     <id>com.system76.CosmicApplication</id>
     <binary>cosmic-ext-postnova</binary>
@@ -52,7 +52,29 @@
     <keyword>IMAP</keyword>
     <keyword>SMTP</keyword>
   </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Conversations with the people and attachments in them</caption>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/satyakommula96/postnova/main/resources/screenshots/1-conversation.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Rich emails rendered and fitted to the reading pane</caption>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/satyakommula96/postnova/main/resources/screenshots/2-newsletter.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Meeting invitations: accept, tentatively accept or decline</caption>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/satyakommula96/postnova/main/resources/screenshots/3-invitation.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Attachments with image previews</caption>
+      <image type="source" width="1200" height="800">https://raw.githubusercontent.com/satyakommula96/postnova/main/resources/screenshots/4-attachments.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
+  <branding>
+    <color type="primary" scheme_preference="light">#C3CEF7</color>
+    <color type="primary" scheme_preference="dark">#3B2E8C</color>
+  </branding>
   <releases>
     <release version="0.2.0" date="2026-12-03">
       <description>

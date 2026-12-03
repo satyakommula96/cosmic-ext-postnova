@@ -24,8 +24,21 @@ pub trait SecretStore: Send + Sync {
 pub struct Keyring;
 
 impl Keyring {
+    /// The keyring service: `POSTNOVA_KEYRING_SERVICE` when set, so a
+    /// separate profile (`XDG_DATA_HOME` elsewhere, for development or
+    /// screenshots) cannot read or overwrite the real accounts' passwords,
+    /// which are keyed by account number.
+    fn service() -> Option<String> {
+        std::env::var("POSTNOVA_KEYRING_SERVICE")
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
     fn entry(account: AccountId) -> Result<keyring::Entry> {
-        Self::entry_in(SERVICE, account)
+        match Self::service() {
+            Some(service) => Self::entry_in(&service, account),
+            None => Self::entry_in(SERVICE, account),
+        }
     }
 
     fn entry_in(service: &str, account: AccountId) -> Result<keyring::Entry> {
@@ -43,7 +56,7 @@ impl SecretStore for Keyring {
 
     fn get(&self, account: AccountId) -> Result<String> {
         match Self::entry(account)?.get_password() {
-            Err(keyring::Error::NoEntry) => {
+            Err(keyring::Error::NoEntry) if Self::service().is_none() => {
                 // Saved before the rename: copied to the new name (the old
                 // entry stays, for the old version until it is replaced).
                 let secret = Self::entry_in(OLD_SERVICE, account)?
@@ -57,7 +70,11 @@ impl SecretStore for Keyring {
     }
 
     fn delete(&self, account: AccountId) -> Result<()> {
-        for service in [SERVICE, OLD_SERVICE] {
+        let services = match Self::service() {
+            Some(service) => vec![service],
+            None => vec![SERVICE.to_owned(), OLD_SERVICE.to_owned()],
+        };
+        for service in &services {
             match Self::entry_in(service, account)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}
                 Err(e) => return Err(Error::Secret(e.to_string())),

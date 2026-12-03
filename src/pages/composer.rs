@@ -1121,14 +1121,17 @@ impl Composer {
         })
         .leading_icon(icon::from_name("document-print-preview-symbolic"))
         .on_press(Msg::TogglePreview);
-        let tools = widget::row::with_children(tools)
-            .spacing(2)
-            .align_y(Alignment::Center);
+        // Wraps onto a second line in a narrow pane (a horizontal scroller
+        // drew its scrollbar over the buttons and hid the last ones).
+        let tools = widget::flex_row(tools)
+            .row_spacing(2)
+            .column_spacing(2)
+            .align_items(Alignment::Center);
         widget::row::with_capacity(2)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
             .padding([spacing.space_xxs, spacing.space_s])
-            .push(widget::scrollable::horizontal(tools).width(Length::Fill))
+            .push(widget::container(tools).width(Length::Fill))
             .push(preview)
             .into()
     }
