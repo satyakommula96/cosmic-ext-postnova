@@ -191,7 +191,7 @@ impl App {
             // In a conversation, replies show without the quoted history
             // (earlier messages are right above) unless asked for.
             let source = match (
-                self.conversation.len() > 1 && !self.show_quoted.contains(&id),
+                (self.conversation.len() > 1) != self.show_quoted.contains(&id),
                 self.bodies.get(&id),
             ) {
                 (true, Some(BodyState::Loaded(_, _, Some(_)))) => {
@@ -283,7 +283,7 @@ impl App {
             return Task::none();
         };
         // As the reader would show it (see render_missing).
-        let source = if ahead.messages > 1 && !self.show_quoted.contains(&ahead.id) {
+        let source = if (ahead.messages > 1) != self.show_quoted.contains(&ahead.id) {
             mail_core::document::strip_quoted_html(&html).unwrap_or(html)
         } else {
             html

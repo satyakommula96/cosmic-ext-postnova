@@ -36,6 +36,9 @@ impl App {
             return Task::none();
         };
         self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.tabs_shown = false;
+        }
         if self.selected != Some(id) {
             return Task::none();
         }
@@ -54,7 +57,8 @@ impl App {
 
     /// Tabs for open messages, shown when there is more than one.
     pub(super) fn tab_bar(&self) -> Option<Element<'_, Message>> {
-        if self.tabs.len() < 2 {
+        // One message needs no tabs, unless tabs were opened and one is left.
+        if self.tabs.len() < 2 && !(self.tabs_shown && self.tabs.len() == 1) {
             return None;
         }
         let spacing = cosmic::theme::spacing();
@@ -70,19 +74,26 @@ impl App {
                 widget::text::body(title)
             }
             .wrapping(cosmic::iced::widget::text::Wrapping::None);
+            // The close button keeps clear of the tab's rounded edge, so its
+            // highlight does not run into the tab's outline.
             let content = widget::row::with_capacity(2)
-                .spacing(spacing.space_xxs)
+                .spacing(spacing.space_xs)
                 .align_y(Alignment::Center)
                 .push(label)
                 .push(
-                    widget::button::icon(icon::from_name("window-close-symbolic"))
-                        .extra_small()
+                    widget::button::icon(icon::from_name("window-close-symbolic").size(12))
+                        .padding(spacing.space_xxxs)
                         .on_press(Message::CloseTab(*id)),
                 );
             widget::button::custom(content)
                 .class(cosmic::theme::Button::Text)
                 .selected(active)
-                .padding([spacing.space_xxxs, spacing.space_xs])
+                .padding([
+                    spacing.space_xxxs,
+                    spacing.space_xxs,
+                    spacing.space_xxxs,
+                    spacing.space_s,
+                ])
                 .on_press(Message::Open(*id))
                 .into()
         });

@@ -288,6 +288,9 @@ fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
         .expect("fetch runtime");
     let mut documents: VecDeque<Kept> = VecDeque::new();
     let mut queue: VecDeque<Job> = VecDeque::new();
+    // Renders waiting for remote images. They wait here, not on this
+    // thread, so other messages and link clicks are served meanwhile.
+    let mut waiting: Vec<Waiting> = Vec::new();
     let mut generations = 0u64;
     let is_live = |key: u64| {
         live.lock()
@@ -296,10 +299,53 @@ fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
     };
 
     loop {
+        // Finish renders whose downloads are done (or took too long).
+        let mut i = 0;
+        while i < waiting.len() {
+            let w = &mut waiting[i];
+            w.started.doc.handle_messages();
+            let gone = !is_live(w.key);
+            if !gone && w.started.waiting() && Instant::now() < w.deadline {
+                i += 1;
+                continue;
+            }
+            let w = waiting.swap_remove(i);
+            if gone {
+                let _ = w.reply.send(Err(CANCELLED.to_owned()));
+                continue;
+            }
+            let finished =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(w.started)))
+                    .or_else(|_| {
+                        tracing::warn!("render crashed; retrying without scroll-area expansion");
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            render(&w.html, w.options, runtime.handle(), false)
+                        }))
+                    })
+                    .map_err(|_| "the renderer crashed on this message".to_string());
+            let result = keep(
+                &mut documents,
+                &mut generations,
+                &is_live,
+                w.key,
+                w.since,
+                finished,
+            );
+            let _ = w.reply.send(result);
+        }
+
         if queue.is_empty() {
-            match rx.recv() {
-                Ok(job) => queue.push_back(job),
-                Err(_) => break,
+            if waiting.is_empty() {
+                match rx.recv() {
+                    Ok(job) => queue.push_back(job),
+                    Err(_) => break,
+                }
+            } else {
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(job) => queue.push_back(job),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         queue.extend(rx.try_iter());
@@ -320,49 +366,63 @@ fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
                     let _ = reply.send(Err(CANCELLED.to_owned()));
                     continue;
                 }
-                let started = Instant::now();
+                // A new render of a message replaces one still waiting.
+                if let Some(i) = waiting.iter().position(|w| w.key == key) {
+                    let _ = waiting.swap_remove(i).reply.send(Err(CANCELLED.to_owned()));
+                }
+                let since = Instant::now();
                 let attempt = |expand: bool| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        render(&html, options, runtime.handle(), expand)
+                        start(&html, options, runtime.handle(), expand)
                     }))
                 };
                 // If a render crashes, try once more without expanding scroll
                 // areas before giving up on the message.
-                let result = attempt(true)
+                let started = attempt(true)
                     .or_else(|_| {
                         tracing::warn!("render crashed; retrying without scroll-area expansion");
                         attempt(false)
                     })
                     .map_err(|_| "the renderer crashed on this message".to_string());
-                let result = match result {
-                    Ok((doc, painting, mut page)) => {
-                        generations += 1;
-                        page.key = key;
-                        page.generation = generations;
-                        documents.retain(|k| k.key != key);
-                        documents.push_back(Kept {
+                match started {
+                    Ok(started) if started.waiting() => waiting.push(Waiting {
+                        key,
+                        started,
+                        deadline: since + REMOTE_WAIT,
+                        since,
+                        html,
+                        options,
+                        reply,
+                    }),
+                    Ok(started) => {
+                        let finished =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                finish(started)
+                            }))
+                            .or_else(|_| {
+                                tracing::warn!(
+                                    "render crashed; retrying without scroll-area expansion"
+                                );
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    render(&html, options, runtime.handle(), false)
+                                }))
+                            })
+                            .map_err(|_| "the renderer crashed on this message".to_string());
+                        let result = keep(
+                            &mut documents,
+                            &mut generations,
+                            &is_live,
                             key,
-                            generation: generations,
-                            doc,
-                            painting,
-                        });
-                        evict(&mut documents, &is_live);
-                        tracing::debug!(
-                            width = page.width,
-                            height = page.height,
-                            blocked = page.blocked,
-                            more = page.more,
-                            ms = started.elapsed().as_millis() as u64,
-                            "rendered email"
+                            since,
+                            finished,
                         );
-                        Ok(page)
+                        let _ = reply.send(result);
                     }
                     Err(e) => {
                         tracing::warn!("render failed: {e}");
-                        Err(e)
+                        let _ = reply.send(Err(e));
                     }
-                };
-                let _ = reply.send(result);
+                }
             }
             Job::PaintMore {
                 key,
@@ -404,6 +464,58 @@ fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
                     .and_then(|k| link_at(&k.doc, x, y));
                 let _ = reply.send(link);
             }
+        }
+    }
+}
+
+/// A render waiting for its remote images.
+struct Waiting {
+    key: u64,
+    started: Started,
+    deadline: Instant,
+    since: Instant,
+    /// For a retry, should finishing crash.
+    html: String,
+    options: Options,
+    reply: oneshot::Sender<Result<Page, String>>,
+}
+
+/// Keeps a finished render's document for painting and link lookups, and
+/// returns its page.
+fn keep(
+    documents: &mut VecDeque<Kept>,
+    generations: &mut u64,
+    is_live: &dyn Fn(u64) -> bool,
+    key: u64,
+    since: Instant,
+    finished: Result<(BaseDocument, Painting, Page), String>,
+) -> Result<Page, String> {
+    match finished {
+        Ok((doc, painting, mut page)) => {
+            *generations += 1;
+            page.key = key;
+            page.generation = *generations;
+            documents.retain(|k| k.key != key);
+            documents.push_back(Kept {
+                key,
+                generation: *generations,
+                doc,
+                painting,
+            });
+            evict(documents, is_live);
+            tracing::debug!(
+                width = page.width,
+                height = page.height,
+                blocked = page.blocked,
+                more = page.more,
+                ms = since.elapsed().as_millis() as u64,
+                "rendered email"
+            );
+            Ok(page)
+        }
+        Err(e) => {
+            tracing::warn!("render failed: {e}");
+            Err(e)
         }
     }
 }
@@ -465,12 +577,39 @@ impl Canvas {
     }
 }
 
+/// A document parsed and laid out once, its remote images (if allowed)
+/// still downloading.
+struct Started {
+    doc: BaseDocument,
+    loader: Arc<Loader>,
+    options: Options,
+}
+
+impl Started {
+    /// Allowed downloads still on their way.
+    fn waiting(&self) -> bool {
+        self.loader.in_flight.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// [`start`] and [`finish`] in one go, waiting for downloads here.
 fn render(
     html: &str,
     options: Options,
     runtime: &tokio::runtime::Handle,
     expand: bool,
 ) -> (BaseDocument, Painting, Page) {
+    let mut started = start(html, options, runtime, expand);
+    let deadline = Instant::now() + REMOTE_WAIT;
+    while started.waiting() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+        started.doc.handle_messages();
+    }
+    finish(started)
+}
+
+/// Parses `html` and lays it out; allowed remote images start downloading.
+fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand: bool) -> Started {
     let scale = options.scale.max(0.5);
     let width = options.width.max(200);
     let physical_width = (width as f32 * scale).round() as u32;
@@ -496,13 +635,15 @@ fn render(
         incremental: Some(false),
         ..Default::default()
     };
-    let source = format!("{BASE_STYLE}{html}");
+    let source = format!("{BASE_STYLE}{}", color_emoji(html));
     let mut doc = HtmlDocument::from_html(&source, config).into_inner();
 
     // Each layout pass costs as much as the first on long emails, so fixes
     // that only read attributes are made before the first one.
     // Percentage cell widths include padding in browsers.
     percent_cells_border_box(&mut doc);
+    // Long paths and IDs in cells may break anywhere, so they fit.
+    break_long_words_in_cells(&mut doc);
     doc.resolve(0.0);
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
@@ -516,14 +657,32 @@ fn render(
         doc.resolve(0.0);
     }
 
-    // Let allowed downloads arrive before painting. (Inline `data:` images
-    // arrive while parsing, and every layout pass takes them in.)
+    // Lines between rows that Blitz's collapsed borders would lose, and
+    // one-sided borders (accent bars) on rounded boxes.
+    if separate_collapsed_borders(&mut doc) + square_one_sided_borders(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
+    Started {
+        doc,
+        loader,
+        options,
+    }
+}
+
+/// Lays out a [`start`]ed document with whatever downloads arrived, and
+/// paints its first strip. (Inline `data:` images arrive while parsing.)
+fn finish(started: Started) -> (BaseDocument, Painting, Page) {
+    let Started {
+        mut doc,
+        loader,
+        options,
+    } = started;
+    let scale = options.scale.max(0.5);
+    let width = options.width.max(200);
+    let physical_width = (width as f32 * scale).round() as u32;
     if options.allow_remote {
-        let deadline = Instant::now() + REMOTE_WAIT;
-        while loader.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(40));
-            doc.handle_messages();
-        }
+        doc.handle_messages();
         doc.resolve(0.0);
     }
 
@@ -667,7 +826,49 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     if targets.is_empty() {
         return 0;
     }
+    // Boxes around a widened scroll area that clip their content (a card
+    // with `overflow: hidden` for its rounded corners) would cut off what
+    // the scroll area now shows: they let it show too.
+    let mut unclip: Vec<(blitz_traits::node_id::NodeId, String)> = Vec::new();
+    for (id, x, _, _) in &targets {
+        if !x {
+            continue;
+        }
+        let mut parent = doc.get_node(*id).and_then(|n| n.parent);
+        while let Some(p) = parent {
+            let Some(node) = doc.get_node(p) else { break };
+            let clips = node
+                .primary_styles()
+                .is_some_and(|s| matches!(s.clone_overflow_x(), Overflow::Hidden | Overflow::Clip));
+            let tag = node
+                .element_data()
+                .map(|el| AsRef::<str>::as_ref(&el.name.local).to_owned());
+            if clips
+                && !matches!(tag.as_deref(), Some("html" | "body"))
+                && !unclip.iter().any(|(u, _)| *u == p)
+                && !targets.iter().any(|(t, ..)| *t == p)
+            {
+                let style = node
+                    .element_data()
+                    .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                unclip.push((p, format!("{style};overflow:visible !important")));
+            }
+            parent = node.parent;
+        }
+    }
     let mut mutator = doc.mutate();
+    for (id, css) in &unclip {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
     for (id, x, y, style) in &targets {
         let mut css = style.trim().trim_end_matches(';').to_owned();
         if *x {
@@ -722,6 +923,68 @@ fn percent_cells_border_box(doc: &mut BaseDocument) -> usize {
             percent.then(|| {
                 let style = style.trim().trim_end_matches(';');
                 (id, format!("{style};box-sizing:border-box"))
+            })
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}
+
+/// Words longer than this (paths, IDs, hashes) may break anywhere in a
+/// table cell.
+const LONG_WORD: usize = 40;
+
+/// Table cells holding a very long word (a path, a hash) let it break
+/// anywhere. In a browser such a table would scroll sideways inside its
+/// box; a painted page cannot scroll there, so the word wraps instead.
+/// Only those cells: letting every cell break anywhere makes Blitz squeeze
+/// some columns down to a letter. Returns how many changed.
+fn break_long_words_in_cells(doc: &mut BaseDocument) -> usize {
+    let targets: Vec<(blitz_traits::node_id::NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let el = node.element_data()?;
+            let tag: &str = el.name.local.as_ref();
+            if tag != "td" && tag != "th" {
+                return None;
+            }
+            // Innermost cells only: the style is inherited, and a layout
+            // cell holding a whole nested table would pass it on to it.
+            fn holds_table(doc: &BaseDocument, id: blitz_traits::node_id::NodeId) -> bool {
+                doc.get_node(id).is_some_and(|n| {
+                    n.children.iter().any(|&c| {
+                        doc.get_node(c)
+                            .and_then(|n| n.element_data())
+                            .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+                            || holds_table(doc, c)
+                    })
+                })
+            }
+            if holds_table(doc, id) {
+                return None;
+            }
+            let long = node
+                .text_content()
+                .split(|c: char| c.is_whitespace() || c == '-')
+                .any(|word| word.chars().count() > LONG_WORD);
+            long.then(|| {
+                let style = el
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                (id, format!("{style};overflow-wrap:anywhere"))
             })
         })
         .collect();
@@ -852,6 +1115,241 @@ fn widen_squeezed_columns(doc: &mut BaseDocument) -> usize {
     if std::env::var_os("MAIL_RENDER_DEBUG_WIDTH").is_some() {
         eprintln!("squeezed {squeezed:?} widened {}", targets.len());
     }
+    targets.len()
+}
+
+/// Blitz draws `border-collapse: collapse` as a uniform grid using the
+/// first cell's border, so tables with lines only under rows (or on the
+/// rows themselves) lose them. Such tables are drawn with separate borders
+/// and no spacing instead, which Blitz paints per cell; row borders move
+/// onto the row's cells. Uniform grids are left alone. Returns how many
+/// tables changed.
+fn separate_collapsed_borders(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use blitz_traits::node_id::NodeId;
+    use style::computed_values::border_collapse::T as Collapse;
+    use style::values::specified::BorderStyle;
+    type Au = style::values::computed::Au;
+
+    let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
+    };
+    // Widths (px) of the top, right, bottom and left borders, and the
+    // bottom border as CSS, of an element.
+    let sides = |doc: &BaseDocument, id: NodeId| -> Option<([f32; 4], String, String)> {
+        let styles = doc.get_node(id)?.primary_styles()?;
+        let b = styles.get_border();
+        let width = |w: Au, s: BorderStyle| {
+            if matches!(s, BorderStyle::None | BorderStyle::Hidden) {
+                0.0
+            } else {
+                w.to_f32_px()
+            }
+        };
+        let css = |w: Au, s: BorderStyle, c: &style::values::computed::Color| {
+            let c = styles.resolve_color(c);
+            let srgb = c.to_color_space(style::color::ColorSpace::Srgb);
+            let [r, g, bl, a] = *srgb.raw_components();
+            format!(
+                "{}px {} rgba({},{},{},{})",
+                w.to_f32_px(),
+                match s {
+                    BorderStyle::Dashed => "dashed",
+                    BorderStyle::Dotted => "dotted",
+                    BorderStyle::Double => "double",
+                    _ => "solid",
+                },
+                (r * 255.0).round(),
+                (g * 255.0).round(),
+                (bl * 255.0).round(),
+                a
+            )
+        };
+        Some((
+            [
+                width(b.border_top_width.0, b.border_top_style),
+                width(b.border_right_width.0, b.border_right_style),
+                width(b.border_bottom_width.0, b.border_bottom_style),
+                width(b.border_left_width.0, b.border_left_style),
+            ],
+            css(
+                b.border_top_width.0,
+                b.border_top_style,
+                &b.border_top_color,
+            ),
+            css(
+                b.border_bottom_width.0,
+                b.border_bottom_style,
+                &b.border_bottom_color,
+            ),
+        ))
+    };
+    let collapsed_tables: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(id, node)| {
+            tag(doc, *id).as_deref() == Some("table")
+                && node
+                    .primary_styles()
+                    .is_some_and(|s| s.clone_border_collapse() == Collapse::Collapse)
+        })
+        .map(|(id, _)| id)
+        .collect();
+
+    let mut changes: Vec<(NodeId, String)> = Vec::new();
+    let mut tables = 0;
+    for table in collapsed_tables {
+        // This table's rows and cells (not those of tables inside it).
+        let mut rows: Vec<NodeId> = Vec::new();
+        let mut stack: Vec<NodeId> = doc
+            .get_node(table)
+            .map(|n| n.children.iter().copied().collect())
+            .unwrap_or_default();
+        while let Some(id) = stack.pop() {
+            match tag(doc, id).as_deref() {
+                Some("tr") => rows.push(id),
+                Some("thead" | "tbody" | "tfoot") => {
+                    if let Some(n) = doc.get_node(id) {
+                        stack.extend(n.children.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cells = |row: NodeId| -> Vec<NodeId> {
+            doc.get_node(row)
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .copied()
+                        .filter(|&c| matches!(tag(doc, c).as_deref(), Some("td" | "th")))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut first: Option<[f32; 4]> = None;
+        let mut uniform = true;
+        let mut row_lines: Vec<(NodeId, [f32; 4], String, String)> = Vec::new();
+        for &row in &rows {
+            if let Some((w, top, bottom)) = sides(doc, row)
+                && w.iter().any(|&x| x > 0.0)
+            {
+                uniform = false;
+                row_lines.push((row, w, top, bottom));
+            }
+            for cell in cells(row) {
+                let Some((w, ..)) = sides(doc, cell) else {
+                    continue;
+                };
+                let all_same = w.iter().all(|&x| (x - w[0]).abs() < 0.01);
+                if !all_same || first.is_some_and(|f| (f[0] - w[0]).abs() > 0.01) {
+                    uniform = false;
+                }
+                first.get_or_insert(w);
+            }
+        }
+        if uniform {
+            continue;
+        }
+        tables += 1;
+        changes.push((
+            table,
+            "border-collapse:separate !important;border-spacing:0 !important".into(),
+        ));
+        for (row, w, top, bottom) in row_lines {
+            for cell in cells(row) {
+                let mut css = String::new();
+                if w[0] > 0.0 {
+                    css.push_str(&format!("border-top:{top} !important;"));
+                }
+                if w[2] > 0.0 {
+                    css.push_str(&format!("border-bottom:{bottom} !important;"));
+                }
+                if !css.is_empty() {
+                    changes.push((cell, css));
+                }
+            }
+        }
+    }
+    for (id, css) in changes {
+        let current = doc
+            .get_node(id)
+            .and_then(|n| n.element_data())
+            .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        doc.mutate()
+            .set_attribute(id, name, &format!("{current};{css}"));
+    }
+    tables
+}
+
+/// Blitz paints no border on a rounded box whose sides differ, such as
+/// `border-left: 4px solid; border-radius: 6px` (an accent bar on a
+/// heading). Those boxes lose their rounding instead, which keeps the bar.
+/// Returns how many changed.
+fn square_one_sided_borders(doc: &mut BaseDocument) -> usize {
+    use style::values::specified::BorderStyle;
+    let targets: Vec<(blitz_traits::node_id::NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let el = node.element_data()?;
+            let styles = node.primary_styles()?;
+            let b = styles.get_border();
+            let width = |w: style::values::computed::Au, s: BorderStyle| {
+                if matches!(s, BorderStyle::None | BorderStyle::Hidden) {
+                    0.0
+                } else {
+                    w.to_f32_px()
+                }
+            };
+            let w = [
+                width(b.border_top_width.0, b.border_top_style),
+                width(b.border_right_width.0, b.border_right_style),
+                width(b.border_bottom_width.0, b.border_bottom_style),
+                width(b.border_left_width.0, b.border_left_style),
+            ];
+            let one_sided =
+                w.iter().any(|&x| x > 0.0) && w.iter().any(|&x| (x - w[0]).abs() > 0.01);
+            let zero = <style::values::computed::BorderCornerRadius as style::Zero>::zero();
+            let rounded = [
+                &b.border_top_left_radius,
+                &b.border_top_right_radius,
+                &b.border_bottom_right_radius,
+                &b.border_bottom_left_radius,
+            ]
+            .iter()
+            .any(|r| **r != zero);
+            (one_sided && rounded).then(|| {
+                let style = el
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                (id, format!("{style};border-radius:0 !important"))
+            })
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
     targets.len()
 }
 
@@ -1038,6 +1536,129 @@ async fn fetch_limited(client: &reqwest::Client, url: &str) -> Result<Bytes, Str
     Ok(Bytes::from(body))
 }
 
+/// Fonts asked for first for emoji, so they show in colour: the email's
+/// own fonts (Arial and the like) fall back to symbol fonts with plain
+/// black glyphs before reaching an emoji font.
+const EMOJI_FONTS: &str =
+    "'Noto Color Emoji','Apple Color Emoji','Segoe UI Emoji','Twemoji Mozilla',emoji";
+
+/// Wraps emoji in the text of `html` (not in tags, styles or scripts) in a
+/// span that asks for [`EMOJI_FONTS`].
+fn color_emoji(html: &str) -> String {
+    // Characters shown as emoji even without U+FE0F after them.
+    fn emoji_by_default(c: char) -> bool {
+        let c = c as u32;
+        (0x1F000..=0x1FAFF).contains(&c)
+            || matches!(
+                c,
+                0x231A | 0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD | 0x25FE
+                    | 0x2614 | 0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+                    | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5 | 0x26CE
+                    | 0x26D4 | 0x26EA | 0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD
+                    | 0x2705 | 0x270A | 0x270B | 0x2728 | 0x274C | 0x274E
+                    | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF
+                    | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55
+            )
+    }
+    // Symbols that are emoji when U+FE0F follows them (ℹ️, ⚙️, ❤️, ...).
+    fn symbol(c: char) -> bool {
+        let c = c as u32;
+        matches!(c, 0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA
+            | 0x2300..=0x23FF | 0x24C2 | 0x25AA..=0x25FE | 0x2600..=0x27BF
+            | 0x2934 | 0x2935 | 0x2B00..=0x2BFF | 0x3030 | 0x303D | 0x3297 | 0x3299)
+            || (u32::from('0')..=u32::from('9')).contains(&c)
+            || c == u32::from('#')
+            || c == u32::from('*')
+    }
+    // Parts that continue an emoji: variation selector, joiner, skin
+    // tones, keycap, tags.
+    fn continues(c: char) -> bool {
+        matches!(c as u32, 0xFE0F | 0x200D | 0x1F3FB..=0x1F3FF | 0x20E3 | 0xE0020..=0xE007F)
+    }
+
+    let mut out = String::with_capacity(html.len() + 64);
+    let chars: Vec<char> = html.chars().collect();
+    let lower = html.to_ascii_lowercase();
+    let lower: Vec<char> = lower.chars().collect();
+    let starts_with = |i: usize, s: &str| {
+        s.chars()
+            .enumerate()
+            .all(|(k, c)| lower.get(i + k) == Some(&c))
+    };
+    let mut i = 0;
+    let mut raw_until: Option<&str> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(end) = raw_until {
+            if starts_with(i, end) {
+                raw_until = None;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '<' {
+            if starts_with(i, "<style") {
+                raw_until = Some("</style");
+            } else if starts_with(i, "<script") {
+                raw_until = Some("</script");
+            }
+            // Copy the tag, quoted attribute values and all.
+            let mut quote: Option<char> = None;
+            while i < chars.len() {
+                let t = chars[i];
+                out.push(t);
+                i += 1;
+                match quote {
+                    Some(q) if t == q => quote = None,
+                    Some(_) => {}
+                    None if t == '"' || t == '\'' => quote = Some(t),
+                    None if t == '>' => break,
+                    None => {}
+                }
+            }
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        let starts = emoji_by_default(c) || (symbol(c) && next == Some('\u{FE0F}'));
+        let keycap = symbol(c)
+            && c.is_ascii()
+            && next == Some('\u{FE0F}')
+            && chars.get(i + 2) == Some(&'\u{20E3}');
+        if !(starts || keycap) || (c.is_ascii() && !keycap) {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let begin = i;
+        i += 1;
+        while i < chars.len() {
+            let t = chars[i];
+            if continues(t) {
+                i += 1;
+                // After a joiner comes the next part of the sequence.
+                if t == '\u{200D}' && i < chars.len() {
+                    i += 1;
+                }
+            } else if (0x1F1E6..=0x1F1FF).contains(&(t as u32))
+                && (0x1F1E6..=0x1F1FF).contains(&(chars[i - 1] as u32))
+                && i - begin == 1
+            {
+                // The second letter of a flag.
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        out.push_str("<span style=\"font-family:");
+        out.push_str(EMOJI_FONTS);
+        out.push_str("\">");
+        out.extend(&chars[begin..i]);
+        out.push_str("</span>");
+    }
+    out
+}
+
 /// Replaces `cid:` references with `data:` URLs for the message's inline
 /// images, so they show without any network access.
 pub fn inline_cid_images(html: &str, images: &[(String, String, Vec<u8>)]) -> String {
@@ -1068,6 +1689,40 @@ mod tests {
             allow_remote,
             dark: false,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_image_server_does_not_hold_up_other_messages() {
+        // A server that accepts and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let renderer = Renderer::new();
+        let slow = renderer.clone();
+        let slow = tokio::spawn(async move {
+            let html = format!("<p>hi</p><img src=\"http://127.0.0.1:{port}/a.png\">");
+            slow.render(1, html, opts(true)).await
+        });
+        // Give the slow render time to start waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        let quick = renderer
+            .render(2, "<p>quick</p>".into(), opts(false))
+            .await
+            .expect("renders");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?} behind the slow message",
+            started.elapsed()
+        );
+        assert!(quick.height > 0);
+        assert!(!slow.is_finished(), "the slow message is still waiting");
+        slow.abort();
     }
 
     fn pixel(page: &Page, x: u32, y: u32) -> [u8; 4] {
@@ -1153,6 +1808,68 @@ mod tests {
         assert!(
             image[0] > 200 && image[1] < 60,
             "image kept red, got {image:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lines_under_cells_of_a_collapsed_table_are_drawn() {
+        let renderer = Renderer::new();
+        let cell = r#"<td style="border-bottom:2px solid #ff0000;height:20px;padding:0"></td>"#;
+        let html = format!(
+            r#"<body style="margin:0"><table style="width:100%;border-collapse:collapse"><tr>{cell}{cell}</tr><tr>{cell}{cell}</tr></table></body>"#
+        );
+        let page = renderer.render_all(20, html, opts(false)).await.unwrap();
+        let red = |y: u32| pixel(&page, 100, y)[..3] == [255, 0, 0];
+        assert!((18..24).any(red), "line under the first row");
+        assert!((40..46).any(red), "line under the second row");
+    }
+
+    #[tokio::test]
+    async fn accent_bars_on_rounded_boxes_are_drawn() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><div style="border-left:6px solid #0000ff;border-radius:8px;background:#eeeeee;height:40px"></div></body>"#;
+        let page = renderer
+            .render_all(21, html.into(), opts(false))
+            .await
+            .unwrap();
+        assert_eq!(pixel(&page, 2, 20)[..3], [0, 0, 255], "the bar shows");
+    }
+
+    #[tokio::test]
+    async fn long_words_in_table_cells_break_to_fit() {
+        // In a browser this table would scroll sideways inside its box; a
+        // painted page cannot, so the word breaks instead.
+        let renderer = Renderer::new();
+        let word = "x".repeat(200);
+        let html = format!(
+            r#"<body style="margin:0"><table style="width:100%"><tr><td>{word}</td><td style="background:#00ff00;width:40px;height:20px"></td></tr></table></body>"#
+        );
+        let page = renderer.render_all(22, html, opts(false)).await.unwrap();
+        assert_eq!(page.width, 400, "no overflow");
+        assert_eq!(
+            pixel(&page, 385, 10)[..3],
+            [0, 255, 0],
+            "the last column shows"
+        );
+    }
+
+    #[test]
+    fn emoji_ask_for_a_colour_font() {
+        let html = r#"<p title="📦">ℹ️ Run 📦 ⚙ 2 #1 👍🏽 🇩🇪</p><style>.x{content:"📦"}</style>"#;
+        let out = color_emoji(html);
+        let wrapped = |e: &str| out.contains(&format!("{EMOJI_FONTS}\">{e}</span>"));
+        assert!(wrapped("ℹ️"), "a symbol with U+FE0F: {out}");
+        assert!(wrapped("📦"));
+        assert!(wrapped("👍🏽"), "with its skin tone");
+        assert!(wrapped("🇩🇪"), "a flag stays whole");
+        assert!(
+            out.contains(" ⚙ 2 #1 "),
+            "plain symbols and digits stay text"
+        );
+        assert!(out.starts_with(r#"<p title="📦">"#), "attributes untouched");
+        assert!(
+            out.ends_with(r#"<style>.x{content:"📦"}</style>"#),
+            "styles untouched"
         );
     }
 

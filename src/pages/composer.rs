@@ -1257,10 +1257,11 @@ impl Composer {
                 .leading_icon(icon::from_name("mail-send-symbolic"))
                 .on_press(Msg::Send)
         };
-        let footer = widget::row::with_capacity(6)
+        // Two groups that wrap onto separate lines in a narrow window, so
+        // no button is cut off.
+        let actions = widget::row::with_capacity(5)
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
-            .padding([spacing.space_s, spacing.space_m])
             .push(send)
             .push(send_later)
             .push(
@@ -1278,26 +1279,49 @@ impl Composer {
                 .selected(self.sign || self.encrypt || self.show_security)
                 .on_press(Msg::ToggleSecurity),
             )
+            // An icon like its neighbours: a labelled button got squeezed
+            // into two cut-off lines in a narrow window.
             .push(
-                widget::button::standard(if self.saving {
-                    fl!("saving")
-                } else {
-                    fl!("save-draft")
-                })
-                .leading_icon(icon::from_name("document-save-symbolic"))
-                .on_press_maybe((!self.saving).then_some(Msg::SaveDraft)),
+                widget::button::icon(icon::from_name("document-save-symbolic"))
+                    .tooltip(if self.saving {
+                        fl!("saving")
+                    } else {
+                        fl!("save-draft")
+                    })
+                    .on_press_maybe((!self.saving).then_some(Msg::SaveDraft)),
+            );
+        let status = widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            // One line, cut off rather than wrapped when space is short.
+            .push(
+                widget::container(
+                    widget::text::caption(match (self.saved_at, self.dirty) {
+                        (Some(at), false) => {
+                            fl!("draft-saved-at", time = at.format("%H:%M").to_string())
+                        }
+                        (Some(_), true) => fl!("draft-unsaved"),
+                        _ => String::new(),
+                    })
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .max_width(160.0)
+                .clip(true),
             )
-            .push(widget::text::caption(match (self.saved_at, self.dirty) {
-                (Some(at), false) => fl!("draft-saved-at", time = at.format("%H:%M").to_string()),
-                (Some(_), true) => fl!("draft-unsaved"),
-                _ => String::new(),
-            }))
-            .push(widget::space::horizontal())
             .push(
                 widget::button::icon(icon::from_name("user-trash-symbolic"))
                     .tooltip(fl!("discard"))
                     .on_press(Msg::Discard),
             );
+        let footer = widget::container(
+            widget::flex_row(vec![actions.into(), status.into()])
+                .row_spacing(spacing.space_xs)
+                .column_spacing(spacing.space_xs)
+                .align_items(Alignment::Center)
+                .justify_content(cosmic::widget::JustifyContent::SPACE_BETWEEN)
+                .width(Length::Fill),
+        )
+        .padding([spacing.space_s, spacing.space_m]);
         if !self.attachments.is_empty() {
             let mut chips: Vec<Element<'_, Msg>> = Vec::new();
             for (i, file) in self.attachments.iter().enumerate() {

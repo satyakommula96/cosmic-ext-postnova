@@ -990,6 +990,17 @@ pub async fn create_folder(session: &mut Session, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a folder on the server. The session leaves it first: some
+/// servers refuse to delete the selected folder.
+pub async fn delete_folder(session: &mut Session, path: &str) -> Result<()> {
+    session.select("INBOX").await?;
+    let _ = session.unsubscribe(path).await;
+    session.delete(path).await?;
+    drain(session);
+    tracing::info!(path, "folder deleted");
+    Ok(())
+}
+
 fn flag_state(fetch: &async_imap::types::Fetch) -> Flags {
     let mut state = Flags {
         unread: true,

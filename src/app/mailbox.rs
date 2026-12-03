@@ -41,6 +41,18 @@ impl App {
         }
     }
 
+    /// Shows a message as read-only, selectable text.
+    pub(super) fn show_selectable(&mut self, id: MessageId) {
+        if !self.select_text.contains_key(&id)
+            && let Some(text) = self.message_text(id)
+        {
+            self.select_text.insert(
+                id,
+                cosmic::iced::widget::text_editor::Content::with_text(&text),
+            );
+        }
+    }
+
     /// A message's plain text (what the simple view shows).
     pub(super) fn message_text(&self, id: MessageId) -> Option<String> {
         match self.bodies.get(&id) {

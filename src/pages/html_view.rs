@@ -234,7 +234,11 @@ pub fn view<'a>(
             }
             let clickable = cosmic::iced::widget::mouse_area(sheet)
                 .on_move(move |p| Message::PageHover(id, p))
-                .on_press(Message::PageClick(id));
+                .on_press(Message::PageClick(id))
+                .on_release(Message::PageRelease(id))
+                .on_exit(Message::PageLeave(id))
+                .on_right_press(Message::PageRightClick(id))
+                .interaction(cosmic::iced::mouse::Interaction::Text);
             let paper_color = if page.options.dark {
                 cosmic::iced::Color::from_rgb8(30, 30, 30)
             } else {

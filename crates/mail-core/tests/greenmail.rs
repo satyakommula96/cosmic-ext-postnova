@@ -133,6 +133,17 @@ async fn add_send_sync_read_flag() {
         .unwrap();
     assert!(!seen.unread && seen.flagged);
 
+    // Removing the star reaches the server too.
+    service.set_flagged(msg.id, false).await.unwrap();
+    fresh.sync_account(again.id).await.unwrap();
+    let unstarred = fresh
+        .messages(inbox.id, 50)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject == subject)
+        .unwrap();
+    assert!(!unstarred.flagged, "the star is removed on the server");
+
     // Archive creates the folder when missing and moves the message there.
     service
         .move_messages(&[msg.id], Destination::Archive)
@@ -764,5 +775,47 @@ async fn replies_join_the_conversation_and_bulk_read() {
     assert!(
         thread.iter().all(|m| !m.unread),
         "bulk read reached the server"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn folders_can_be_deleted_but_not_system_ones() {
+    mailbox("folders");
+    let cfg = config();
+    let credential = mail_core::imap::Credential::Password("secret".into());
+    let mut session = mail_core::imap::connect(&cfg.imap, &cfg.username, &credential)
+        .await
+        .unwrap();
+    mail_core::imap::create_folder(&mut session, "Receipts")
+        .await
+        .unwrap();
+    let _ = session.logout().await;
+
+    let (s, a) = new_service().await;
+    s.sync_account(a).await.unwrap();
+    let folders = s.folders(a).unwrap();
+    let receipts = folders
+        .iter()
+        .find(|f| f.path == "Receipts")
+        .expect("the new folder is listed");
+    let inbox = folders
+        .iter()
+        .find(|f| f.role == Some(FolderRole::Inbox))
+        .unwrap();
+
+    assert!(
+        s.delete_folder(inbox.id).await.is_err(),
+        "the inbox cannot be deleted"
+    );
+    s.delete_folder(receipts.id).await.unwrap();
+    assert!(
+        !s.folders(a).unwrap().iter().any(|f| f.path == "Receipts"),
+        "the folder is gone locally"
+    );
+    s.sync_account(a).await.unwrap();
+    assert!(
+        !s.folders(a).unwrap().iter().any(|f| f.path == "Receipts"),
+        "and on the server"
     );
 }
