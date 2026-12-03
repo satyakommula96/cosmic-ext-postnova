@@ -19,10 +19,12 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 pub fn init() -> Option<PathBuf> {
+    // html5ever warns "foster parenting not implemented" for every stray
+    // node in a table (common in newsletters) although it does handle them.
     let default = if std::env::var_os("POSTNOVA_DEBUG").is_some_and(|v| v != "0") {
-        "warn,vello_common=error,cosmic_ext_postnova=debug,mail_core=debug,mail_render=debug"
+        "warn,vello_common=error,html5ever=error,cosmic_ext_postnova=debug,mail_core=debug,mail_render=debug"
     } else {
-        "warn,vello_common=error,cosmic_ext_postnova=info,mail_core=info,mail_render=info"
+        "warn,vello_common=error,html5ever=error,cosmic_ext_postnova=info,mail_core=info,mail_render=info"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
 
