@@ -54,6 +54,15 @@
   </keywords>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-03">
+      <description>
+        <p>COSMIC Mail is now Postnova, renamed to follow the COSMIC trademark policy. Your mail, settings, passwords and login start carry over automatically.</p>
+        <ul>
+          <li>New mail no longer stops arriving after the app has been idle for a long time: a server connection that went silent is detected and replaced</li>
+          <li>Push mail starts right after adding an account, and the first mail in an empty inbox is announced</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-02">
       <description>
         <p>Fixes and polish:</p>
