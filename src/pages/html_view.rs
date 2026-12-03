@@ -308,9 +308,16 @@ pub fn view<'a>(
                     height += tile.height * factor;
                 }
                 let offset = top;
-                let tracked = cosmic::iced::widget::mouse_area(strips).on_move(move |p| {
-                    Message::PageHover(id, cosmic::iced::Point::new(p.x, p.y + offset))
-                });
+                // Clicks are handled here, not around the whole sheet: a
+                // mouse area takes every left press and release over it,
+                // so an outer one would never see them.
+                let tracked = cosmic::iced::widget::mouse_area(strips)
+                    .on_move(move |p| {
+                        Message::PageHover(id, cosmic::iced::Point::new(p.x, p.y + offset))
+                    })
+                    .on_press(Message::PageClick(id))
+                    .on_release(Message::PageRelease(id))
+                    .on_right_press(Message::PageRightClick(id));
                 sheet = sheet.push(if wide {
                     Element::from(widget::scrollable::horizontal(tracked).width(Length::Fill))
                 } else {
@@ -327,11 +334,10 @@ pub fn view<'a>(
                         .height(Length::Fixed(page.unpainted() * factor)),
                 );
             }
+            // Leaving the whole sheet (not just one stretch of it) ends a
+            // press or drag.
             let clickable = cosmic::iced::widget::mouse_area(sheet)
-                .on_press(Message::PageClick(id))
-                .on_release(Message::PageRelease(id))
                 .on_exit(Message::PageLeave(id))
-                .on_right_press(Message::PageRightClick(id))
                 .interaction(cosmic::iced::mouse::Interaction::Text);
             let paper_color = if page.options.dark {
                 cosmic::iced::Color::from_rgb8(30, 30, 30)
