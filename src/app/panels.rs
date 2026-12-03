@@ -24,40 +24,67 @@ impl App {
             }
         };
         let unread = self.messages.iter().filter(|m| m.unread).count();
-        let mut row = widget::row::with_capacity(2)
-            .spacing(spacing.space_xs)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            // The name is cut off when space is short, never the count.
-            .push(
-                widget::container(
-                    widget::text::title3(name).wrapping(cosmic::iced::widget::text::Wrapping::None),
-                )
+        let full_count = fl!("unread-count", count = unread);
+        // Measured against the width it gets: when space is short the
+        // count shrinks to just the number first, then the name ends in
+        // "…" (rather than being cut off mid-letter).
+        cosmic::iced::widget::responsive(move |size| {
+            // Rough widths of a title3 and a caption_heading letter.
+            const TITLE_LETTER: f32 = 12.5;
+            const CAPTION_LETTER: f32 = 7.5;
+            let gap = f32::from(spacing.space_xs);
+            let pill = |text: &str| -> f32 {
+                if unread == 0 {
+                    0.0
+                } else {
+                    text.chars().count() as f32 * CAPTION_LETTER + 2.0 * gap + gap
+                }
+            };
+            let name_width = name.chars().count() as f32 * TITLE_LETTER;
+            let count = if name_width + pill(&full_count) <= size.width {
+                full_count.clone()
+            } else {
+                unread.to_string()
+            };
+            let room = (size.width - pill(&count)).max(TITLE_LETTER);
+            let shown = sidebar::ellipsize(&name, (room / TITLE_LETTER) as usize);
+            let mut row = widget::row::with_capacity(2)
+                .spacing(spacing.space_xs)
+                .align_y(Alignment::Center)
                 .width(Length::Fill)
-                .clip(true),
-            );
-        if unread > 0 {
-            row = row.push(
-                widget::container(
-                    widget::text::caption_heading(fl!("unread-count", count = unread))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                )
-                .padding([2, spacing.space_xs])
-                .class(cosmic::theme::Container::custom(|theme| {
-                    let accent: cosmic::iced::Color = theme.cosmic().accent.base.into();
-                    cosmic::iced::widget::container::Style {
-                        background: Some(accent.scale_alpha(0.18).into()),
-                        text_color: Some(accent),
-                        border: cosmic::iced::Border {
-                            radius: 10.0.into(),
+                .push(
+                    widget::container(
+                        widget::text::title3(shown)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                );
+            if unread > 0 {
+                row = row.push(
+                    widget::container(
+                        widget::text::caption_heading(count)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
+                    .padding([2, spacing.space_xs])
+                    .class(cosmic::theme::Container::custom(|theme| {
+                        let accent: cosmic::iced::Color = theme.cosmic().accent.base.into();
+                        cosmic::iced::widget::container::Style {
+                            background: Some(accent.scale_alpha(0.18).into()),
+                            text_color: Some(accent),
+                            border: cosmic::iced::Border {
+                                radius: 10.0.into(),
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                })),
-            );
-        }
-        row.into()
+                        }
+                    })),
+                );
+            }
+            row.into()
+        })
+        .height(Length::Shrink)
+        .into()
     }
 
     pub(super) fn reload_outbox(&mut self) {
