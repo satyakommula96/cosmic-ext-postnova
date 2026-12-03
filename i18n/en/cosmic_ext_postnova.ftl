@@ -339,6 +339,17 @@ keys-no-own-secret = You have no key of your own for { $email }, so the message 
 keys-no-own-public = Your own key for { $email } is missing, so you could not read the copy kept in Sent. Create or import a key for this address.
 keys-missing = No key for { $emails }: they could not read an encrypted message. Import their public key, or send without encryption.
 keys-ok = Keys found for everyone.
+import-key = Import key…
+import-key-attachment = Import key
+import-key-title = Import an OpenPGP key or S/MIME certificate
+encryption-keys = Encryption keys
+encryption-keys-hint = Import your own key to sign mail, and other people's public keys to encrypt to them. Keys in GnuPG, Kleopatra or Seahorse are used too.
+key-imported = { $secret ->
+    [0] Imported the key for { $addresses }
+   *[other] Imported your key for { $addresses }: you can now sign mail
+}
+key-unchanged = The key for { $addresses } was already imported
+key-import-failed = Could not import the key: { $error }
 search-results = Search results
 unread-count = { $count ->
     [one] 1 unread

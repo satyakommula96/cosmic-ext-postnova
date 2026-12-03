@@ -31,6 +31,63 @@ impl Scheme {
     }
 }
 
+/// What importing a key file added to the keyring.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imported {
+    /// Keys or certificates that were new or got new parts.
+    pub new: u32,
+    /// Keys already in the keyring, unchanged.
+    pub unchanged: u32,
+    /// Secret keys among them (your own, for signing and decrypting).
+    pub secret: u32,
+    /// The addresses on the imported keys.
+    pub addresses: Vec<String>,
+}
+
+impl Scheme {
+    /// The scheme a key file is for: OpenPGP keys (armoured `.asc` or
+    /// binary `.gpg`/`.pgp`/`.key`), or S/MIME certificates (`.p12`, `.pfx`,
+    /// `.pem`, `.crt`, `.cer`, `.der`).
+    pub fn for_key_file(name: &str, data: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(&data[..data.len().min(64 * 1024)]);
+        if text.contains("-----BEGIN PGP") {
+            return Self::Pgp;
+        }
+        let name = name.to_lowercase();
+        let smime_name = [
+            ".p12", ".pfx", ".pem", ".crt", ".cer", ".der", ".p7b", ".p7c",
+        ]
+        .iter()
+        .any(|ext| name.ends_with(ext));
+        if smime_name
+            || text.contains("-----BEGIN CERTIFICATE")
+            || text.contains("-----BEGIN PKCS7")
+        {
+            Self::Smime
+        } else {
+            Self::Pgp
+        }
+    }
+}
+
+/// Whether an attachment looks like a key someone sent (to offer importing
+/// it).
+pub fn is_key_attachment(name: &str, mime_type: &str) -> bool {
+    let mime = mime_type.to_lowercase();
+    let name = name.to_lowercase();
+    mime == "application/pgp-keys"
+        || mime == "application/pkcs12"
+        || mime == "application/x-pkcs12"
+        || mime == "application/x-x509-ca-cert"
+        || mime == "application/pkix-cert"
+        || [
+            ".asc", ".gpg", ".pgp", ".key", ".pub", ".p12", ".pfx", ".crt", ".cer",
+        ]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+            && !name.ends_with("signature.asc")
+}
+
 /// How an incoming message is protected (found when it is parsed; checked
 /// or opened with [`Gpg`] when shown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +167,75 @@ impl Gpg {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    /// Adds the keys or certificates in `data` to the keyring. A `.p12`
+    /// with a passphrase asks for it through GnuPG's pinentry.
+    pub fn import(&self, scheme: Scheme, data: &[u8]) -> Result<Imported> {
+        let (ok, _, status) = self.run(scheme, &["--import"], data)?;
+        let mut imported = Imported::default();
+        let mut fingerprints = Vec::new();
+        let mut found = false;
+        for line in status.lines() {
+            let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+                continue;
+            };
+            let mut words = rest.split_ascii_whitespace();
+            match words.next() {
+                Some("IMPORT_OK") => {
+                    if let Some(fpr) = words.nth(1) {
+                        fingerprints.push(fpr.to_owned());
+                    }
+                }
+                Some("IMPORT_RES") => {
+                    // count no_user_id imported imported_rsa unchanged n_uids
+                    // n_subk n_sigs n_revoc sec_read sec_imported sec_dups …
+                    let n: Vec<u32> = words.map(|w| w.parse().unwrap_or(0)).collect();
+                    let at = |i: usize| n.get(i).copied().unwrap_or(0);
+                    found = at(0) > 0;
+                    imported.new = at(2) + at(5) + at(6) + at(7) + at(8);
+                    imported.unchanged = at(4);
+                    imported.secret = at(9);
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            // GnuPG's own words, without its status lines.
+            let why: Vec<&str> = status
+                .lines()
+                .filter(|l| !l.starts_with("[GNUPG:]") && !l.trim().is_empty())
+                .collect();
+            return Err(Error::Message(if why.is_empty() || ok {
+                "no keys or certificates found in this file".to_owned()
+            } else {
+                why.join("; ")
+            }));
+        }
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        if !fingerprints.is_empty() {
+            let mut args = vec!["--with-colons", "--list-keys"];
+            args.extend(fingerprints.iter().map(String::as_str));
+            if let Ok((_, out, _)) = self.run(scheme, &args, b"") {
+                for line in String::from_utf8_lossy(&out).lines() {
+                    if !line.starts_with("uid:") {
+                        continue;
+                    }
+                    let uid = line.split(':').nth(9).unwrap_or("");
+                    let email = match (uid.rfind('<'), uid.rfind('>')) {
+                        (Some(a), Some(b)) if a < b => &uid[a + 1..b],
+                        _ if uid.contains('@') && !uid.contains(' ') => uid,
+                        _ => continue,
+                    };
+                    let email = email.to_lowercase();
+                    if !imported.addresses.contains(&email) {
+                        imported.addresses.push(email);
+                    }
+                }
+            }
+        }
+        Ok(imported)
     }
 
     /// There is a secret key for `email` (so mail can be signed as it).
@@ -413,6 +539,80 @@ fn signature_status(status: &str) -> Option<SigStatus> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn imports_public_and_secret_keys() {
+        let Some((_dir, ada)) = test_keyring() else {
+            return;
+        };
+        let public = ada
+            .run(
+                Scheme::Pgp,
+                &["--armor", "--export", "ada@example.org"],
+                b"",
+            )
+            .unwrap()
+            .1;
+        let secret = ada
+            .run(
+                Scheme::Pgp,
+                &["--armor", "--export-secret-keys", "ada@example.org"],
+                b"",
+            )
+            .unwrap()
+            .1;
+        assert_eq!(Scheme::for_key_file("ada.asc", &public), Scheme::Pgp);
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = Gpg::with_home(other_dir.path());
+        let got = other.import(Scheme::Pgp, &public).unwrap();
+        assert_eq!(got.new, 1, "{got:?}");
+        assert_eq!(got.secret, 0);
+        assert_eq!(got.addresses, ["ada@example.org"]);
+        assert!(
+            other
+                .missing_keys(Scheme::Pgp, &["ada@example.org".into()])
+                .is_empty()
+        );
+        assert!(!other.has_secret_key(Scheme::Pgp, "ada@example.org"));
+
+        // Again: nothing new.
+        let again = other.import(Scheme::Pgp, &public).unwrap();
+        assert_eq!((again.new, again.unchanged), (0, 1), "{again:?}");
+
+        // The secret key makes signing possible.
+        let mine = other.import(Scheme::Pgp, &secret).unwrap();
+        assert!(mine.secret >= 1, "{mine:?}");
+        assert!(other.has_secret_key(Scheme::Pgp, "ada@example.org"));
+        other
+            .sign(Scheme::Pgp, b"hello", "ada@example.org")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_without_keys_is_refused() {
+        let Some((_dir, gpg)) = test_keyring() else {
+            return;
+        };
+        assert!(gpg.import(Scheme::Pgp, b"hello, not a key").is_err());
+    }
+
+    #[test]
+    fn key_files_are_recognised() {
+        assert_eq!(Scheme::for_key_file("me.p12", b"\x30\x82"), Scheme::Smime);
+        assert_eq!(
+            Scheme::for_key_file("x.pem", b"-----BEGIN CERTIFICATE-----"),
+            Scheme::Smime
+        );
+        assert_eq!(Scheme::for_key_file("key.gpg", b"\x99\x01"), Scheme::Pgp);
+        assert!(is_key_attachment("0xABCD.asc", "application/pgp-keys"));
+        assert!(is_key_attachment("bob.asc", "text/plain"));
+        assert!(!is_key_attachment(
+            "signature.asc",
+            "application/pgp-signature"
+        ));
+        assert!(!is_key_attachment("photo.jpg", "image/jpeg"));
+    }
 
     /// A throwaway keyring with a signing and encryption key for
     /// `ada@example.org` (no passphrase), or `None` without gpg.

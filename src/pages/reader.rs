@@ -911,7 +911,7 @@ fn attachment_card<'a>(
             a.mime_type
         )))
         .push(
-            widget::row::with_capacity(2)
+            widget::row::with_capacity(3)
                 .spacing(spacing.space_xxs)
                 .push(
                     widget::button::standard(fl!("open"))
@@ -920,6 +920,12 @@ fn attachment_card<'a>(
                 .push(
                     widget::button::text(fl!("save-as"))
                         .on_press(Message::SaveAttachment(id, index)),
+                )
+                .push_maybe(
+                    mail_core::crypto::is_key_attachment(&a.name, &a.mime_type).then(|| {
+                        widget::button::text(fl!("import-key-attachment"))
+                            .on_press(Message::ImportKeyAttachment(id, index))
+                    }),
                 ),
         );
     widget::container(column)

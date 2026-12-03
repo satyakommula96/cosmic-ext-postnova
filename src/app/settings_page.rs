@@ -172,7 +172,7 @@ impl App {
         let spacing = cosmic::theme::spacing();
         let trusted =
             self.settings.trusted_image_senders.len() + self.settings.trusted_image_domains.len();
-        widget::column::with_capacity(2)
+        widget::column::with_capacity(3)
             .spacing(spacing.space_m)
             .push(
                 widget::settings::section()
@@ -210,6 +210,18 @@ impl App {
                         widget::button::standard(fl!("forget-all"))
                             .on_press_maybe((trusted > 0).then_some(Message::ForgetTrustedImages)),
                     )),
+            )
+            .push(
+                widget::settings::section()
+                    .title(fl!("encryption-keys"))
+                    .add(
+                        widget::settings::item::builder(fl!("import-key-title"))
+                            .description(fl!("encryption-keys-hint"))
+                            .control(
+                                widget::button::standard(fl!("import-key"))
+                                    .on_press(Message::ImportKey),
+                            ),
+                    ),
             )
             .into()
     }

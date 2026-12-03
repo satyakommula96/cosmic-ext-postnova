@@ -56,6 +56,8 @@ pub enum Msg {
     Encrypt(bool),
     /// 0 OpenPGP, 1 S/MIME.
     Scheme(usize),
+    /// Import a key from a file (handled by the app).
+    ImportKey,
     /// Backspace was pressed (anywhere; acted on in an empty address input).
     Backspace,
     RemoveAttachment(usize),
@@ -873,7 +875,7 @@ impl Composer {
                 };
             }
             Msg::ToggleEmoji => self.show_emoji = !self.show_emoji,
-            Msg::Ignore | Msg::Attach => {}
+            Msg::Ignore | Msg::Attach | Msg::ImportKey => {}
             Msg::ToggleQuote => self.show_quote = !self.show_quote,
             Msg::RemoveQuote => {
                 self.quote = None;
@@ -1346,6 +1348,9 @@ impl Composer {
                             .on_toggle(Msg::Encrypt)
                             .into(),
                         widget::dropdown(&self.scheme_labels, Some(selected), Msg::Scheme).into(),
+                        widget::button::text(fl!("import-key"))
+                            .on_press(Msg::ImportKey)
+                            .into(),
                     ])
                     .row_spacing(spacing.space_xxs)
                     .column_spacing(spacing.space_m),

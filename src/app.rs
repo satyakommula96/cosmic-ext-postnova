@@ -420,6 +420,13 @@ pub enum Message {
     MarkAllRead,
     MoveTo(MessageId, FolderId),
     OpenAttachment(MessageId, usize),
+    /// Pick a key file and import it.
+    ImportKey,
+    /// Import the key attached to a message.
+    ImportKeyAttachment(MessageId, usize),
+    /// Key file name and contents to import (`None`: nothing picked).
+    ImportKeyData(Option<Result<(String, Vec<u8>), String>>),
+    KeyImported(Result<mail_core::crypto::Imported, String>),
     SaveAttachment(MessageId, usize),
     PreviewLoaded(MessageId, usize, Vec<u8>),
     PageHover(MessageId, cosmic::iced::Point),
@@ -1542,6 +1549,80 @@ impl App {
                 }
             }
             Message::Composer(composer::Msg::SaveDraft) => return self.save_draft(true),
+            Message::Composer(composer::Msg::ImportKey) | Message::ImportKey => {
+                return cosmic::task::future(async move {
+                    Message::ImportKeyData(pick_key_file().await)
+                });
+            }
+            Message::ImportKeyAttachment(id, index) => {
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let file = service
+                    .attachment(id, index)
+                    .map(|(name, _, data)| (name, data))
+                    .map_err(|e| e.to_string());
+                return cosmic::Application::update(self, Message::ImportKeyData(Some(file)));
+            }
+            Message::ImportKeyData(file) => {
+                let Some(file) = file else {
+                    return Task::none();
+                };
+                return cosmic::task::future(async move {
+                    let result = match file {
+                        Ok((name, data)) => tokio::task::spawn_blocking(move || {
+                            let scheme = mail_core::crypto::Scheme::for_key_file(&name, &data);
+                            mail_core::crypto::Gpg::default()
+                                .import(scheme, &data)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string())),
+                        Err(e) => Err(e),
+                    };
+                    Message::KeyImported(result)
+                });
+            }
+            Message::KeyImported(result) => {
+                let text = match &result {
+                    Ok(imported) => {
+                        tracing::info!(
+                            new = imported.new,
+                            secret = imported.secret,
+                            "key imported"
+                        );
+                        let addresses = if imported.addresses.is_empty() {
+                            "?".to_owned()
+                        } else {
+                            imported.addresses.join(", ")
+                        };
+                        if imported.new == 0 && imported.secret == 0 {
+                            fl!("key-unchanged", addresses = addresses)
+                        } else {
+                            fl!(
+                                "key-imported",
+                                secret = imported.secret.min(1),
+                                addresses = addresses
+                            )
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("key import failed: {e}");
+                        fl!("key-import-failed", error = e.clone())
+                    }
+                };
+                // The composer's key note may have changed.
+                self.key_check_pending = None;
+                if let Some(composer) = &mut self.composer {
+                    composer.key_note = None;
+                }
+                let recheck = self.check_keys();
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(text))
+                    .map(cosmic::Action::App);
+                return Task::batch([toast, recheck]);
+            }
             Message::Composer(composer::Msg::Attach) => {
                 return cosmic::task::future(
                     async move { Message::FilesAttached(pick_files().await) },
@@ -1772,21 +1853,6 @@ impl App {
                     if keys != keys_before {
                         composer.key_note = None;
                     }
-                    if let Some(check) = keys
-                        && composer.key_note.is_none()
-                        && self.key_check_pending.as_ref() != Some(&check)
-                    {
-                        self.key_check_pending = Some(check.clone());
-                        tasks.push(cosmic::task::future(async move {
-                            let note = tokio::task::spawn_blocking({
-                                let check = check.clone();
-                                move || check.run()
-                            })
-                            .await
-                            .unwrap_or_else(|e| (true, e.to_string()));
-                            Message::KeysChecked(check, note)
-                        }));
-                    }
                     if address_edit {
                         // Suggest people as an address is typed.
                         composer.suggestions = match (composer.address_query(), &self.service) {
@@ -1813,6 +1879,7 @@ impl App {
                         }));
                     }
                 }
+                tasks.push(self.check_keys());
                 return Task::batch(tasks);
             }
             Message::Sent(generation, result) => {
@@ -3154,6 +3221,57 @@ async fn pick_files() -> Result<Vec<mail_core::models::OutgoingAttachment>, Stri
 /// The search field, so a shortcut can focus it.
 fn search_id() -> widget::Id {
     widget::Id::new("message-search")
+}
+
+impl App {
+    /// Looks the composer's keys up in the background when signing or
+    /// encrypting is chosen and no answer is shown or on its way.
+    fn check_keys(&mut self) -> Task<Message> {
+        let Some(composer) = &self.composer else {
+            return Task::none();
+        };
+        let Some(check) = key_check(&self.accounts, composer) else {
+            return Task::none();
+        };
+        if composer.key_note.is_some() || self.key_check_pending.as_ref() == Some(&check) {
+            return Task::none();
+        }
+        self.key_check_pending = Some(check.clone());
+        cosmic::task::future(async move {
+            let note = tokio::task::spawn_blocking({
+                let check = check.clone();
+                move || check.run()
+            })
+            .await
+            .unwrap_or_else(|e| (true, e.to_string()));
+            Message::KeysChecked(check, note)
+        })
+    }
+}
+
+/// Asks for a key file; `None` when cancelled.
+async fn pick_key_file() -> Option<Result<(String, Vec<u8>), String>> {
+    use cosmic::dialog::file_chooser::{self, open::Dialog};
+    let response = match Dialog::new()
+        .title(fl!("import-key-title"))
+        .open_file()
+        .await
+    {
+        Ok(response) => response,
+        Err(file_chooser::Error::Cancelled) => return None,
+        Err(e) => return Some(Err(fl!("file-picker-failed", error = e.to_string()))),
+    };
+    let path = response.url().to_file_path().ok()?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(
+        tokio::fs::read(&path)
+            .await
+            .map(|data| (name.clone(), data))
+            .map_err(|e| fl!("file-read-failed", name = name, error = e.to_string())),
+    )
 }
 
 /// The keyring lookup the composer's signing/encryption choice needs.
