@@ -39,7 +39,7 @@ impl App {
     pub(super) fn quit(&mut self) -> Task<Message> {
         // Asked again while sending: quit anyway.
         if self.outbox.is_empty() || self.quit_when_sent {
-            return cosmic::iced::exit();
+            exit_now();
         }
         tracing::info!(waiting = self.outbox.len(), "sending before quitting");
         self.quit_when_sent = true;

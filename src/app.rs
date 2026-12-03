@@ -28,6 +28,71 @@ const LIST_LIMIT: usize = 500;
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// How far (in logical pixels) the pointer moves with the button down
+/// before a click on a message becomes a drag that selects text.
+const DRAG_DISTANCE: f32 = 6.0;
+/// Work on the UI thread longer than this is logged: the window cannot
+/// respond meanwhile.
+const SLOW_UI: Duration = Duration::from_millis(50);
+
+/// Slow updates are logged unless `POSTNOVA_SLOW_LOG=0`.
+fn slow_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("POSTNOVA_SLOW_LOG").map_or(true, |v| v != "0"))
+}
+
+/// Ends the process once Postnova's own work is done. Letting the windowing
+/// and graphics libraries tear down could crash (a segfault after the
+/// window closed); nothing of ours needs it: settings are saved as they
+/// change, the log is written straight to its file, and the database is
+/// consistent without being closed.
+fn exit_now() -> ! {
+    tracing::info!("Postnova quitting");
+    std::process::exit(0)
+}
+
+/// Decodes `%XX` escapes (as in `mailto:` addresses).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod percent_tests {
+    #[test]
+    fn mailto_addresses_are_decoded() {
+        assert_eq!(
+            super::percent_decode("j%2Edoe%40example.com"),
+            "j.doe@example.com"
+        );
+        assert_eq!(
+            super::percent_decode("plain@example.com"),
+            "plain@example.com"
+        );
+        assert_eq!(super::percent_decode("odd%zz"), "odd%zz");
+    }
+}
+
+/// A message's variant name, without the data it carries.
+fn message_kind(message: &Message) -> String {
+    let text = format!("{message:?}");
+    let end = text.find(['(', ' ', '{']).unwrap_or(text.len());
+    text[..end].to_owned()
+}
 /// Drafts save this long after typing stops.
 const AUTOSAVE_AFTER: Duration = Duration::from_secs(10);
 const SEARCH_LIMIT: usize = 300;
@@ -361,6 +426,10 @@ pub enum Message {
     Delete(MessageId),
     SyncAccount(AccountId),
     AskRemoveAccount(AccountId),
+    /// Ask before deleting a folder (a label, on Gmail), then delete it.
+    AskDeleteFolder(mail_core::models::FolderId),
+    DeleteFolder(mail_core::models::FolderId),
+    FolderDeleted(String, Result<(), String>),
     RemoveAccount(AccountId),
     CancelDialog,
     OpenLink(String),
@@ -435,7 +504,26 @@ pub enum Message {
     SaveAttachment(MessageId, usize),
     PreviewLoaded(MessageId, usize, Vec<u8>),
     PageHover(MessageId, cosmic::iced::Point),
+    /// Left button down on a message body.
     PageClick(MessageId),
+    /// Left button up on a message body: a click, unless it became a drag.
+    PageRelease(MessageId),
+    /// The pointer left a message body.
+    PageLeave(MessageId),
+    /// Show a message as selectable text (a drag or a right click).
+    SelectText(MessageId),
+    /// Right click on a rendered page: copies the link under the pointer
+    /// (just the address for an email link), else selects text.
+    PageRightClick(MessageId),
+    LinkToCopy(MessageId, Option<String>),
+    /// Pointer over the subject, button down on it, and leaving it.
+    SubjectHover(cosmic::iced::Point),
+    SubjectPress(String),
+    SubjectLeave,
+    /// Show the subject as selectable text, or go back.
+    SelectSubject(String),
+    SubjectDone,
+    SubjectAction(cosmic::iced::widget::text_editor::Action),
     PageRendered(
         MessageId,
         mail_render::Options,
@@ -497,6 +585,8 @@ pub struct App {
     /// Folder roles, to offer the right actions (e.g. "Not junk").
     roles: HashMap<FolderId, FolderRole>,
     confirm_remove: Option<AccountId>,
+    /// The folder waiting for "Delete folder?" to be answered.
+    confirm_delete_folder: Option<mail_core::models::FolderId>,
     composer: Option<Composer>,
     settings: Settings,
     settings_open: bool,
@@ -522,7 +612,8 @@ pub struct App {
     simple_view: HashSet<MessageId>,
     /// HTML messages shown at actual size (scrolling sideways).
     fit_width: HashSet<MessageId>,
-    /// Replies in a conversation whose quoted history is shown.
+    /// Replies whose quoted history is switched from its default (hidden
+    /// in a conversation, shown in a lone reply).
     show_quoted: HashSet<MessageId>,
     /// Thumbnails of image attachments, and which have been requested.
     previews: HashMap<(MessageId, usize), widget::image::Handle>,
@@ -531,6 +622,14 @@ pub struct App {
     previews_requested: HashSet<(MessageId, usize)>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
+    /// Where the left button went down on a message body: a click opens a
+    /// link, a drag switches the message to selectable text.
+    press: Option<(MessageId, cosmic::iced::Point)>,
+    /// The open conversation's subject as selectable text, while selecting.
+    subject_select: Option<(String, cosmic::iced::widget::text_editor::Content)>,
+    /// Where the left button went down on the subject, and the pointer.
+    subject_press: Option<(String, cosmic::iced::Point)>,
+    subject_hover: cosmic::iced::Point,
     window_width: f32,
     resizing: Option<Splitter>,
     recipients_open: HashSet<MessageId>,
@@ -563,6 +662,9 @@ pub struct App {
     /// Open message tabs (head message, subject); the active one is
     /// `selected`.
     tabs: Vec<(MessageId, String)>,
+    /// A message was opened in a new tab: the tab bar stays until the
+    /// last tab is closed, even with one left.
+    tabs_shown: bool,
     /// The reader's "Move to" folder list is open.
     move_menu: bool,
     /// The open conversation shows every collapsed message.
@@ -659,6 +761,7 @@ impl cosmic::Application for App {
             notice: None,
             roles: HashMap::new(),
             confirm_remove: None,
+            confirm_delete_folder: None,
             composer: None,
             settings: Settings::load(),
             settings_open: false,
@@ -683,6 +786,10 @@ impl cosmic::Application for App {
             select_text: HashMap::new(),
             previews_requested: HashSet::new(),
             hover: None,
+            press: None,
+            subject_select: None,
+            subject_press: None,
+            subject_hover: cosmic::iced::Point::ORIGIN,
             window_width: 1280.0,
             resizing: None,
             recipients_open: HashSet::new(),
@@ -704,6 +811,7 @@ impl cosmic::Application for App {
             logos: Default::default(),
             logos_requested: HashSet::new(),
             tabs: Vec::new(),
+            tabs_shown: false,
             move_menu: false,
             show_all_messages: false,
             email_theme_labels: vec![
@@ -913,6 +1021,36 @@ impl cosmic::Application for App {
                     .into(),
             );
         }
+        if let Some(id) = self.confirm_delete_folder
+            && let Some(folder) = self.folders.values().flatten().find(|f| f.id == id)
+        {
+            let gmail = self
+                .accounts
+                .iter()
+                .find(|a| a.id == folder.account_id)
+                .is_some_and(|a| a.config.imap.host.to_ascii_lowercase().contains("gmail"));
+            let body = if gmail {
+                fl!("delete-label-body")
+            } else {
+                fl!("delete-folder-body")
+            };
+            return Some(
+                widget::dialog()
+                    .title(fl!(
+                        "delete-folder-title",
+                        name = sidebar::folder_label(folder)
+                    ))
+                    .body(body)
+                    .primary_action(
+                        widget::button::destructive(fl!("delete"))
+                            .on_press(Message::DeleteFolder(id)),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CancelDialog),
+                    )
+                    .into(),
+            );
+        }
         let id = self.confirm_remove?;
         let email = self
             .accounts
@@ -1021,7 +1159,11 @@ impl cosmic::Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let started = std::time::Instant::now();
+        // Only the kind of message is logged, never what it carries.
+        let kind = slow_log_enabled().then(|| message_kind(&message));
         let task = self.update_inner(message);
+        let handled = started.elapsed();
         // Render (or re-render) open HTML messages whose inputs changed.
         let render = self.render_missing();
         let previews = self.load_previews();
@@ -1029,6 +1171,17 @@ impl cosmic::Application for App {
         let badge = self.update_badge();
         let composer = self.sync_composer_window();
         let unlock = self.unlock_missing();
+        let total = started.elapsed();
+        if let Some(kind) = kind
+            && total > SLOW_UI
+        {
+            tracing::warn!(
+                message = kind,
+                handled_ms = handled.as_millis() as u64,
+                total_ms = total.as_millis() as u64,
+                "slow update: the window could not respond meanwhile"
+            );
+        }
         Task::batch([task, render, previews, logos, badge, composer, unlock])
     }
 
@@ -1140,299 +1293,16 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let spacing = cosmic::theme::spacing();
-        if let Err(e) = &self.service {
-            return widget::container(widget::text::body(fl!("storage-error", error = e.as_str())))
-                .center(Length::Fill)
-                .into();
-        }
-
-        if self.accounts.is_empty() {
-            let welcome = widget::column::with_capacity(3)
-                .spacing(spacing.space_s)
-                .align_x(Alignment::Center)
-                .push(widget::text::title3(fl!("welcome")))
-                .push(widget::text::body(fl!("welcome-body")))
-                .push(
-                    widget::button::suggested(fl!("add-account")).on_press(Message::OpenAddAccount),
-                );
-            return widget::container(welcome).center(Length::Fill).into();
-        }
-
-        let show_account = !matches!(self.active, Mailbox::Folder(_)) && self.accounts.len() > 1;
-        let toolbar = widget::row::with_capacity(3)
-            .spacing(spacing.space_xxs)
-            .align_y(Alignment::Center)
-            .padding([
-                spacing.space_s,
-                spacing.space_s,
-                spacing.space_xxs,
-                spacing.space_s,
-            ])
-            .push(
-                widget::button::icon(icon::from_name(if self.show_sidebar {
-                    "navbar-open-symbolic"
-                } else {
-                    "navbar-closed-symbolic"
-                }))
-                .tooltip(if self.show_sidebar {
-                    fl!("hide-sidebar")
-                } else {
-                    fl!("show-sidebar")
-                })
-                .on_press(Message::ToggleSidebar),
-            )
-            .push(self.list_heading())
-            .push(
-                widget::button::icon(bundled_icon(include_bytes!(
-                    "../resources/icons/toolbar/filter-symbolic.svg"
-                )))
-                .tooltip(fl!("filter"))
-                .selected(self.show_filters || self.list_filter != ListFilter::All)
-                .on_press(Message::ToggleFilters),
-            )
-            .push(
-                widget::button::icon(bundled_icon(include_bytes!(
-                    "../resources/icons/toolbar/select-messages-symbolic.svg"
-                )))
-                .tooltip(fl!("select-messages"))
-                .selected(self.selecting)
-                .on_press(Message::ToggleSelecting),
-            )
-            .push(
-                widget::button::icon(bundled_icon(include_bytes!(
-                    "../resources/icons/toolbar/mark-all-read-symbolic.svg"
-                )))
-                .tooltip(fl!("mark-all-read"))
-                .on_press_maybe(
-                    self.messages
-                        .iter()
-                        .any(|m| m.unread)
-                        .then_some(Message::MarkAllRead),
-                ),
-            )
-            .push(
-                widget::button::icon(icon::from_name("view-refresh-symbolic"))
-                    .tooltip(if self.syncing.is_empty() {
-                        fl!("refresh")
-                    } else {
-                        fl!("syncing")
-                    })
-                    .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh)),
-            );
-        let mut list = widget::column::with_capacity(5).push(toolbar);
-        if let Some((folder, have, total)) = &self.backfill {
-            list = list.push(
-                widget::container(widget::text::caption(fl!(
-                    "full-history-progress",
-                    folder = folder.clone(),
-                    have = have.to_string(),
-                    total = total.to_string()
-                )))
-                .padding([
-                    0,
-                    spacing.space_s,
-                    spacing.space_xxs,
-                    spacing.space_s,
-                ]),
+        let started = std::time::Instant::now();
+        let view = self.main_view();
+        let took = started.elapsed();
+        if took > SLOW_UI && slow_log_enabled() {
+            tracing::warn!(
+                ms = took.as_millis() as u64,
+                "slow view: building the window took long"
             );
         }
-        if self.show_filters || self.list_filter != ListFilter::All {
-            let chip = |label: String, filter: ListFilter| {
-                let button = if self.list_filter == filter {
-                    widget::button::suggested(label)
-                } else {
-                    widget::button::standard(label)
-                };
-                button.on_press(Message::SetFilter(filter))
-            };
-            list = list.push(
-                widget::row::with_capacity(3)
-                    .spacing(spacing.space_xxs)
-                    .padding([0, spacing.space_s, spacing.space_xxs, spacing.space_s])
-                    .push(chip(fl!("filter-all"), ListFilter::All))
-                    .push(chip(fl!("filter-unread"), ListFilter::Unread))
-                    .push(chip(fl!("starred"), ListFilter::Starred)),
-            );
-        }
-        if !self.offline.is_empty() {
-            list = list.push(self.offline_bar());
-        }
-        if let Some(notice) = &self.notice {
-            list = list.push(
-                widget::container(
-                    widget::warning(notice.as_str()).on_close(Message::DismissNotice),
-                )
-                .padding(spacing.space_xs),
-            );
-        }
-        // The open folder's own Gmail label is not repeated on every card.
-        let folder_label = match self.active {
-            Mailbox::Folder(id) => self
-                .folders
-                .values()
-                .flatten()
-                .find(|f| f.id == id)
-                .map(|f| f.path.as_str()),
-            _ => None,
-        };
-        let list = list.push(message_list::view(
-            &self.messages,
-            self.selected,
-            &self.picked,
-            &self.accounts,
-            show_account,
-            !self.search.trim().is_empty(),
-            message_list::ListStyle {
-                compact: self.settings.compact_list,
-                width: self.settings.list_width,
-                selecting: self.selecting,
-                folder_label,
-                logos: self.settings.sender_logos.then_some(&self.logos),
-                window: self.core.main_window_id(),
-            },
-        ));
-        // While searching: look on the server for mail not downloaded yet.
-        let list = if self.search.trim().is_empty() {
-            list
-        } else {
-            list.push(
-                widget::container(
-                    widget::button::standard(if self.server_searching {
-                        fl!("searching-server")
-                    } else {
-                        fl!("search-server")
-                    })
-                    .leading_icon(icon::from_name("edit-find-symbolic"))
-                    .on_press_maybe((!self.server_searching).then_some(Message::SearchServer)),
-                )
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding(cosmic::theme::spacing().space_xs),
-            )
-        };
-
-        let selected = self
-            .selected
-            .and_then(|id| self.messages.iter().find(|m| m.id == id));
-        let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
-        // Built inside `responsive` so the pane's real width is known; it is
-        // recorded for the next render and used to fit the email.
-        let measured = self.reader_measured.clone();
-        // The composer stays outside `responsive`, which rebuilds its content
-        // on layout and would reset the text fields' focus and cursor.
-        let reader: Element<'_, Message> = match &self.composer {
-            Some(composer) if self.composer_window.is_none() => {
-                composer.view().map(Message::Composer)
-            }
-            _ if !self.picked.is_empty() => self.bulk_view(),
-            _ => cosmic::iced::widget::responsive(move |size| {
-                measured.set(size.width);
-                let content = reader::view(
-                    selected,
-                    role,
-                    &self.conversation,
-                    &self.bodies,
-                    &self.expanded,
-                    reader::Html {
-                        pages: &self.pages,
-                        remote_allowed: &self.remote_allowed,
-                        simple: &self.simple_view,
-                        recipients_open: &self.recipients_open,
-                        me: &self.my_addresses,
-                        sheet_width: self.sheet_width_for(size.width),
-                        fit_width: &self.fit_width,
-                        show_quoted: &self.show_quoted,
-                        in_thread: self.conversation.len() > 1,
-                        previews: &self.previews,
-                        select_text: &self.select_text,
-                        move_targets: &self.move_targets,
-                        logos: self.settings.sender_logos.then_some(&self.logos),
-                        move_menu: self.move_menu,
-                        show_all: self.show_all_messages,
-                        invite_answers: &self.invite_answers,
-                        dark_override: &self.dark_override,
-                        quick_reply: &self.quick_reply,
-                        dark_default: self.settings.email_theme.dark(cosmic::theme::is_dark()),
-                        secure: &self.secure,
-                    },
-                    self.settings.chat_view,
-                );
-                widget::container(content)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            })
-            .into(),
-        };
-
-        let sidebar = || {
-            sidebar::view(sidebar::SidebarData {
-                accounts: &self.accounts,
-                folders: &self.folders,
-                starred: self.starred,
-                active: self.active,
-                collapsed: &self.collapsed,
-                filter: &self.folder_filter,
-                account_menu: self.account_menu,
-                width: self.settings.sidebar_width,
-                queued: self.queued.len(),
-            })
-        };
-
-        if self.core.is_condensed() {
-            let page = if self.show_sidebar {
-                sidebar()
-            } else if selected.is_some() || self.composer.is_some() {
-                reader
-            } else {
-                list.into()
-            };
-            return widget::toaster::toaster(&self.toasts, page);
-        }
-
-        // Open message tabs above the reader.
-        let tabs = if self.composer.is_none() && self.picked.is_empty() {
-            self.tab_bar()
-        } else {
-            None
-        };
-        let reader: Element<'_, Message> = match tabs {
-            Some(bar) => widget::column::with_capacity(2)
-                .push(bar)
-                .push(reader)
-                .into(),
-            None => reader,
-        };
-        let mut row = widget::row::with_capacity(5);
-        if self.settings.compact_list {
-            // Full width: the list, or the open message in its place.
-            if self.show_sidebar {
-                row = row
-                    .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
-                    .push(splitter(Splitter::Sidebar, self.resizing));
-            }
-            let main: Element<'_, Message> = if selected.is_some() || self.composer.is_some() {
-                reader
-            } else {
-                list.into()
-            };
-            let row = row
-                .push(pane(main).width(Length::Fill))
-                .padding(PANES_PADDING);
-            return widget::toaster::toaster(&self.toasts, row);
-        }
-        if self.show_sidebar {
-            row = row
-                .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
-                .push(splitter(Splitter::Sidebar, self.resizing));
-        }
-        let row = row
-            .push(pane(list).width(Length::Fixed(self.settings.list_width)))
-            .push(splitter(Splitter::List, self.resizing))
-            .push(pane(reader).width(Length::Fill))
-            .padding(PANES_PADDING);
-        widget::toaster::toaster(&self.toasts, row)
+        view
     }
 
     fn on_escape(&mut self) -> Task<Message> {
@@ -1955,7 +1825,7 @@ impl App {
                     Ok((account, queued)) => {
                         tracing::info!(account, queued, "message sent or queued");
                         if quit {
-                            return cosmic::iced::exit();
+                            exit_now();
                         }
                         let text = if queued {
                             fl!("sent-when-online")
@@ -2142,13 +2012,8 @@ impl App {
                 Err(e) => self.notice = Some(fl!("unsubscribe-failed", error = e)),
             },
             Message::ToggleSelectText(id) => {
-                if self.select_text.remove(&id).is_none()
-                    && let Some(text) = self.message_text(id)
-                {
-                    self.select_text.insert(
-                        id,
-                        cosmic::iced::widget::text_editor::Content::with_text(&text),
-                    );
+                if self.select_text.remove(&id).is_none() {
+                    self.show_selectable(id);
                 }
             }
             Message::SelectTextAction(id, action) => {
@@ -2185,8 +2050,105 @@ impl App {
                     self.simple_view.insert(id);
                 }
             }
-            Message::PageHover(id, point) => self.hover = Some((id, point)),
+            Message::PageHover(id, point) => {
+                self.hover = Some((id, point));
+                if let Some((pressed, start)) = self.press
+                    && pressed == id
+                    && start.distance(point) > DRAG_DISTANCE
+                {
+                    self.press = None;
+                    self.show_selectable(id);
+                }
+            }
             Message::PageClick(id) => {
+                self.press = self
+                    .hover
+                    .filter(|(hovered, _)| *hovered == id)
+                    .or(Some((id, cosmic::iced::Point::ORIGIN)));
+            }
+            Message::PageLeave(id) => {
+                if self.press.is_some_and(|(pressed, _)| pressed == id) {
+                    self.press = None;
+                }
+            }
+            Message::SelectText(id) => self.show_selectable(id),
+            Message::PageRightClick(id) => {
+                let Some((_, point)) = self.hover.filter(|(h, _)| *h == id) else {
+                    self.show_selectable(id);
+                    return Task::none();
+                };
+                let factor = match self.pages.get(&id) {
+                    Some(PageState::Ready(page)) => {
+                        page.css_width
+                            / page.display_width(self.sheet_width(), self.fit_width.contains(&id))
+                    }
+                    _ => {
+                        self.show_selectable(id);
+                        return Task::none();
+                    }
+                };
+                let (x, y) = (point.x * factor, point.y * factor);
+                let renderer = self.renderer.clone();
+                return cosmic::task::future(async move {
+                    Message::LinkToCopy(id, renderer.link_at(id as u64, x, y).await)
+                });
+            }
+            Message::LinkToCopy(id, link) => match link {
+                Some(link) => {
+                    let (text, toast) = match link
+                        .strip_prefix("mailto:")
+                        .or_else(|| link.strip_prefix("MAILTO:"))
+                    {
+                        // Just the address: no "?subject=…" or encoding.
+                        Some(rest) => {
+                            let address = rest.split('?').next().unwrap_or(rest);
+                            let address = percent_decode(address);
+                            (address, fl!("address-copied"))
+                        }
+                        None => (link, fl!("link-copied")),
+                    };
+                    let toast = self
+                        .toasts
+                        .push(widget::toaster::Toast::new(toast))
+                        .map(cosmic::Action::App);
+                    return Task::batch([cosmic::iced::clipboard::write(text), toast]);
+                }
+                None => self.show_selectable(id),
+            },
+            Message::SubjectHover(point) => {
+                self.subject_hover = point;
+                if self
+                    .subject_press
+                    .as_ref()
+                    .is_some_and(|(_, start)| start.distance(point) > DRAG_DISTANCE)
+                    && let Some((subject, _)) = self.subject_press.take()
+                {
+                    let content = cosmic::iced::widget::text_editor::Content::with_text(&subject);
+                    self.subject_select = Some((subject, content));
+                }
+            }
+            Message::SubjectPress(subject) => {
+                self.subject_press = Some((subject, self.subject_hover));
+            }
+            Message::SubjectLeave => self.subject_press = None,
+            Message::SelectSubject(subject) => {
+                let content = cosmic::iced::widget::text_editor::Content::with_text(&subject);
+                self.subject_select = Some((subject, content));
+            }
+            Message::SubjectDone => self.subject_select = None,
+            Message::SubjectAction(action) => {
+                // Read-only: selection, movement and copy, never edits.
+                if !action.is_edit()
+                    && let Some((_, content)) = &mut self.subject_select
+                {
+                    content.perform(action);
+                }
+            }
+            Message::PageRelease(id) => {
+                // Only a click (not a drag) on a rendered page opens a link.
+                if self.press.take().is_none_or(|(pressed, _)| pressed != id) {
+                    return Task::none();
+                }
                 let Some((hovered, point)) = self.hover else {
                     return Task::none();
                 };
@@ -2196,11 +2158,11 @@ impl App {
                 // The page may be shown scaled down to fit the pane, or
                 // smaller than laid out (painted at a lower scale).
                 let factor = match self.pages.get(&id) {
-                    Some(PageState::Ready(page)) => {
+                    Some(PageState::Ready(page)) if !self.simple_view.contains(&id) => {
                         page.css_width
                             / page.display_width(self.sheet_width(), self.fit_width.contains(&id))
                     }
-                    _ => 1.0,
+                    _ => return Task::none(),
                 };
                 let (x, y) = (point.x * factor, point.y * factor);
                 let renderer = self.renderer.clone();
@@ -2344,9 +2306,22 @@ impl App {
             Message::SetChatView(on) => {
                 self.settings.chat_view = on;
                 self.settings.save();
-                // Reopen so the right messages start expanded.
-                if let Some(id) = self.selected {
-                    return cosmic::Application::update(self, Message::Open(id));
+                // The open conversation keeps its loaded bodies; only which
+                // messages start expanded changes (chat view: none).
+                if self.selected.is_some() {
+                    self.expanded = if on {
+                        HashSet::new()
+                    } else {
+                        let mut open: HashSet<MessageId> = self
+                            .conversation
+                            .iter()
+                            .filter(|m| m.unread)
+                            .map(|m| m.id)
+                            .collect();
+                        open.extend(self.conversation.last().map(|m| m.id));
+                        open
+                    };
+                    return self.load_missing_bodies();
                 }
             }
             Message::SetCompactList(on) => {
@@ -2364,6 +2339,7 @@ impl App {
                     }
                     self.tabs.push((id, String::new()));
                 }
+                self.tabs_shown = true;
                 self.picked.clear();
                 return cosmic::Application::update(self, Message::Open(id));
             }
@@ -2392,6 +2368,7 @@ impl App {
                     return self.close_tab(id);
                 }
                 self.tabs.clear();
+                self.tabs_shown = false;
                 self.selected = None;
                 self.clear_reader();
             }
@@ -3131,7 +3108,62 @@ impl App {
                 }
             }
             Message::AskRemoveAccount(id) => self.confirm_remove = Some(id),
+            Message::AskDeleteFolder(id) => self.confirm_delete_folder = Some(id),
+            Message::DeleteFolder(id) => {
+                self.confirm_delete_folder = None;
+                let Ok(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                let Some(folder) = self.folders.values().flatten().find(|f| f.id == id) else {
+                    return Task::none();
+                };
+                let name = sidebar::folder_label(folder);
+                let account = folder.account_id;
+                // Leave the folder before it goes away.
+                if self.active == Mailbox::Folder(id) {
+                    let inbox = self.folders.get(&account).and_then(|folders| {
+                        folders
+                            .iter()
+                            .find(|f| f.role == Some(FolderRole::Inbox))
+                            .map(|f| f.id)
+                    });
+                    self.active =
+                        inbox.map_or(Mailbox::Combined(FolderRole::Inbox), Mailbox::Folder);
+                    self.selected = None;
+                    self.clear_reader();
+                    self.reload_messages();
+                }
+                let toast = self
+                    .toasts
+                    .push(widget::toaster::Toast::new(fl!(
+                        "folder-deleting",
+                        name = name.as_str()
+                    )))
+                    .map(cosmic::Action::App);
+                let delete = cosmic::task::future(async move {
+                    let result = service.delete_folder(id).await.map_err(|e| e.to_string());
+                    Message::FolderDeleted(name, result)
+                });
+                return Task::batch([toast, delete]);
+            }
+            Message::FolderDeleted(name, result) => match result {
+                Ok(()) => {
+                    self.reload();
+                    return self
+                        .toasts
+                        .push(widget::toaster::Toast::new(fl!(
+                            "folder-deleted",
+                            name = name
+                        )))
+                        .map(cosmic::Action::App);
+                }
+                Err(e) => {
+                    tracing::warn!(folder = name, "could not delete folder: {e}");
+                    self.notice = Some(fl!("folder-delete-failed", name = name, error = e));
+                }
+            },
             Message::CancelDialog => {
+                self.confirm_delete_folder = None;
                 self.confirm_remove = None;
                 self.confirm_unsubscribe = None;
             }
@@ -3414,5 +3446,305 @@ mod tests {
             shortcut_for(&Key::Named(Named::ArrowDown), Modifiers::empty(), false),
             Some(Shortcut::Next)
         );
+    }
+}
+
+impl App {
+    /// The main window's content (see `view`, which times it).
+    fn main_view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        if let Err(e) = &self.service {
+            return widget::container(widget::text::body(fl!("storage-error", error = e.as_str())))
+                .center(Length::Fill)
+                .into();
+        }
+
+        if self.accounts.is_empty() {
+            let welcome = widget::column::with_capacity(3)
+                .spacing(spacing.space_s)
+                .align_x(Alignment::Center)
+                .push(widget::text::title3(fl!("welcome")))
+                .push(widget::text::body(fl!("welcome-body")))
+                .push(
+                    widget::button::suggested(fl!("add-account")).on_press(Message::OpenAddAccount),
+                );
+            return widget::container(welcome).center(Length::Fill).into();
+        }
+
+        let show_account = !matches!(self.active, Mailbox::Folder(_)) && self.accounts.len() > 1;
+        let toolbar = widget::row::with_capacity(3)
+            .spacing(spacing.space_xxs)
+            .align_y(Alignment::Center)
+            .padding([
+                spacing.space_s,
+                spacing.space_s,
+                spacing.space_xxs,
+                spacing.space_s,
+            ])
+            .push(
+                widget::button::icon(icon::from_name(if self.show_sidebar {
+                    "navbar-open-symbolic"
+                } else {
+                    "navbar-closed-symbolic"
+                }))
+                .tooltip(if self.show_sidebar {
+                    fl!("hide-sidebar")
+                } else {
+                    fl!("show-sidebar")
+                })
+                .on_press(Message::ToggleSidebar),
+            )
+            .push(self.list_heading())
+            .push(
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../resources/icons/toolbar/filter-symbolic.svg"
+                )))
+                .tooltip(fl!("filter"))
+                .selected(self.show_filters || self.list_filter != ListFilter::All)
+                .on_press(Message::ToggleFilters),
+            )
+            .push(
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../resources/icons/toolbar/select-messages-symbolic.svg"
+                )))
+                .tooltip(fl!("select-messages"))
+                .selected(self.selecting)
+                .on_press(Message::ToggleSelecting),
+            )
+            .push(
+                widget::button::icon(bundled_icon(include_bytes!(
+                    "../resources/icons/toolbar/mark-all-read-symbolic.svg"
+                )))
+                .tooltip(fl!("mark-all-read"))
+                .on_press_maybe(
+                    self.messages
+                        .iter()
+                        .any(|m| m.unread)
+                        .then_some(Message::MarkAllRead),
+                ),
+            )
+            .push(
+                widget::button::icon(icon::from_name("view-refresh-symbolic"))
+                    .tooltip(if self.syncing.is_empty() {
+                        fl!("refresh")
+                    } else {
+                        fl!("syncing")
+                    })
+                    .on_press_maybe(self.syncing.is_empty().then_some(Message::Refresh)),
+            );
+        let mut list = widget::column::with_capacity(5).push(toolbar);
+        if let Some((folder, have, total)) = &self.backfill {
+            list = list.push(
+                widget::container(widget::text::caption(fl!(
+                    "full-history-progress",
+                    folder = folder.clone(),
+                    have = have.to_string(),
+                    total = total.to_string()
+                )))
+                .padding([
+                    0,
+                    spacing.space_s,
+                    spacing.space_xxs,
+                    spacing.space_s,
+                ]),
+            );
+        }
+        if self.show_filters || self.list_filter != ListFilter::All {
+            let chip = |label: String, filter: ListFilter| {
+                let button = if self.list_filter == filter {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                };
+                button.on_press(Message::SetFilter(filter))
+            };
+            list = list.push(
+                widget::row::with_capacity(3)
+                    .spacing(spacing.space_xxs)
+                    .padding([0, spacing.space_s, spacing.space_xxs, spacing.space_s])
+                    .push(chip(fl!("filter-all"), ListFilter::All))
+                    .push(chip(fl!("filter-unread"), ListFilter::Unread))
+                    .push(chip(fl!("starred"), ListFilter::Starred)),
+            );
+        }
+        if !self.offline.is_empty() {
+            list = list.push(self.offline_bar());
+        }
+        if let Some(notice) = &self.notice {
+            list = list.push(
+                widget::container(
+                    widget::warning(notice.as_str()).on_close(Message::DismissNotice),
+                )
+                .padding(spacing.space_xs),
+            );
+        }
+        // The open folder's own Gmail label is not repeated on every card.
+        let folder_label = match self.active {
+            Mailbox::Folder(id) => self
+                .folders
+                .values()
+                .flatten()
+                .find(|f| f.id == id)
+                .map(|f| f.path.as_str()),
+            _ => None,
+        };
+        let list = list.push(message_list::view(
+            &self.messages,
+            self.selected,
+            &self.picked,
+            &self.accounts,
+            show_account,
+            !self.search.trim().is_empty(),
+            message_list::ListStyle {
+                compact: self.settings.compact_list,
+                width: self.settings.list_width,
+                selecting: self.selecting,
+                folder_label,
+                logos: self.settings.sender_logos.then_some(&self.logos),
+                window: self.core.main_window_id(),
+            },
+        ));
+        // While searching: look on the server for mail not downloaded yet.
+        let list = if self.search.trim().is_empty() {
+            list
+        } else {
+            list.push(
+                widget::container(
+                    widget::button::standard(if self.server_searching {
+                        fl!("searching-server")
+                    } else {
+                        fl!("search-server")
+                    })
+                    .leading_icon(icon::from_name("edit-find-symbolic"))
+                    .on_press_maybe((!self.server_searching).then_some(Message::SearchServer)),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(cosmic::theme::spacing().space_xs),
+            )
+        };
+
+        let selected = self
+            .selected
+            .and_then(|id| self.messages.iter().find(|m| m.id == id));
+        let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
+        // Built inside `responsive` so the pane's real width is known; it is
+        // recorded for the next render and used to fit the email.
+        let measured = self.reader_measured.clone();
+        // The composer stays outside `responsive`, which rebuilds its content
+        // on layout and would reset the text fields' focus and cursor.
+        let reader: Element<'_, Message> = match &self.composer {
+            Some(composer) if self.composer_window.is_none() => {
+                composer.view().map(Message::Composer)
+            }
+            _ if !self.picked.is_empty() => self.bulk_view(),
+            _ => cosmic::iced::widget::responsive(move |size| {
+                measured.set(size.width);
+                let content = reader::view(
+                    selected,
+                    role,
+                    &self.conversation,
+                    &self.bodies,
+                    &self.expanded,
+                    reader::Html {
+                        pages: &self.pages,
+                        remote_allowed: &self.remote_allowed,
+                        simple: &self.simple_view,
+                        recipients_open: &self.recipients_open,
+                        me: &self.my_addresses,
+                        sheet_width: self.sheet_width_for(size.width),
+                        fit_width: &self.fit_width,
+                        show_quoted: &self.show_quoted,
+                        in_thread: self.conversation.len() > 1,
+                        previews: &self.previews,
+                        select_text: &self.select_text,
+                        subject_select: self.subject_select.as_ref(),
+                        move_targets: &self.move_targets,
+                        logos: self.settings.sender_logos.then_some(&self.logos),
+                        move_menu: self.move_menu,
+                        show_all: self.show_all_messages,
+                        invite_answers: &self.invite_answers,
+                        dark_override: &self.dark_override,
+                        quick_reply: &self.quick_reply,
+                        dark_default: self.settings.email_theme.dark(cosmic::theme::is_dark()),
+                        secure: &self.secure,
+                    },
+                    self.settings.chat_view,
+                );
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            })
+            .into(),
+        };
+
+        let sidebar = || {
+            sidebar::view(sidebar::SidebarData {
+                accounts: &self.accounts,
+                folders: &self.folders,
+                starred: self.starred,
+                active: self.active,
+                collapsed: &self.collapsed,
+                filter: &self.folder_filter,
+                account_menu: self.account_menu,
+                width: self.settings.sidebar_width,
+                queued: self.queued.len(),
+            })
+        };
+
+        if self.core.is_condensed() {
+            let page = if self.show_sidebar {
+                sidebar()
+            } else if selected.is_some() || self.composer.is_some() {
+                reader
+            } else {
+                list.into()
+            };
+            return widget::toaster::toaster(&self.toasts, page);
+        }
+
+        // Open message tabs above the reader.
+        let tabs = if self.composer.is_none() && self.picked.is_empty() {
+            self.tab_bar()
+        } else {
+            None
+        };
+        let reader: Element<'_, Message> = match tabs {
+            Some(bar) => widget::column::with_capacity(2)
+                .push(bar)
+                .push(reader)
+                .into(),
+            None => reader,
+        };
+        let mut row = widget::row::with_capacity(5);
+        if self.settings.compact_list {
+            // Full width: the list, or the open message in its place.
+            if self.show_sidebar {
+                row = row
+                    .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
+                    .push(splitter(Splitter::Sidebar, self.resizing));
+            }
+            let main: Element<'_, Message> = if selected.is_some() || self.composer.is_some() {
+                reader
+            } else {
+                list.into()
+            };
+            let row = row
+                .push(pane(main).width(Length::Fill))
+                .padding(PANES_PADDING);
+            return widget::toaster::toaster(&self.toasts, row);
+        }
+        if self.show_sidebar {
+            row = row
+                .push(pane(sidebar()).width(Length::Fixed(self.settings.sidebar_width)))
+                .push(splitter(Splitter::Sidebar, self.resizing));
+        }
+        let row = row
+            .push(pane(list).width(Length::Fixed(self.settings.list_width)))
+            .push(splitter(Splitter::List, self.resizing))
+            .push(pane(reader).width(Length::Fill))
+            .padding(PANES_PADDING);
+        widget::toaster::toaster(&self.toasts, row)
     }
 }

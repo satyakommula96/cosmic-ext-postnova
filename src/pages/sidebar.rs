@@ -149,7 +149,7 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
             if !matches(&label) {
                 continue;
             }
-            list = list.push(folder_row(
+            let row = folder_row(
                 role_icon(folder.role),
                 role_color(folder.role),
                 label,
@@ -157,7 +157,15 @@ pub fn view<'a>(d: SidebarData<'a>) -> Element<'a, Message> {
                 d.active == Mailbox::Folder(folder.id),
                 Mailbox::Folder(folder.id),
                 1,
-            ));
+            );
+            // Your own folders and labels can be deleted with a right click.
+            list = list.push(if folder.role.is_none() {
+                cosmic::iced::widget::mouse_area(row)
+                    .on_right_press(Message::AskDeleteFolder(folder.id))
+                    .into()
+            } else {
+                row
+            });
             // With one account there is no combined section; keep Starred handy.
             if single && folder.role == Some(FolderRole::Inbox) && matches(&fl!("starred")) {
                 list = list.push(starred_row(&d, 1));
@@ -266,9 +274,10 @@ fn account_row<'a>(
                 .wrapping(cosmic::iced::widget::text::Wrapping::None),
         )
         .push(
-            // Full address; it may break after the "@" onto a second line.
-            widget::text::caption(account.config.email.replacen('@', "@\u{200B}", 1))
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+            // One line, shortened to fit; if the estimate is off it breaks
+            // anywhere rather than running under the menu button.
+            widget::text::caption(ellipsize(&account.config.email, fits))
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
         )
         .width(Length::Fill);
 
@@ -318,12 +327,18 @@ fn folder_row<'a>(
         .align_y(Alignment::Center)
         .push(glyph)
         .push(
-            if selected {
-                widget::text::heading(label)
-            } else {
-                widget::text::body(label)
-            }
-            .width(Length::Fill),
+            // One line, cut off at its own edge so a long name never runs
+            // under the unread count.
+            widget::container(
+                if selected {
+                    widget::text::heading(label)
+                } else {
+                    widget::text::body(label)
+                }
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
         );
     if count > 0 {
         row = row.push(pill(count, selected));

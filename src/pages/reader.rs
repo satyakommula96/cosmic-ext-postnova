@@ -31,7 +31,7 @@ pub struct Html<'a> {
     pub sheet_width: f32,
     /// Messages fitted to the pane width instead of shown at 100%.
     pub fit_width: &'a HashSet<MessageId>,
-    /// Replies whose quoted history is shown.
+    /// Replies whose quoted history is switched from its default.
     pub show_quoted: &'a HashSet<MessageId>,
     /// The open conversation has more than one message.
     pub in_thread: bool,
@@ -40,6 +40,8 @@ pub struct Html<'a> {
         &'a HashMap<mail_core::models::AccountId, (Vec<String>, Vec<mail_core::models::FolderId>)>,
     /// Messages shown as selectable text, with their read-only editors.
     pub select_text: &'a HashMap<MessageId, cosmic::iced::widget::text_editor::Content>,
+    /// The subject being selected, and its read-only editor.
+    pub subject_select: Option<&'a (String, cosmic::iced::widget::text_editor::Content)>,
     /// Thumbnails of image attachments, by (message, attachment index).
     pub previews: &'a HashMap<(MessageId, usize), widget::image::Handle>,
     /// Sender logos, when turned on.
@@ -86,7 +88,7 @@ pub fn view<'a>(
             html.move_targets.get(&head.account_id),
             html.move_menu,
         ))
-        .push(subject_line(head, conversation.len()));
+        .push(subject_line(head, conversation.len(), html.subject_select));
 
     let latest = conversation.last().map(|m| m.id);
     if chat && !conversation.is_empty() {
@@ -148,7 +150,9 @@ fn actions<'a>(
             .on_press(msg)
     };
 
-    let mut row = widget::row::with_capacity(14)
+    // Two groups that wrap onto separate lines when the pane is narrow,
+    // so no button is ever cut off.
+    let nav = widget::row::with_capacity(7)
         .spacing(spacing.space_xxs)
         .align_y(Alignment::Center)
         .push(tool(
@@ -177,8 +181,10 @@ fn actions<'a>(
             "mail-forward-symbolic",
             fl!("forward"),
             Message::Compose(ComposeKind::Forward(id)),
-        ))
-        .push(widget::space::horizontal());
+        ));
+    let mut row = widget::row::with_capacity(8)
+        .spacing(spacing.space_xxs)
+        .align_y(Alignment::Center);
 
     if role == Some(FolderRole::Trash) || role == Some(FolderRole::Junk) {
         row = row.push(tool(
@@ -273,19 +279,54 @@ fn actions<'a>(
         },
         Message::SetFlagged(id, !head.flagged),
     ));
-    row.into()
+    widget::flex_row(vec![nav.into(), row.into()])
+        .row_spacing(spacing.space_xxs)
+        .column_spacing(spacing.space_s)
+        .align_items(Alignment::Center)
+        .justify_content(cosmic::widget::JustifyContent::SPACE_BETWEEN)
+        .width(Length::Fill)
+        .into()
 }
 
-fn subject_line<'a>(head: &'a MessageSummary, count: usize) -> Element<'a, Message> {
-    let subject = if head.subject.is_empty() {
-        fl!("no-subject")
-    } else {
-        head.subject.clone()
+/// The conversation's subject. Dragging across it or right-clicking it
+/// turns it into selectable text.
+fn subject_line<'a>(
+    head: &'a MessageSummary,
+    count: usize,
+    selecting: Option<&'a (String, cosmic::iced::widget::text_editor::Content)>,
+) -> Element<'a, Message> {
+    let spacing = cosmic::theme::spacing();
+    let subject_text: Element<'a, Message> = match selecting {
+        Some((subject, editor)) if *subject == head.subject => widget::row::with_capacity(2)
+            .spacing(spacing.space_xs)
+            .align_y(Alignment::Center)
+            .push(
+                cosmic::iced::widget::text_editor(editor)
+                    .on_action(Message::SubjectAction)
+                    .size(20.0)
+                    .font(cosmic::font::semibold())
+                    .padding(spacing.space_xxs),
+            )
+            .push(widget::button::standard(fl!("done")).on_press(Message::SubjectDone))
+            .width(Length::Fill)
+            .into(),
+        _ if head.subject.is_empty() => widget::text::title4(fl!("no-subject"))
+            .width(Length::Fill)
+            .into(),
+        _ => cosmic::iced::widget::mouse_area(
+            widget::text::title4(head.subject.as_str()).width(Length::Fill),
+        )
+        .on_move(Message::SubjectHover)
+        .on_press(Message::SubjectPress(head.subject.clone()))
+        .on_exit(Message::SubjectLeave)
+        .on_right_press(Message::SelectSubject(head.subject.clone()))
+        .interaction(cosmic::iced::mouse::Interaction::Text)
+        .into(),
     };
     let mut row = widget::row::with_capacity(2)
-        .spacing(cosmic::theme::spacing().space_xs)
+        .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
-        .push(widget::text::title4(subject).width(Length::Fill));
+        .push(subject_text);
     if count > 1 {
         row = row.push(widget::text::caption(fl!(
             "conversation-count",
@@ -498,21 +539,37 @@ fn sender_header<'a>(
         }
     };
 
-    let mut top = widget::row::with_capacity(3)
+    // The name on one line, cut off at its own edge so it never runs under
+    // the date; Unsubscribe sits on the recipients line below.
+    let top = widget::row::with_capacity(2)
         .spacing(spacing.space_xs)
         .align_y(Alignment::Center)
-        .push(widget::text::heading(m.from.display()).width(Length::Fill));
-    if can_unsubscribe {
-        top = top
-            .push(widget::button::text(fl!("unsubscribe")).on_press(Message::AskUnsubscribe(m.id)));
-    }
-    let top = top.push(widget::text::caption(date.to_owned()));
+        .push(
+            widget::container(
+                widget::text::heading(m.from.display())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
+        )
+        .push(
+            widget::text::caption(date.to_owned())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        );
+    let mut unsubscribe = can_unsubscribe
+        .then(|| widget::button::text(fl!("unsubscribe")).on_press(Message::AskUnsubscribe(m.id)));
 
     let everyone: Vec<&Address> = m.to.iter().chain(&m.cc).collect();
     let open = ctx.recipients_open.contains(&m.id);
     let mut details = widget::column::with_capacity(3).spacing(2).push(top);
     if m.from.name.as_deref().is_some_and(|n| !n.is_empty()) {
-        details = details.push(widget::text::caption(m.from.email.as_str()));
+        // Click to copy; the "Address copied" notice says what happened.
+        details = details.push(
+            widget::button::custom(widget::text::caption(m.from.email.as_str()))
+                .class(cosmic::theme::Button::Text)
+                .padding(0)
+                .on_press(Message::CopyAddress(m.from.email.clone())),
+        );
     }
 
     if !everyone.is_empty() {
@@ -542,18 +599,43 @@ fn sender_header<'a>(
         })
         .on_press(Message::ToggleRecipients(m.id));
         details = details.push(
-            widget::row::with_capacity(2)
+            widget::row::with_capacity(4)
                 .spacing(spacing.space_xxs)
                 .align_y(Alignment::Center)
-                .push(widget::text::caption(summary))
-                .push(toggle),
+                // The names wrap in their own space; the buttons keep
+                // theirs, so "Hide details" is never squeezed onto two lines.
+                .push(
+                    widget::text::caption(summary)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill),
+                )
+                .push(toggle)
+                .push_maybe(unsubscribe.take()),
         );
         if open {
+            // Each address copies itself when clicked; the icon at the end
+            // copies the whole line.
             let list = |label: String, people: &'a [Address]| -> Option<Element<'a, Message>> {
                 if people.is_empty() {
                     return None;
                 }
-                let text = people
+                let chips: Vec<Element<'a, Message>> = people
+                    .iter()
+                    .map(|a| {
+                        let text = match a.name.as_deref().filter(|n| !n.is_empty()) {
+                            Some(n) => format!("{n} <{}>", a.email),
+                            None => a.email.clone(),
+                        };
+                        // No tooltip: it covered the addresses below. The
+                        // "Address copied" notice says what a click did.
+                        widget::button::custom(widget::text::caption(text))
+                            .class(cosmic::theme::Button::Text)
+                            .padding([0, spacing.space_xxxs])
+                            .on_press(Message::CopyAddress(a.email.clone()))
+                            .into()
+                    })
+                    .collect();
+                let all = people
                     .iter()
                     .map(|a| match a.name.as_deref().filter(|n| !n.is_empty()) {
                         Some(n) => format!("{n} <{}>", a.email),
@@ -562,10 +644,22 @@ fn sender_header<'a>(
                     .collect::<Vec<_>>()
                     .join(", ");
                 Some(
-                    widget::row::with_capacity(2)
+                    widget::row::with_capacity(3)
                         .spacing(spacing.space_xs)
+                        .align_y(Alignment::Start)
                         .push(widget::text::caption_heading(label).width(Length::Fixed(28.0)))
-                        .push(widget::text::caption(text).width(Length::Fill))
+                        .push(
+                            widget::flex_row(chips)
+                                .row_spacing(0)
+                                .column_spacing(spacing.space_xxxs)
+                                .width(Length::Fill),
+                        )
+                        .push(
+                            widget::button::icon(icon::from_name("edit-copy-symbolic"))
+                                .extra_small()
+                                .tooltip(fl!("copy-all-addresses"))
+                                .on_press(Message::CopyAddress(all)),
+                        )
                         .into(),
                 )
             };
@@ -576,6 +670,10 @@ fn sender_header<'a>(
                 details = details.push(cc);
             }
         }
+    }
+    // No recipients line to share: Unsubscribe gets its own.
+    if let Some(unsubscribe) = unsubscribe {
+        details = details.push(unsubscribe);
     }
 
     widget::row::with_capacity(2)
@@ -601,13 +699,15 @@ fn body_view<'a>(
         None | Some(BodyState::Loading) => widget::text::body(fl!("loading")).into(),
         Some(BodyState::Failed(e)) => widget::warning(e.as_str()).into(),
         Some(BodyState::Loaded(body, all_blocks, reply_only)) => {
-            // In a conversation, hide quoted history unless asked to show it.
-            let hide_quoted = html.in_thread && !html.show_quoted.contains(&id);
+            // Quoted history starts hidden in a conversation (the earlier
+            // messages are right above) and shown in a lone reply; the
+            // button switches either way.
+            let hide_quoted = html.in_thread != html.show_quoted.contains(&id);
             let blocks = match (hide_quoted, reply_only) {
                 (true, Some(reply)) => reply,
                 _ => all_blocks,
             };
-            let quote_toggle = (html.in_thread && reply_only.is_some()).then(|| {
+            let quote_toggle = reply_only.is_some().then(|| {
                 widget::button::text(if hide_quoted {
                     fl!("show-quoted")
                 } else {
@@ -668,10 +768,17 @@ fn body_view<'a>(
                         ));
                     }
                     tools.extend(text_tools(id));
+                    // Dragging or right-clicking the text makes it selectable.
+                    let text = cosmic::iced::widget::mouse_area(super::document_view::view(blocks))
+                        .on_move(move |p| Message::PageHover(id, p))
+                        .on_press(Message::PageClick(id))
+                        .on_release(Message::PageRelease(id))
+                        .on_exit(Message::PageLeave(id))
+                        .on_right_press(Message::SelectText(id));
                     widget::column::with_capacity(2)
                         .spacing(spacing.space_xxs)
                         .push(html_view::toolbar(tools))
-                        .push(super::document_view::view(blocks))
+                        .push(text)
                         .into()
                 }
             };

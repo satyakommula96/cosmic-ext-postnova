@@ -606,8 +606,36 @@ impl Db {
         Ok(())
     }
 
-    /// Applies server flags to cached messages, by UID.
+    /// Applies server flags to cached messages, by UID. Only messages whose
+    /// flags changed are written: a sync sends every message's flags, and
+    /// one statement per message held the database (and the window waiting
+    /// on it) for tens of milliseconds on a large folder.
     pub fn update_flags(&mut self, folder_id: FolderId, flags: &[(u32, Flags)]) -> Result<()> {
+        type Cached = (bool, bool, bool, Option<String>);
+        let cached: std::collections::HashMap<u32, Cached> = self
+            .conn
+            .prepare(
+                "SELECT uid, unread, flagged, answered, labels FROM messages WHERE folder_id = ?1",
+            )?
+            .query_map([folder_id], |r| {
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let changed: Vec<(u32, &Flags, Option<String>)> = flags
+            .iter()
+            .filter_map(|(uid, f)| {
+                let labels = f.labels.as_ref().map(to_json);
+                let (unread, flagged, answered, old_labels) = cached.get(uid)?;
+                let same = *unread == f.unread
+                    && *flagged == f.flagged
+                    && *answered == f.answered
+                    && (labels.is_none() || labels == *old_labels);
+                (!same).then_some((*uid, f, labels))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
@@ -615,8 +643,7 @@ impl Db {
                         labels = COALESCE(?6, labels)
                  WHERE folder_id = ?1 AND uid = ?2",
             )?;
-            for (uid, f) in flags {
-                let labels = f.labels.as_ref().map(to_json);
+            for (uid, f, labels) in changed {
                 stmt.execute(params![
                     folder_id, uid, f.unread, f.flagged, f.answered, labels
                 ])?;

@@ -15,6 +15,9 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::events::Event;
 use crate::imap::{self, Session};
+
+/// How long deleting a folder may take; Gmail is slow with large labels.
+const DELETE_FOLDER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 use crate::models::*;
 use crate::parse;
 use crate::secrets::{Keyring, SecretStore};
@@ -1270,6 +1273,54 @@ impl MailService {
         let result = imap::store_flag(&mut session, &folder.path, uid, flag, on).await;
         self.release(account.id, session, &result);
         result
+    }
+
+    /// Deletes a folder (a label, on Gmail) on the server and forgets it.
+    /// Inbox, Sent, Drafts, Trash, Junk and Archive cannot be deleted.
+    pub async fn delete_folder(&self, folder: FolderId) -> Result<()> {
+        let folder = self.db.lock().unwrap().folder(folder)?;
+        if folder.role.is_some() {
+            return Err(Error::Message(format!(
+                "{} is a system folder and cannot be deleted",
+                folder.name
+            )));
+        }
+        let account = self.db.lock().unwrap().account(folder.account_id)?;
+        // Gmail removes a label from every message before answering, which
+        // can take minutes: a session of its own, with a long silence limit.
+        let credential = self.credential(&account).await?;
+        let deleted = async {
+            let mut session = imap::connect_with(
+                &account.config.imap,
+                &account.config.username,
+                &credential,
+                Some(DELETE_FOLDER_TIMEOUT),
+            )
+            .await?;
+            imap::delete_folder(&mut session, &folder.path).await?;
+            let _ = session.logout().await;
+            Ok::<_, Error>(())
+        }
+        .await;
+        // Whatever the answer (or none), the folder list says what happened:
+        // a timed-out delete may have gone through, and a folder that is
+        // already gone needs no deleting.
+        let mut session = self.session(&account).await?;
+        let listed = imap::list_folders(&mut session).await;
+        self.release(account.id, session, &listed);
+        let remote = listed?;
+        let gone = !remote.iter().any(|(path, _, _)| *path == folder.path);
+        self.db
+            .lock()
+            .unwrap()
+            .replace_folders(account.id, &remote)?;
+        match deleted {
+            Err(e) if !gone => return Err(e),
+            Err(e) => tracing::info!(path = folder.path, "folder is gone despite: {e}"),
+            Ok(()) => {}
+        }
+        self.emit(Event::MailboxChanged(account.id));
+        Ok(())
     }
 
     /// Moves messages; they may come from different folders and accounts.

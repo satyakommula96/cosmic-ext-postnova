@@ -28,7 +28,14 @@ impl App {
             .spacing(spacing.space_xs)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .push(widget::text::title3(name).wrapping(cosmic::iced::widget::text::Wrapping::None));
+            // The name is cut off when space is short, never the count.
+            .push(
+                widget::container(
+                    widget::text::title3(name).wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            );
         if unread > 0 {
             row = row.push(
                 widget::container(

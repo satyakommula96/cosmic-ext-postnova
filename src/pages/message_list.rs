@@ -173,6 +173,16 @@ fn row_menu(m: &MessageSummary) -> Vec<widget::menu::Tree<Message>> {
     items
 }
 
+/// The star on a starred message: clicking it removes the star. (No
+/// tooltip: inside the scrolling list it was drawn far from the star.)
+fn star<'a>(m: &MessageSummary) -> Element<'a, Message> {
+    widget::button::icon(icon::from_name("starred-symbolic").size(14))
+        .extra_small()
+        .padding(0)
+        .on_press(Message::SetFlagged(m.id, false))
+        .into()
+}
+
 fn card<'a>(
     m: &'a MessageSummary,
     selected: bool,
@@ -204,7 +214,7 @@ fn card<'a>(
     top = top.push(widget::space::horizontal());
     top = top.push_maybe(markers(m));
     if m.flagged {
-        top = top.push(icon::from_name("starred-symbolic").size(14));
+        top = top.push(star(m));
     }
     if m.thread_count > 1 {
         top = top.push(
@@ -321,7 +331,7 @@ fn compact_row<'a>(
     }
     row = row.push_maybe(markers(m));
     if m.flagged {
-        row = row.push(icon::from_name("starred-symbolic").size(14));
+        row = row.push(star(m));
     }
     if let Some(name) = account {
         row = row.push(widget::text::caption(name));
