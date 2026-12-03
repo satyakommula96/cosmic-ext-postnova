@@ -42,7 +42,7 @@ jobs:
           - 3025:3025
           - 3143:3143
         env:
-          GREENMAIL_OPTS: -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=me:secret@localhost
+          GREENMAIL_OPTS: -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=me:secret@localhost,add:secret@localhost,idle:secret@localhost,drafts:secret@localhost,outbox:secret@localhost,offline:secret@localhost,search:secret@localhost,invite:secret@localhost,older:secret@localhost,unicode:secret@localhost,attach:secret@localhost,others:secret@localhost,online:secret@localhost,replies:secret@localhost
     steps:
       - uses: actions/checkout@v7
       - name: System libraries

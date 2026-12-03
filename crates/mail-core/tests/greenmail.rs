@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! docker run -d --rm --name cm-greenmail -p 3025:3025 -p 3143:3143 \
-//!   -e GREENMAIL_OPTS='-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=me:secret@localhost' \
+//!   -e GREENMAIL_OPTS="-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users=$(echo {me,add,idle,drafts,outbox,offline,search,invite,older,unicode,attach,others,online,replies}:secret@localhost | tr ' ' ,)" \
 //!   greenmail/standalone:2.1.2
 //! cargo test -p mail-core --test greenmail -- --ignored
 //! ```
@@ -14,9 +14,28 @@ use std::sync::Arc;
 use mail_core::MailService;
 use mail_core::config::{AccountConfig, Security, ServerConfig};
 use mail_core::db::Db;
-use mail_core::models::{Address, FolderRole, Outgoing};
+use mail_core::models::{
+    AccountId, Address, FolderRole, MessageSummary, Outgoing, OutgoingAttachment,
+};
 use mail_core::secrets::MemoryStore;
 use mail_core::service::Destination;
+
+thread_local! {
+    static MAILBOX: std::cell::Cell<&'static str> = const { std::cell::Cell::new("me") };
+}
+
+/// Gives the running test a mailbox of its own: GreenMail refuses commands
+/// on a mailbox while another session deletes from it, so tests sharing one
+/// would fail each other. Each name must be among the server's users (see
+/// the command above and `.github/workflows/ci.yml`).
+fn mailbox(user: &'static str) {
+    MAILBOX.with(|m| m.set(user));
+}
+
+/// The running test's address.
+fn me() -> String {
+    format!("{}@localhost", MAILBOX.with(std::cell::Cell::get))
+}
 
 fn config() -> AccountConfig {
     let host = std::env::var("GREENMAIL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -25,8 +44,8 @@ fn config() -> AccountConfig {
         signature: String::new(),
         label: String::new(),
         name: "Me".into(),
-        email: "me@localhost".into(),
-        username: "me".into(),
+        email: me(),
+        username: MAILBOX.with(std::cell::Cell::get).into(),
         imap: ServerConfig {
             host: host.clone(),
             port: 3143,
@@ -43,6 +62,7 @@ fn config() -> AccountConfig {
 #[tokio::test]
 #[ignore = "needs a GreenMail server"]
 async fn add_send_sync_read_flag() {
+    mailbox("add");
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
 
     // A wrong password is rejected and nothing is saved.
@@ -61,7 +81,7 @@ async fn add_send_sync_read_flag() {
             Outgoing {
                 to: vec![Address {
                     name: None,
-                    email: "me@localhost".into(),
+                    email: me(),
                 }],
                 subject: subject.clone(),
                 text: "First line\nSecond line".into(),
@@ -156,6 +176,7 @@ async fn add_send_sync_read_flag() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GreenMail server"]
 async fn idle_pushes_new_mail() {
+    mailbox("idle");
     use mail_core::events::Event;
 
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
@@ -175,7 +196,7 @@ async fn idle_pushes_new_mail() {
             Outgoing {
                 to: vec![Address {
                     name: None,
-                    email: "me@localhost".into(),
+                    email: me(),
                 }],
                 subject: subject.clone(),
                 text: "pushed".into(),
@@ -202,6 +223,7 @@ async fn idle_pushes_new_mail() {
 #[tokio::test]
 #[ignore = "needs a GreenMail server"]
 async fn drafts_save_replace_and_delete() {
+    mailbox("drafts");
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let account = service
         .add_account(config(), "secret".into())
@@ -260,7 +282,7 @@ fn to_me(subject: &str) -> Outgoing {
     Outgoing {
         to: vec![Address {
             name: None,
-            email: "me@localhost".into(),
+            email: me(),
         }],
         subject: subject.to_owned(),
         text: format!("Body of {subject}"),
@@ -268,28 +290,36 @@ fn to_me(subject: &str) -> Outgoing {
     }
 }
 
-/// The account's inbox message with `subject`, after syncing.
+/// The account's inbox message with `subject`, after syncing. The list
+/// shows one row per conversation, so replies are looked for inside them.
 async fn find_in_inbox(
     service: &MailService,
-    account: mail_core::models::AccountId,
+    account: AccountId,
     subject: &str,
-) -> Option<mail_core::models::MessageSummary> {
-    service.sync_account(account).await.ok()?;
+) -> Option<MessageSummary> {
+    service.sync_account(account).await.expect("sync");
     let inbox = service
         .folders(account)
-        .ok()?
+        .unwrap()
         .into_iter()
         .find(|f| f.role == Some(FolderRole::Inbox))?;
-    service
-        .messages(inbox.id, 1000)
-        .ok()?
-        .into_iter()
-        .find(|m| m.subject == subject)
+    let rows = service.messages(inbox.id, 2000).unwrap();
+    if let Some(m) = rows.iter().find(|m| m.subject == subject) {
+        return Some(m.clone());
+    }
+    rows.iter().find_map(|row| {
+        service
+            .conversation(row.id)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.subject == subject && m.folder_id == inbox.id)
+    })
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GreenMail server"]
 async fn outbox_sends_scheduled_mail() {
+    mailbox("outbox");
     use mail_core::events::Event;
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let account = service
@@ -336,6 +366,7 @@ async fn outbox_sends_scheduled_mail() {
 #[tokio::test]
 #[ignore = "needs a GreenMail server"]
 async fn sending_without_a_server_keeps_the_message() {
+    mailbox("offline");
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let account = service
         .add_account(config(), "secret".into())
@@ -368,6 +399,7 @@ async fn sending_without_a_server_keeps_the_message() {
 #[tokio::test]
 #[ignore = "needs a GreenMail server"]
 async fn server_search_accepts_every_operator() {
+    mailbox("search");
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let account = service
         .add_account(config(), "secret".into())
@@ -386,8 +418,8 @@ async fn server_search_accepts_every_operator() {
     // Each becomes IMAP SEARCH criteria the server must accept.
     for query in [
         format!("subject:searchable {word}"),
-        format!("from:me@localhost {word}"),
-        format!("to:me@localhost is:unread {word}"),
+        format!("from:{} {word}", me()),
+        format!("to:{} is:unread {word}", me()),
         format!("{word} after:{today} before:{tomorrow}"),
         format!("\"Body of searchable\" -nothinglikethis {word}"),
         format!("in:inbox is:starred {word}"),
@@ -406,6 +438,7 @@ async fn server_search_accepts_every_operator() {
 #[tokio::test]
 #[ignore = "needs a GreenMail server"]
 async fn invitation_answer_reaches_the_organizer() {
+    mailbox("invite");
     use mail_core::calendar::{Method, PartStat};
     let service = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let account = service
@@ -417,8 +450,9 @@ async fn invitation_answer_reaches_the_organizer() {
     let ics = format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
          DTSTART:20270105T100000Z\r\nDTEND:20270105T110000Z\r\nSUMMARY:{title}\r\n\
-         ORGANIZER;CN=Me:mailto:me@localhost\r\n\
-         ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@localhost\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+         ORGANIZER;CN=Me:mailto:{me}\r\n\
+         ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:{me}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        me = me()
     );
     let mut invite = to_me(&title);
     invite.calendar = Some(ics);
@@ -458,6 +492,7 @@ async fn invitation_answer_reaches_the_organizer() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a GreenMail server"]
 async fn older_mail_is_downloaded_when_asked() {
+    mailbox("older");
     // More than the newest-300 window a first sync fetches.
     let sender = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
     let me = sender.add_account(config(), "secret".into()).await.unwrap();
@@ -492,4 +527,242 @@ async fn older_mail_is_downloaded_when_asked() {
     service.sync_account(account.id).await.unwrap();
     let all = cached(&service);
     assert!(all >= 310, "older mail was downloaded: {window} -> {all}");
+}
+
+// Edge cases: non-English text, attachments, changes made by another
+// email app, sending once back online, reply threading.
+
+fn uniq(l: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "{l} {} {}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+async fn new_service() -> (MailService, AccountId) {
+    let s = MailService::with_db(Db::in_memory().unwrap(), Arc::new(MemoryStore::default()));
+    let a = s.add_account(config(), "secret".into()).await.unwrap();
+    (s, a.id)
+}
+fn to_me_named(subject: &str, text: &str) -> Outgoing {
+    Outgoing {
+        to: vec![Address {
+            name: Some("Ünïcødé Ñame 🦀".into()),
+            email: me(),
+        }],
+        subject: subject.into(),
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn unicode_round_trip_and_search() {
+    mailbox("unicode");
+    let (s, a) = new_service().await;
+    let subject = uniq("Grüße 🚀 日本語 crème brûlée");
+    s.send(
+        a,
+        to_me_named(&subject, "Zeile eins — naïve café 🙂\nलाइन दो"),
+    )
+    .await
+    .unwrap();
+    let m = find_in_inbox(&s, a, &subject)
+        .await
+        .expect("unicode subject arrives intact");
+    assert_eq!(
+        m.to[0].name.as_deref(),
+        Some("Ünïcødé Ñame 🦀"),
+        "display name intact: {:?}",
+        m.to
+    );
+    let body = s.body(m.id).await.unwrap();
+    assert!(
+        body.text.contains("naïve café 🙂") && body.text.contains("लाइन दो"),
+        "body: {:?}",
+        body.text
+    );
+    s.server_search("brûlée")
+        .await
+        .expect("non-ASCII server search accepted");
+    assert!(
+        s.search("brûlée", 50)
+            .unwrap()
+            .iter()
+            .any(|x| x.subject == subject),
+        "local search finds accents"
+    );
+    assert!(
+        s.search("日本語", 50)
+            .unwrap()
+            .iter()
+            .any(|x| x.subject == subject),
+        "local search finds CJK"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn attachments_round_trip() {
+    mailbox("attach");
+    let (s, a) = new_service().await;
+    let subject = uniq("with files");
+    let binary: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    let mut out = to_me_named(&subject, "see attached");
+    out.attachments = vec![
+        OutgoingAttachment {
+            name: "my report é.pdf".into(),
+            mime_type: "application/pdf".into(),
+            data: Arc::new(binary.clone()),
+        },
+        OutgoingAttachment {
+            name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            data: Arc::new(b"plain\r\ntext\n".to_vec()),
+        },
+    ];
+    s.send(a, out).await.unwrap();
+    let m = find_in_inbox(&s, a, &subject).await.expect("arrives");
+    let body = s.body(m.id).await.unwrap();
+    let names: Vec<&str> = body.attachments.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["my report é.pdf", "notes.txt"], "attachment names");
+    let (name, mime, bytes) = s.attachment(m.id, 0).unwrap();
+    assert_eq!(
+        (name.as_str(), mime.as_str()),
+        ("my report é.pdf", "application/pdf")
+    );
+    assert_eq!(bytes, binary, "binary attachment intact");
+    let (_, _, text) = s.attachment(m.id, 1).unwrap();
+    assert!(
+        String::from_utf8_lossy(&text).contains("plain"),
+        "text attachment"
+    );
+    assert!(m.has_attachments, "list marks it as having attachments");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn changes_by_another_client_are_picked_up() {
+    mailbox("others");
+    let (s, a) = new_service().await;
+    let subject = uniq("other client");
+    s.send(a, to_me_named(&subject, "x")).await.unwrap();
+    let mine = find_in_inbox(&s, a, &subject).await.expect("arrives");
+    assert!(mine.unread);
+    // Another app marks it read and starred.
+    let (other, b) = new_service().await;
+    let theirs = find_in_inbox(&other, b, &subject).await.unwrap();
+    other.set_unread(theirs.id, false).await.unwrap();
+    other.set_flagged(theirs.id, true).await.unwrap();
+    let again = find_in_inbox(&s, a, &subject).await.unwrap();
+    assert!(
+        !again.unread && again.flagged,
+        "flags from another client: unread={} flagged={}",
+        again.unread,
+        again.flagged
+    );
+    // Another app deletes it.
+    other.delete_messages(&[theirs.id]).await.unwrap();
+    assert!(
+        find_in_inbox(&s, a, &subject).await.is_none(),
+        "deleted elsewhere: gone here too"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn outbox_message_goes_out_once_the_server_is_back() {
+    mailbox("online");
+    use mail_core::events::Event;
+    let (s, a) = new_service().await;
+    let account = s
+        .accounts()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == a)
+        .unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut off = config();
+    off.smtp.port = closed.local_addr().unwrap().port();
+    drop(closed);
+    s.update_account(a, off, None, account.color).await.unwrap();
+    let subject = uniq("queued while offline");
+    assert!(
+        s.send_or_queue(a, to_me_named(&subject, "later"))
+            .await
+            .unwrap()
+    );
+    // The server is reachable again.
+    s.update_account(a, config(), None, account.color)
+        .await
+        .unwrap();
+    let mut events = s.subscribe();
+    s.run_outbox();
+    let id = s
+        .outbox()
+        .unwrap()
+        .iter()
+        .find(|q| q.message.subject == subject)
+        .unwrap()
+        .id;
+    s.send_queued_now(id).unwrap();
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Ok(Event::OutboxSent(_, x)) = events.recv().await
+                && x == subject
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "sent once back online");
+    assert!(find_in_inbox(&s, a, &subject).await.is_some(), "arrived");
+    assert!(
+        s.outbox()
+            .unwrap()
+            .iter()
+            .all(|q| q.message.subject != subject),
+        "outbox emptied"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a GreenMail server"]
+async fn replies_join_the_conversation_and_bulk_read() {
+    mailbox("replies");
+    let (s, a) = new_service().await;
+    let subject = uniq("thread");
+    s.send(a, to_me_named(&subject, "first")).await.unwrap();
+    let first = find_in_inbox(&s, a, &subject).await.expect("first");
+    let mid = first.message_id.clone().expect("message id");
+    let mut reply = to_me_named(&format!("Re: {subject}"), "second");
+    reply.in_reply_to = Some(mid.clone());
+    reply.references = vec![mid];
+    s.send(a, reply).await.unwrap();
+    let second = find_in_inbox(&s, a, &format!("Re: {subject}"))
+        .await
+        .expect("reply");
+    let conv = s.conversation(second.id).unwrap();
+    assert!(
+        conv.iter().any(|m| m.id == first.id) && conv.iter().any(|m| m.id == second.id),
+        "both in one conversation: {:?}",
+        conv.iter().map(|m| &m.subject).collect::<Vec<_>>()
+    );
+    s.set_unread_many(&[first.id, second.id], false)
+        .await
+        .unwrap();
+    let (fresh, b) = new_service().await;
+    let latest = find_in_inbox(&fresh, b, &format!("Re: {subject}"))
+        .await
+        .unwrap();
+    let thread = fresh.conversation(latest.id).unwrap();
+    assert_eq!(thread.len(), 2);
+    assert!(
+        thread.iter().all(|m| !m.unread),
+        "bulk read reached the server"
+    );
 }

@@ -59,7 +59,9 @@
         <p>Fixes:</p>
         <ul>
           <li>New mail no longer stops arriving after the app has been idle for a long time: a server connection that went silent is detected and replaced</li>
-          <li>Push mail starts right after adding an account, and the first mail in an empty inbox is announced</li>
+          <li>Mail that arrives while push mail is reconnecting is no longer missed</li>
+          <li>Replies to your messages are grouped with them in other people's email apps: sent mail now carries a Message-ID</li>
+          <li>When the server refuses part of a request, it is reported instead of passing for success, so cached mail is no longer dropped by mistake and failed flag changes are not shown as done</li>
         </ul>
       </description>
     </release>

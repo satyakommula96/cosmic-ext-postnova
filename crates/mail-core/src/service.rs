@@ -931,6 +931,12 @@ impl MailService {
 
         within(COMMAND_TIMEOUT, session.select(&inbox.path)).await?;
         tracing::info!(account = id, "watching inbox with IDLE");
+        // IDLE reports only changes from now on: catch up on mail that came
+        // while this connection was being set up (at start, after a dropped
+        // connection, after waking up).
+        if let Err(e) = self.sync_inbox(id).await {
+            tracing::warn!(account = id, "inbox catch-up before IDLE failed: {e}");
+        }
         loop {
             let mut idle = session.idle();
             within(COMMAND_TIMEOUT, idle.init()).await?;

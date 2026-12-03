@@ -25,7 +25,32 @@ pub fn build_with(
     gpg: &crate::crypto::Gpg,
 ) -> Result<Message> {
     let body = protect(content(out), out, &account.email, gpg)?;
-    attach(headers(account, out)?, body)
+    let builder = headers(account, out)?.message_id(Some(new_message_id(&account.email)));
+    attach(builder, body)
+}
+
+/// A new, unique Message-ID under the sender's own domain. lettre adds
+/// none by itself, and without one replies cannot be threaded with the
+/// message (and not every server adds it). The machine's host name is
+/// not used, so it is not given away.
+fn new_message_id(email: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let domain = email
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("localhost");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // RandomState is seeded randomly per process.
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(nanos);
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u32(std::process::id());
+    format!("<{nanos:x}.{:016x}@{domain}>", hasher.finish())
 }
 
 /// A message body: one part or several.
@@ -419,6 +444,31 @@ mod tests {
         assert!(raw.contains("multipart/alternative"));
         assert!(raw.contains("text/calendar; method=REPLY"));
         assert!(raw.contains("METHOD:REPLY"));
+    }
+
+    #[test]
+    fn sent_mail_gets_a_unique_message_id() {
+        let account = crate::config::guess_config("Me", "me@example.org");
+        let out = Outgoing {
+            subject: "hi".into(),
+            to: vec![Address {
+                name: None,
+                email: "ada@example.org".into(),
+            }],
+            ..Default::default()
+        };
+        let id = |m: &Message| {
+            let raw = String::from_utf8(m.formatted()).unwrap();
+            raw.lines()
+                .find_map(|l| l.strip_prefix("Message-ID: ").map(str::to_owned))
+                .unwrap()
+        };
+        let (a, b) = (
+            build(&account, &out).unwrap(),
+            build(&account, &out).unwrap(),
+        );
+        assert!(id(&a).ends_with("@example.org>"), "{}", id(&a));
+        assert_ne!(id(&a), id(&b));
     }
 
     #[test]

@@ -77,6 +77,7 @@ pub struct Stream {
     timeout: Option<Duration>,
     read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    replies: Replies,
 }
 
 impl Stream {
@@ -86,8 +87,147 @@ impl Stream {
             timeout,
             read_deadline: None,
             write_deadline: None,
+            replies: Replies::default(),
         }
     }
+}
+
+/// Watches what the server sends for the final (tagged) answer of each
+/// command. async-imap ends FETCH and STORE results at that answer without
+/// looking at it, so a server's `NO` or `BAD` ("some messages could not be
+/// fetched") would pass for success with fewer results: a sync would then
+/// drop cached mail that still exists, and a refused flag change would
+/// count as done. Literals (message contents) are skipped, so mail text
+/// cannot pass for an answer.
+#[derive(Debug, Default)]
+struct Replies {
+    /// Start of the current line (enough to read a tagged answer).
+    head: Vec<u8>,
+    /// End of the current line, for a literal's `{size}`.
+    tail: Vec<u8>,
+    /// Literal bytes still to skip.
+    literal: u64,
+    /// The current line began before a literal; what follows it is not a
+    /// new line.
+    continued: bool,
+    /// The last tagged `NO`/`BAD` not yet collected.
+    refused: Option<String>,
+}
+
+impl Replies {
+    const HEAD: usize = 200;
+    const TAIL: usize = 24;
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.literal > 0 {
+                let n = bytes
+                    .len()
+                    .min(usize::try_from(self.literal).unwrap_or(usize::MAX));
+                self.literal -= n as u64;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let b = bytes[0];
+            bytes = &bytes[1..];
+            if self.head.len() < Self::HEAD {
+                self.head.push(b);
+            }
+            if self.tail.len() == Self::TAIL {
+                self.tail.remove(0);
+            }
+            self.tail.push(b);
+            if b == b'\n' {
+                self.end_of_line();
+            }
+        }
+    }
+
+    fn end_of_line(&mut self) {
+        if let Some(size) = literal_size(&self.tail) {
+            self.literal = size;
+            self.continued = true;
+            self.tail.clear();
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.head);
+        let mut words = line.split_ascii_whitespace();
+        if !self.continued
+            && let (Some(tag), Some(status)) = (words.next(), words.next())
+            && tag != "*"
+            && tag != "+"
+        {
+            if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
+                self.refused = Some(line.trim_end().to_owned());
+            } else if status.eq_ignore_ascii_case("OK") {
+                self.refused = None;
+            }
+        }
+        self.head.clear();
+        self.tail.clear();
+        self.continued = false;
+    }
+}
+
+/// The size of a literal announced at the end of a line (`{123}\r\n`, or
+/// `{123+}` for LITERAL+).
+fn literal_size(line: &[u8]) -> Option<u64> {
+    let line = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))?;
+    let line = line.strip_suffix(b"}")?;
+    let open = line.iter().rposition(|&b| b == b'{')?;
+    let digits = &line[open + 1..];
+    let digits = digits.strip_suffix(b"+").unwrap_or(digits);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Fails when the server refused the command just completed (a tagged
+/// `NO` or `BAD` that async-imap let through). Call right after a FETCH or
+/// STORE's results are collected.
+fn refused(session: &mut Session) -> Result<()> {
+    match session.get_mut().replies.refused.take() {
+        Some(answer) => Err(async_imap::error::Error::No(answer).into()),
+        None => Ok(()),
+    }
+}
+
+/// `UID FETCH`, all results, failing if the server refused it.
+async fn uid_fetch_all(
+    session: &mut Session,
+    set: impl AsRef<str>,
+    query: impl AsRef<str>,
+) -> Result<Vec<async_imap::types::Fetch>> {
+    session.get_mut().replies.refused = None;
+    let fetches = session.uid_fetch(set, query).await?.try_collect().await?;
+    refused(session)?;
+    Ok(fetches)
+}
+
+/// `FETCH` by sequence number, like [`uid_fetch_all`].
+async fn fetch_all(
+    session: &mut Session,
+    set: impl AsRef<str>,
+    query: impl AsRef<str>,
+) -> Result<Vec<async_imap::types::Fetch>> {
+    session.get_mut().replies.refused = None;
+    let fetches = session.fetch(set, query).await?.try_collect().await?;
+    refused(session)?;
+    Ok(fetches)
+}
+
+/// `UID STORE`, failing if the server refused it.
+async fn uid_store_all(
+    session: &mut Session,
+    set: impl AsRef<str>,
+    query: impl AsRef<str>,
+) -> Result<()> {
+    session.get_mut().replies.refused = None;
+    let _: Vec<_> = session.uid_store(set, query).await?.try_collect().await?;
+    refused(session)
 }
 
 /// `Pending` turns into a timeout error once the deadline passes.
@@ -127,10 +267,14 @@ impl AsyncRead for Stream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        let before = buf.filled().len();
         let poll = match &mut this.transport {
             Transport::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
         };
+        if let Poll::Ready(Ok(())) = poll {
+            this.replies.feed(&buf.filled()[before..]);
+        }
         guard(poll, &mut this.read_deadline, this.timeout, cx)
     }
 }
@@ -428,11 +572,8 @@ pub async fn sync_folder(
             Some(i) if recent_flags => cached[i],
             _ => cached.first().copied().unwrap_or(max),
         };
-        let fetches: Vec<_> = session
-            .uid_fetch(format!("{lowest}:{max}"), flags_query(gmail))
-            .await?
-            .try_collect()
-            .await?;
+        let fetches: Vec<_> =
+            uid_fetch_all(session, format!("{lowest}:{max}"), flags_query(gmail)).await?;
         let flags: Vec<(u32, Flags)> = fetches
             .iter()
             .filter_map(|f| Some((f.uid?, flag_state(f))))
@@ -467,11 +608,8 @@ pub async fn sync_folder(
                 count = missing.len(),
                 "refetching missing headers"
             );
-            let fetches: Vec<_> = session
-                .uid_fetch(uid_set(&missing), header_query(gmail))
-                .await?
-                .try_collect()
-                .await?;
+            let fetches: Vec<_> =
+                uid_fetch_all(session, uid_set(&missing), header_query(gmail)).await?;
             let refetched: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
             db.lock().unwrap().insert_messages(folder.id, &refetched)?;
         }
@@ -479,20 +617,10 @@ pub async fn sync_folder(
 
     // New messages.
     let fetches: Vec<_> = match known_max {
-        Some(max) => {
-            session
-                .uid_fetch(format!("{}:*", max + 1), header_query(gmail))
-                .await?
-                .try_collect()
-                .await?
-        }
+        Some(max) => uid_fetch_all(session, format!("{}:*", max + 1), header_query(gmail)).await?,
         None => {
             let start = mailbox.exists.saturating_sub(INITIAL_WINDOW - 1).max(1);
-            session
-                .fetch(format!("{start}:*"), header_query(gmail))
-                .await?
-                .try_collect()
-                .await?
+            fetch_all(session, format!("{start}:*"), header_query(gmail)).await?
         }
     };
     drain(session);
@@ -518,11 +646,7 @@ pub async fn sync_folder(
 /// Downloads a full message without marking it read.
 pub async fn fetch_raw(session: &mut Session, folder: &str, uid: u32) -> Result<Vec<u8>> {
     session.examine(folder).await?;
-    let fetches: Vec<_> = session
-        .uid_fetch(uid.to_string(), "BODY.PEEK[]")
-        .await?
-        .try_collect()
-        .await?;
+    let fetches: Vec<_> = uid_fetch_all(session, uid.to_string(), "BODY.PEEK[]").await?;
     drain(session);
     let raw = fetches
         .iter()
@@ -549,14 +673,12 @@ pub async fn sync_flags_since(
     };
     let gmail = is_gmail(db, folder);
     session.examine(&folder.path).await?;
-    let fetches: Vec<_> = session
-        .uid_fetch(
-            format!("{lowest}:{max}"),
-            format!("{} (CHANGEDSINCE {since})", flags_query(gmail)),
-        )
-        .await?
-        .try_collect()
-        .await?;
+    let fetches: Vec<_> = uid_fetch_all(
+        session,
+        format!("{lowest}:{max}"),
+        format!("{} (CHANGEDSINCE {since})", flags_query(gmail)),
+    )
+    .await?;
     drain(session);
     let flags: Vec<(u32, Flags)> = fetches
         .iter()
@@ -602,11 +724,7 @@ pub async fn search_and_cache(
     if missing.is_empty() {
         return Ok(0);
     }
-    let fetches: Vec<_> = session
-        .uid_fetch(uid_set(&missing), header_query(gmail))
-        .await?
-        .try_collect()
-        .await?;
+    let fetches: Vec<_> = uid_fetch_all(session, uid_set(&missing), header_query(gmail)).await?;
     drain(session);
     let new: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
     db.lock().unwrap().insert_messages(folder.id, &new)?;
@@ -639,11 +757,7 @@ pub async fn backfill(
     // total-have+1 … total; the batch ends just below them.
     let end = total - have;
     let start = end.saturating_sub(batch.saturating_sub(1)).max(1);
-    let fetches: Vec<_> = session
-        .fetch(format!("{start}:{end}"), header_query(gmail))
-        .await?
-        .try_collect()
-        .await?;
+    let fetches: Vec<_> = fetch_all(session, format!("{start}:{end}"), header_query(gmail)).await?;
     drain(session);
     let older: Vec<NewMessage> = fetches.iter().filter_map(header_from_fetch).collect();
     if older.is_empty() {
@@ -666,11 +780,7 @@ pub async fn fetch_raw_many(
         return Ok(vec![]);
     }
     session.examine(folder).await?;
-    let sizes: Vec<_> = session
-        .uid_fetch(uid_set(uids), "(UID RFC822.SIZE)")
-        .await?
-        .try_collect()
-        .await?;
+    let sizes: Vec<_> = uid_fetch_all(session, uid_set(uids), "(UID RFC822.SIZE)").await?;
     let small: Vec<u32> = sizes
         .iter()
         .filter(|f| f.size.is_some_and(|s| s <= PREFETCH_MAX_BYTES))
@@ -679,11 +789,7 @@ pub async fn fetch_raw_many(
     if small.is_empty() {
         return Ok(vec![]);
     }
-    let fetches: Vec<_> = session
-        .uid_fetch(uid_set(&small), "(UID BODY.PEEK[])")
-        .await?
-        .try_collect()
-        .await?;
+    let fetches: Vec<_> = uid_fetch_all(session, uid_set(&small), "(UID BODY.PEEK[])").await?;
     drain(session);
     let bodies: Vec<(u32, Vec<u8>)> = fetches
         .iter()
@@ -722,11 +828,7 @@ pub async fn store_flags(
     }
     session.select(folder).await?;
     let op = if on { "+FLAGS.SILENT" } else { "-FLAGS.SILENT" };
-    let _: Vec<_> = session
-        .uid_store(uid_set(uids), format!("{op} ({flag})"))
-        .await?
-        .try_collect()
-        .await?;
+    uid_store_all(session, uid_set(uids), format!("{op} ({flag})")).await?;
     tracing::debug!(
         folder,
         count = uids.len(),
@@ -870,11 +972,7 @@ pub async fn delete_uids(session: &mut Session, folder: &str, uids: &[u32]) -> R
 /// UIDPLUS a plain EXPUNGE also removes other messages already marked
 /// deleted, which is what other clients expect anyway.
 async fn expunge_uids(session: &mut Session, set: &str) -> Result<()> {
-    let _: Vec<_> = session
-        .uid_store(set, "+FLAGS.SILENT (\\Deleted)")
-        .await?
-        .try_collect()
-        .await?;
+    uid_store_all(session, set, "+FLAGS.SILENT (\\Deleted)").await?;
     if has_capability(session, "UIDPLUS").await? {
         let _: Vec<_> = session.uid_expunge(set).await?.try_collect().await?;
     } else {
@@ -966,7 +1064,61 @@ pub fn decode_utf7(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf7;
+    use super::{Replies, decode_utf7};
+
+    fn replies(chunks: &[&[u8]]) -> Option<String> {
+        let mut r = Replies::default();
+        for c in chunks {
+            r.feed(c);
+        }
+        r.refused
+    }
+
+    #[test]
+    fn a_refused_command_is_noticed() {
+        let answer = replies(&[
+            b"* 1 FETCH (UID 4 FLAGS ())\r\nA7 NO Some messages could not be FETCHed\r\n",
+        ]);
+        assert_eq!(
+            answer.as_deref(),
+            Some("A7 NO Some messages could not be FETCHed")
+        );
+        assert!(replies(&[b"A8 bad command unknown\r\n"]).is_some());
+    }
+
+    #[test]
+    fn an_accepted_command_clears_an_earlier_refusal() {
+        assert_eq!(replies(&[b"A1 NO no\r\n", b"A2 OK done\r\n"]), None);
+        assert_eq!(
+            replies(&[b"* OK [UIDVALIDITY 3]\r\n* NO [ALERT] quota\r\nA3 OK\r\n"]),
+            None
+        );
+    }
+
+    #[test]
+    fn message_text_cannot_pass_for_an_answer() {
+        let body = b"Hi\r\nA9 NO this is just text\r\n";
+        let mut fetch = format!("* 1 FETCH (UID 9 BODY[] {{{}}}\r\n", body.len()).into_bytes();
+        fetch.extend_from_slice(body);
+        fetch.extend_from_slice(b")\r\nA9 OK FETCH completed\r\n");
+        assert_eq!(replies(&[&fetch]), None);
+        // Split anywhere, including inside the literal and its size.
+        for cut in 1..fetch.len() {
+            let (a, b) = fetch.split_at(cut);
+            assert_eq!(replies(&[a, b]), None, "cut at {cut}");
+        }
+        // LITERAL+ sizes are skipped too.
+        let mut plus = b"* 2 FETCH (BODY[] {13+}\r\n".to_vec();
+        plus.extend_from_slice(b"A1 NO inside\n)\r\nA2 OK\r\n");
+        assert_eq!(replies(&[&plus]), None);
+    }
+
+    #[test]
+    fn a_refusal_after_a_literal_is_still_noticed() {
+        let mut fetch = b"* 1 FETCH (BODY[] {5}\r\nhello)\r\n".to_vec();
+        fetch.extend_from_slice(b"A4 NO [EXPUNGEISSUED] some messages were expunged\r\n");
+        assert!(replies(&[&fetch]).is_some());
+    }
 
     #[test]
     fn decodes_modified_utf7() {
