@@ -70,8 +70,19 @@ pub struct Options {
     pub dark: bool,
 }
 
-/// One painted strip: RGBA pixels, `Page::width` wide, and its height.
-pub type Strip = (Arc<Vec<u8>>, u32);
+/// One painted strip of a page: RGBA pixels, `width` × `height`.
+///
+/// Where the content is no wider than the pane, strips are the pane's width;
+/// stretches with wider content (a wide table) are painted `Page::width`
+/// wide and marked `wide`, so they can scroll sideways on their own while
+/// the rest of the message stays put, as in a browser.
+#[derive(Clone)]
+pub struct Strip {
+    pub pixels: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub wide: bool,
+}
 
 /// A rendered email as RGBA pixels.
 #[derive(Clone)]
@@ -111,6 +122,36 @@ impl std::fmt::Debug for Page {
     }
 }
 
+/// Rows of a painted strip repainted after the text selection changed:
+/// replace rows `top..top + height` of strip number `strip` (counting from
+/// the page's first) with `pixels` (`width` × `height` RGBA).
+#[derive(Clone)]
+pub struct Patch {
+    pub strip: usize,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// A page's text selection, from [`Renderer::select`].
+#[derive(Clone, Default)]
+pub struct Selection {
+    /// The selected text, if any.
+    pub text: Option<String>,
+    /// Painted rows that changed.
+    pub patches: Vec<Patch>,
+}
+
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Selection")
+            .field("chars", &self.text.as_ref().map(|t| t.chars().count()))
+            .field("patches", &self.patches.len())
+            .finish()
+    }
+}
+
 /// Further strips of a page, from [`Renderer::paint_more`].
 #[derive(Clone)]
 pub struct Strips {
@@ -144,6 +185,12 @@ enum Job {
         x: f32,
         y: f32,
         reply: oneshot::Sender<Option<String>>,
+    },
+    Select {
+        key: u64,
+        generation: u64,
+        span: Option<((f32, f32), (f32, f32))>,
+        reply: oneshot::Sender<Result<Selection, String>>,
     },
 }
 
@@ -234,6 +281,28 @@ impl Renderer {
         Ok(page)
     }
 
+    /// Selects the text of `key`'s page (render `generation`) from one
+    /// CSS-pixel position to another, as a pointer dragged from `from` to
+    /// `to` would; `None` clears the selection. Returns the selected text
+    /// and the painted rows that changed.
+    pub async fn select(
+        &self,
+        key: u64,
+        generation: u64,
+        span: Option<((f32, f32), (f32, f32))>,
+    ) -> Result<Selection, String> {
+        let (reply, rx) = oneshot::channel();
+        self.jobs
+            .send(Job::Select {
+                key,
+                generation,
+                span,
+                reply,
+            })
+            .map_err(|_| "renderer stopped".to_string())?;
+        rx.await.map_err(|_| "renderer stopped".to_string())?
+    }
+
     /// The link under CSS-pixel position (x, y) of a rendered page.
     pub async fn link_at(&self, key: u64, x: f32, y: f32) -> Option<String> {
         let (reply, rx) = oneshot::channel();
@@ -254,12 +323,20 @@ struct Kept {
 struct Painting {
     options: Options,
     scale: f32,
-    width: u32,
     height: u32,
     /// Top of the next strip to paint (physical pixels).
     next_y: u32,
     /// Pictures that dark mode leaves alone.
     pictures: Vec<(u32, u32, u32, u32)>,
+    /// Physical width of strips without wide content.
+    pane_width: u32,
+    /// Physical rows `[top, bottom)` with content wider than the pane, and
+    /// the width they are painted at. Sorted, not overlapping.
+    wide: Vec<(u32, u32, u32)>,
+    /// Strips painted so far: top, height and width (physical).
+    strips: Vec<(u32, u32, u32)>,
+    /// Physical rows the text selection covers, to repaint when it changes.
+    selected_rows: Option<(u32, u32)>,
 }
 
 impl Painting {
@@ -273,7 +350,7 @@ impl Painting {
 fn next_job(queue: &mut VecDeque<Job>) -> Option<Job> {
     let position = queue
         .iter()
-        .position(|j| matches!(j, Job::LinkAt { .. }))
+        .position(|j| matches!(j, Job::LinkAt { .. } | Job::Select { .. }))
         .or_else(|| queue.iter().position(|j| matches!(j, Job::Render { .. })))
         .or(if queue.is_empty() { None } else { Some(0) })?;
     queue.remove(position)
@@ -452,6 +529,32 @@ fn run(rx: std::sync::mpsc::Receiver<Job>, live: Live) {
                         }
                     }
                     // Rendered again meanwhile.
+                    Some(_) => Err(CANCELLED.to_owned()),
+                    None => Err(EVICTED.to_owned()),
+                };
+                let _ = reply.send(result);
+            }
+            Job::Select {
+                key,
+                generation,
+                span,
+                reply,
+            } => {
+                // Only the latest of selections queued for the page.
+                if queue
+                    .iter()
+                    .any(|j| matches!(j, Job::Select { key: k, .. } if *k == key))
+                {
+                    let _ = reply.send(Err(CANCELLED.to_owned()));
+                    continue;
+                }
+                let result = match documents.iter_mut().find(|k| k.key == key) {
+                    Some(kept) if kept.generation == generation => {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            select(&mut kept.doc, &mut kept.painting, span)
+                        }))
+                        .map_err(|_| "the renderer crashed on this message".to_owned())
+                    }
                     Some(_) => Err(CANCELLED.to_owned()),
                     None => Err(EVICTED.to_owned()),
                 };
@@ -735,7 +838,6 @@ fn finish(started: Started) -> (BaseDocument, Painting, Page) {
     let mut painting = Painting {
         options,
         scale: canvas.scale,
-        width: canvas.width,
         height: canvas.height,
         next_y: 0,
         // Pictures keep their colours in dark mode.
@@ -744,6 +846,22 @@ fn finish(started: Started) -> (BaseDocument, Painting, Page) {
         } else {
             Vec::new()
         },
+        pane_width: canvas
+            .width
+            .min((width as f32 * canvas.scale).round() as u32),
+        wide: if canvas.width > (width as f32 * canvas.scale).round() as u32 {
+            wide_rows(
+                &doc,
+                width as f32,
+                canvas.scale,
+                canvas.width,
+                canvas.height,
+            )
+        } else {
+            Vec::new()
+        },
+        strips: Vec::new(),
+        selected_rows: None,
     };
     let tiles = paint_strips(&mut doc, &mut painting, 1);
     let page = Page {
@@ -767,22 +885,32 @@ fn paint_strips(doc: &mut BaseDocument, painting: &mut Painting, count: usize) -
     let mut tiles = Vec::new();
     while painting.more() && tiles.len() < count {
         let y = painting.next_y;
-        let h = TILE_HEIGHT.min(painting.height - y);
+        // Strips end where wide content starts or stops.
+        let (wide, end, w) = match painting.wide.iter().find(|(_, bottom, _)| *bottom > y) {
+            Some(&(top, bottom, w)) if top <= y => (true, bottom, w),
+            Some(&(top, ..)) => (false, top, painting.pane_width),
+            None => (false, painting.height, painting.pane_width),
+        };
+        let h = TILE_HEIGHT.min(end.min(painting.height) - y);
         doc.set_viewport_scroll(blitz_dom::Point {
             x: 0.0,
             y: f64::from(y) / f64::from(painting.scale),
         });
         let mut pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-            |scene| {
-                blitz_paint::paint_scene(scene, doc, painting.scale as f64, painting.width, h, 0, 0)
-            },
-            painting.width,
+            |scene| blitz_paint::paint_scene(scene, doc, painting.scale as f64, w, h, 0, 0),
+            w,
             h,
         );
         if painting.options.dark {
-            darken(&mut pixels, painting.width, y, h, &painting.pictures);
+            darken(&mut pixels, w, y, h, &painting.pictures);
         }
-        tiles.push((Arc::new(pixels), h));
+        painting.strips.push((y, h, w));
+        tiles.push(Strip {
+            pixels: Arc::new(pixels),
+            width: w,
+            height: h,
+            wide,
+        });
         painting.next_y += h;
     }
     // Link lookups use unscrolled coordinates.
@@ -1417,6 +1545,154 @@ fn darken(pixels: &mut [u8], width: u32, top: u32, height: u32, skip: &[(u32, u3
 }
 
 /// The right edge of the widest laid-out element, in CSS pixels.
+/// Sets the text selection (see [`Renderer::select`]) and repaints the
+/// rows of painted strips where it was or now is.
+fn select(
+    doc: &mut BaseDocument,
+    painting: &mut Painting,
+    span: Option<((f32, f32), (f32, f32))>,
+) -> Selection {
+    let anchor = span.and_then(|((x, y), _)| text_position_near(doc, x, y));
+    match (span, anchor) {
+        (Some((_, (x, y))), Some((node, offset))) => {
+            doc.set_text_selection(node, offset, node, offset);
+            if let Some((node, offset)) = text_position_near(doc, x, y) {
+                doc.update_selection_focus(node, offset);
+            }
+        }
+        _ => doc.clear_text_selection(),
+    }
+    let rows = selected_rows(doc, painting.scale, painting.height);
+    let changed = match (painting.selected_rows, rows) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    };
+    painting.selected_rows = rows;
+    let mut patches = Vec::new();
+    if let Some((from, to)) = changed {
+        for (index, &(top, height, width)) in painting.strips.iter().enumerate() {
+            let (start, end) = (from.max(top), to.min(top + height));
+            if start >= end {
+                continue;
+            }
+            doc.set_viewport_scroll(blitz_dom::Point {
+                x: 0.0,
+                y: f64::from(start) / f64::from(painting.scale),
+            });
+            let h = end - start;
+            let mut pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+                |scene| blitz_paint::paint_scene(scene, doc, painting.scale as f64, width, h, 0, 0),
+                width,
+                h,
+            );
+            if painting.options.dark {
+                darken(&mut pixels, width, start, h, &painting.pictures);
+            }
+            patches.push(Patch {
+                strip: index,
+                top: start - top,
+                width,
+                height: h,
+                pixels,
+            });
+        }
+        doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
+    }
+    Selection {
+        text: doc.get_selected_text().filter(|t| !t.trim().is_empty()),
+        patches,
+    }
+}
+
+/// The text position at CSS (x, y), or, past the end of a line, the
+/// nearest one to its left (as a drag past the text selects to the end).
+fn text_position_near(
+    doc: &BaseDocument,
+    x: f32,
+    y: f32,
+) -> Option<(blitz_traits::node_id::NodeId, usize)> {
+    const STEP: f32 = 8.0;
+    let mut x = x;
+    loop {
+        if let Some(found) = doc.find_text_position(x, y) {
+            return Some(found);
+        }
+        if x <= 0.0 {
+            return None;
+        }
+        x = (x - STEP).max(0.0);
+    }
+}
+
+/// Physical rows covered by the boxes of selected text.
+fn selected_rows(doc: &BaseDocument, scale: f32, height: u32) -> Option<(u32, u32)> {
+    let mut rows: Option<(f32, f32)> = None;
+    for (id, _, _) in doc.get_text_selection_ranges() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        let top = node.absolute_position(0.0, 0.0).y;
+        let bottom = top + node.final_layout().size.height;
+        if !(top.is_finite() && bottom.is_finite()) {
+            continue;
+        }
+        rows = Some(rows.map_or((top, bottom), |(a, b)| (a.min(top), b.max(bottom))));
+    }
+    let (top, bottom) = rows?;
+    // A pixel of room for anti-aliased edges.
+    let top = (((top * scale).floor() - 1.0).max(0.0) as u32).min(height);
+    let bottom = (((bottom * scale).ceil() + 1.0).max(0.0) as u32).min(height);
+    (bottom > top).then_some((top, bottom))
+}
+
+/// Physical rows holding elements that reach past `pane` (CSS pixels), with
+/// how far right they reach, merged when close together so a run of wide
+/// tables scrolls as one.
+fn wide_rows(
+    doc: &BaseDocument,
+    pane: f32,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> Vec<(u32, u32, u32)> {
+    /// Gaps smaller than this (CSS pixels) between wide stretches are joined.
+    const JOIN: f32 = 48.0;
+    let mut rows: Vec<(f32, f32, f32)> = doc
+        .tree()
+        .iter()
+        .filter(|(_, node)| node.is_element())
+        .filter_map(|(_, node)| {
+            let at = node.absolute_position(0.0, 0.0);
+            let size = node.final_layout().size;
+            let right = at.x + size.width;
+            (right > pane + 1.0 && size.height > 0.0).then_some((at.y, at.y + size.height, right))
+        })
+        .filter(|(top, bottom, right)| top.is_finite() && bottom.is_finite() && right.is_finite())
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32, f32)> = Vec::new();
+    for (top, bottom, right) in rows {
+        match merged.last_mut() {
+            Some(last) if top <= last.1 + JOIN => {
+                last.1 = last.1.max(bottom);
+                last.2 = last.2.max(right);
+            }
+            _ => merged.push((top, bottom, right)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(top, bottom, right)| {
+            (
+                ((top * scale).floor().max(0.0) as u32).min(height),
+                ((bottom * scale).ceil().max(0.0) as u32).min(height),
+                ((right * scale).ceil() as u32).clamp(1, width),
+            )
+        })
+        .filter(|(top, bottom, _)| bottom > top)
+        .collect()
+}
+
 fn natural_width(doc: &BaseDocument) -> f32 {
     if std::env::var_os("MAIL_RENDER_DEBUG_WIDTH").is_some() {
         let mut widest: Vec<(f32, String)> = doc
@@ -1727,12 +2003,13 @@ mod tests {
 
     fn pixel(page: &Page, x: u32, y: u32) -> [u8; 4] {
         let mut y = y;
-        for (tile, h) in &page.tiles {
-            if y < *h {
-                let i = ((y * page.width + x) * 4) as usize;
-                return tile[i..i + 4].try_into().unwrap();
+        for strip in &page.tiles {
+            if y < strip.height {
+                assert!(x < strip.width, "pixel beside a narrow strip");
+                let i = ((y * strip.width + x) * 4) as usize;
+                return strip.pixels[i..i + 4].try_into().unwrap();
             }
-            y -= h;
+            y -= strip.height;
         }
         panic!("pixel outside the page");
     }
@@ -1833,6 +2110,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pixel(&page, 2, 20)[..3], [0, 0, 255], "the bar shows");
+    }
+
+    #[tokio::test]
+    async fn dragging_selects_text_and_repaints_it() {
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0;font-size:20px">
+            <div style="height:200px"></div>
+            <h1 style="margin:0;font-size:30px">Heading here</h1>
+            <p style="margin:0">A paragraph of words to select.</p></body>"#;
+        let page = renderer
+            .render_all(24, html.into(), opts(false))
+            .await
+            .unwrap();
+        let selection = renderer
+            .select(24, page.generation, Some(((2.0, 210.0), (390.0, 248.0))))
+            .await
+            .unwrap();
+        let text = selection.text.expect("text is selected");
+        assert!(text.contains("Heading here"), "{text:?}");
+        assert!(text.contains("A paragraph"), "{text:?}");
+        let patch = selection
+            .patches
+            .first()
+            .expect("the selection is repainted");
+        assert!(
+            patch.top >= 190 && patch.top <= 205,
+            "only its rows: {}",
+            patch.top
+        );
+        let highlighted = patch
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2] > p[0].saturating_add(40))
+            .count();
+        assert!(highlighted > 100, "a highlight is painted");
+        let cleared = renderer.select(24, page.generation, None).await.unwrap();
+        assert!(cleared.text.is_none());
+        assert!(!cleared.patches.is_empty(), "the highlight is painted away");
+    }
+
+    #[tokio::test]
+    async fn only_wide_content_is_painted_wider_than_the_pane() {
+        // A wide table between text: the text stays at the pane's width and
+        // only the table's stretch is painted wider (to scroll on its own).
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0">
+            <p style="height:300px;margin:0">text</p>
+            <table style="width:900px;height:100px;background:#00ff00"><tr><td>wide</td></tr></table>
+            <p style="height:300px;margin:0">more text</p></body>"#;
+        let page = renderer
+            .render_all(23, html.into(), opts(false))
+            .await
+            .unwrap();
+        let shape: Vec<(u32, bool)> = page.tiles.iter().map(|s| (s.width, s.wide)).collect();
+        assert_eq!(shape, [(400, false), (900, true), (400, false)]);
+        assert!(
+            page.tiles[1].height >= 100,
+            "the whole table is in the wide strip"
+        );
+        assert_eq!(
+            pixel(&page, 850, 350)[..3],
+            [0, 255, 0],
+            "the table's far end"
+        );
     }
 
     #[tokio::test]

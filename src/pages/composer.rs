@@ -1136,6 +1136,140 @@ impl Composer {
             .into()
     }
 
+    /// Send, send later, attach, security, save draft, when the draft was
+    /// saved and discard. The buttons wrap onto more lines as the pane
+    /// narrows, so none is cut off. The wrapping is measured here: a
+    /// wrapping row was given more width than the pane showed and pushed
+    /// buttons out of sight.
+    fn footer(&self) -> Element<'_, Msg> {
+        #[derive(Clone, Copy)]
+        enum Item {
+            Send,
+            SendLater,
+            Attach,
+            Security,
+            Save,
+            Discard,
+        }
+        // Icon buttons are a 16px icon in 8px padding (with some room).
+        const ICON: f32 = 36.0;
+        let sending = self.sending;
+        let send_later = self.send_later;
+        let encrypt = self.encrypt;
+        let secure = self.sign || self.encrypt || self.show_security;
+        let saving = self.saving;
+        let send_label = if sending { fl!("sending") } else { fl!("send") };
+        let send_width = 56.0 + send_label.chars().count() as f32 * 9.0;
+        let note = match (self.saved_at, self.dirty) {
+            (Some(at), false) => fl!("draft-saved-at", time = at.format("%H:%M").to_string()),
+            (Some(_), true) => fl!("draft-unsaved"),
+            _ => String::new(),
+        };
+        let gap = cosmic::theme::spacing().space_xs;
+        let build = move |item: Item| -> Element<'static, Msg> {
+            match item {
+                Item::Send if sending => widget::button::suggested(fl!("sending")).into(),
+                Item::Send => widget::button::suggested(fl!("send"))
+                    .leading_icon(icon::from_name("mail-send-symbolic"))
+                    .on_press(Msg::Send)
+                    .into(),
+                Item::SendLater => {
+                    widget::button::icon(icon::from_name("appointment-new-symbolic"))
+                        .tooltip(fl!("send-later"))
+                        .selected(send_later)
+                        .on_press_maybe((!sending).then_some(Msg::ToggleSendLater))
+                        .into()
+                }
+                Item::Attach => widget::button::icon(icon::from_name("mail-attachment-symbolic"))
+                    .tooltip(fl!("attach-files"))
+                    .on_press(Msg::Attach)
+                    .into(),
+                Item::Security => widget::button::icon(icon::from_name(if encrypt {
+                    "security-high-symbolic"
+                } else {
+                    "security-medium-symbolic"
+                }))
+                .tooltip(fl!("sign-or-encrypt"))
+                .selected(secure)
+                .on_press(Msg::ToggleSecurity)
+                .into(),
+                // An icon like its neighbours: a labelled button got
+                // squeezed into two cut-off lines in a narrow window.
+                Item::Save => widget::button::icon(icon::from_name("document-save-symbolic"))
+                    .tooltip(if saving {
+                        fl!("saving")
+                    } else {
+                        fl!("save-draft")
+                    })
+                    .on_press_maybe((!saving).then_some(Msg::SaveDraft))
+                    .into(),
+                Item::Discard => widget::button::icon(icon::from_name("user-trash-symbolic"))
+                    .tooltip(fl!("discard"))
+                    .on_press(Msg::Discard)
+                    .into(),
+            }
+        };
+        cosmic::iced::widget::responsive(move |size| {
+            // Fill lines from the left; a button that does not fit starts
+            // the next line.
+            let mut lines: Vec<Vec<Item>> = vec![Vec::new()];
+            let mut used = 0.0;
+            for item in [
+                Item::Send,
+                Item::SendLater,
+                Item::Attach,
+                Item::Security,
+                Item::Save,
+                Item::Discard,
+            ] {
+                let w = match item {
+                    Item::Send => send_width,
+                    _ => ICON,
+                };
+                let line = lines.last_mut().expect("a line");
+                if line.is_empty() {
+                    used = w;
+                    line.push(item);
+                } else if used + f32::from(gap) + w > size.width {
+                    used = w;
+                    lines.push(vec![item]);
+                } else {
+                    used += f32::from(gap) + w;
+                    line.push(item);
+                }
+            }
+            let mut column = widget::column::with_capacity(lines.len())
+                .spacing(gap)
+                .width(Length::Fill);
+            for line in lines {
+                let mut row = widget::row::with_capacity(line.len() + 1)
+                    .spacing(gap)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill);
+                for item in line {
+                    // When the draft was saved, before the bin: cut off
+                    // first when space is short.
+                    if matches!(item, Item::Discard) {
+                        row = row.push(
+                            widget::container(
+                                widget::text::caption(note.clone())
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                            )
+                            .width(Length::Fill)
+                            .align_x(cosmic::iced::alignment::Horizontal::Right)
+                            .clip(true),
+                        );
+                    }
+                    row = row.push(build(item));
+                }
+                column = column.push(row);
+            }
+            column.into()
+        })
+        .height(Length::Shrink)
+        .into()
+    }
+
     pub fn view(&self) -> Element<'_, Msg> {
         let spacing = cosmic::theme::spacing();
         let divider = || widget::divider::horizontal::light();
@@ -1246,82 +1380,7 @@ impl Composer {
             );
         }
 
-        let send_later = widget::button::icon(icon::from_name("appointment-new-symbolic"))
-            .tooltip(fl!("send-later"))
-            .selected(self.send_later)
-            .on_press_maybe((!self.sending).then_some(Msg::ToggleSendLater));
-        let send = if self.sending {
-            widget::button::suggested(fl!("sending"))
-        } else {
-            widget::button::suggested(fl!("send"))
-                .leading_icon(icon::from_name("mail-send-symbolic"))
-                .on_press(Msg::Send)
-        };
-        // Two groups that wrap onto separate lines in a narrow window, so
-        // no button is cut off.
-        let actions = widget::row::with_capacity(5)
-            .spacing(spacing.space_xs)
-            .align_y(Alignment::Center)
-            .push(send)
-            .push(send_later)
-            .push(
-                widget::button::icon(icon::from_name("mail-attachment-symbolic"))
-                    .tooltip(fl!("attach-files"))
-                    .on_press(Msg::Attach),
-            )
-            .push(
-                widget::button::icon(icon::from_name(if self.encrypt {
-                    "security-high-symbolic"
-                } else {
-                    "security-medium-symbolic"
-                }))
-                .tooltip(fl!("sign-or-encrypt"))
-                .selected(self.sign || self.encrypt || self.show_security)
-                .on_press(Msg::ToggleSecurity),
-            )
-            // An icon like its neighbours: a labelled button got squeezed
-            // into two cut-off lines in a narrow window.
-            .push(
-                widget::button::icon(icon::from_name("document-save-symbolic"))
-                    .tooltip(if self.saving {
-                        fl!("saving")
-                    } else {
-                        fl!("save-draft")
-                    })
-                    .on_press_maybe((!self.saving).then_some(Msg::SaveDraft)),
-            );
-        let status = widget::row::with_capacity(2)
-            .spacing(spacing.space_xs)
-            .align_y(Alignment::Center)
-            // One line, cut off rather than wrapped when space is short.
-            .push(
-                widget::container(
-                    widget::text::caption(match (self.saved_at, self.dirty) {
-                        (Some(at), false) => {
-                            fl!("draft-saved-at", time = at.format("%H:%M").to_string())
-                        }
-                        (Some(_), true) => fl!("draft-unsaved"),
-                        _ => String::new(),
-                    })
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                )
-                .max_width(160.0)
-                .clip(true),
-            )
-            .push(
-                widget::button::icon(icon::from_name("user-trash-symbolic"))
-                    .tooltip(fl!("discard"))
-                    .on_press(Msg::Discard),
-            );
-        let footer = widget::container(
-            widget::flex_row(vec![actions.into(), status.into()])
-                .row_spacing(spacing.space_xs)
-                .column_spacing(spacing.space_xs)
-                .align_items(Alignment::Center)
-                .justify_content(cosmic::widget::JustifyContent::SPACE_BETWEEN)
-                .width(Length::Fill),
-        )
-        .padding([spacing.space_s, spacing.space_m]);
+        let footer = widget::container(self.footer()).padding([spacing.space_s, spacing.space_m]);
         if !self.attachments.is_empty() {
             let mut chips: Vec<Element<'_, Msg>> = Vec::new();
             for (i, file) in self.attachments.iter().enumerate() {
@@ -1380,7 +1439,9 @@ impl Composer {
                             .into(),
                     ])
                     .row_spacing(spacing.space_xxs)
-                    .column_spacing(spacing.space_m),
+                    .column_spacing(spacing.space_m)
+                    // Checkboxes, the dropdown and the button on one line.
+                    .align_items(Alignment::Center),
                 )
                 .padding([spacing.space_xs, spacing.space_m]),
             );

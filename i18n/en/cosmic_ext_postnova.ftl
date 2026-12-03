@@ -250,6 +250,7 @@ select-text = Select text
 select-text-hint = Select with the mouse or Ctrl+A, then copy with Ctrl+C.
 copy-all = Copy all
 text-copied = Text copied
+copy-selection = Copy selected text
 link-copied = Link copied
 done = Done
 edit-account = Edit account

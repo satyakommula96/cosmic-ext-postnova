@@ -34,6 +34,10 @@ impl App {
             }
             Shortcut::Refresh => Message::Refresh,
             Shortcut::SelectAll => Message::PickAll,
+            Shortcut::Copy => {
+                self.page_select.as_ref()?.text.as_ref()?;
+                Message::CopySelection
+            }
             Shortcut::Next => Message::Step(1),
             Shortcut::Previous => Message::Step(-1),
             Shortcut::Settings => Message::OpenSettings,
