@@ -42,6 +42,9 @@ pub fn composer_window_settings() -> cosmic::iced::window::Settings {
         decorations: true,
         resizable: true,
         exit_on_close_request: false,
+        // Like the main window: nothing shows until the composer is drawn
+        // (an opaque window flashed a plain colour first).
+        transparent: true,
         ..Default::default()
     };
     settings.platform_specific.application_id = APP_ID.to_owned();

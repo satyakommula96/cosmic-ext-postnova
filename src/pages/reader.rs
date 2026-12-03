@@ -288,6 +288,24 @@ fn actions<'a>(
         .into()
 }
 
+/// Read-only text being selected: looks like the text it stands in for
+/// (no field border or fill), with a soft accent highlight.
+fn selectable_style(
+    theme: &cosmic::Theme,
+    _status: cosmic::iced::widget::text_editor::Status,
+) -> cosmic::iced::widget::text_editor::Style {
+    let cosmic = theme.cosmic();
+    let on: cosmic::iced::Color = cosmic.background(theme.transparent).component.on.into();
+    let accent: cosmic::iced::Color = cosmic.accent.base.into();
+    cosmic::iced::widget::text_editor::Style {
+        background: cosmic::iced::Color::TRANSPARENT.into(),
+        border: cosmic::iced::Border::default(),
+        placeholder: cosmic::iced::Color { a: 0.55, ..on },
+        value: on,
+        selection: cosmic::iced::Color { a: 0.35, ..accent },
+    }
+}
+
 /// The conversation's subject. Dragging across it or right-clicking it
 /// turns it into selectable text.
 fn subject_line<'a>(
@@ -305,7 +323,10 @@ fn subject_line<'a>(
                     .on_action(Message::SubjectAction)
                     .size(20.0)
                     .font(cosmic::font::semibold())
-                    .padding(spacing.space_xxs),
+                    .padding(0)
+                    .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
+                        selectable_style,
+                    ))),
             )
             .push(widget::button::standard(fl!("done")).on_press(Message::SubjectDone))
             .width(Length::Fill)
@@ -806,7 +827,10 @@ fn body_view<'a>(
                         widget::container(
                             cosmic::iced::widget::text_editor(editor)
                                 .on_action(move |action| Message::SelectTextAction(id, action))
-                                .padding(spacing.space_s),
+                                .padding(spacing.space_s)
+                                .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
+                                    selectable_style,
+                                ))),
                         )
                         .class(cosmic::theme::Container::Card),
                     )
