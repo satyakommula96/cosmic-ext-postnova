@@ -1308,6 +1308,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "cosmic-ext-postnova"
+version = "0.1.1"
+dependencies = [
+ "chrono",
+ "dirs",
+ "futures",
+ "i18n-embed",
+ "i18n-embed-fl",
+ "image",
+ "libcosmic",
+ "mail-core",
+ "mail-render",
+ "notify-rust",
+ "open",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "xdgen",
+ "zbus 6.6.0",
+]
+
+[[package]]
+name = "cosmic-ext-postnova-applet"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs",
+ "futures",
+ "libcosmic",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus 6.6.0",
+]
+
+[[package]]
 name = "cosmic-freedesktop-icons"
 version = "0.4.0"
 source = "git+https://github.com/pop-os/freedesktop-icons#ab4c57b8e416c6af9297cb04d101889896fd9a92"
@@ -1338,48 +1380,6 @@ dependencies = [
  "tokio",
  "tracing",
  "which",
- "zbus 6.6.0",
-]
-
-[[package]]
-name = "cosmic-mail"
-version = "0.1.1"
-dependencies = [
- "chrono",
- "dirs",
- "futures",
- "i18n-embed",
- "i18n-embed-fl",
- "image",
- "libcosmic",
- "mail-core",
- "mail-render",
- "notify-rust",
- "open",
- "rust-embed",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "xdgen",
- "zbus 6.6.0",
-]
-
-[[package]]
-name = "cosmic-mail-applet"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs",
- "futures",
- "libcosmic",
- "rusqlite",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
  "zbus 6.6.0",
 ]
 
@@ -4466,6 +4466,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

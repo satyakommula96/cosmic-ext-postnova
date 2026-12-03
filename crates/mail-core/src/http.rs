@@ -12,7 +12,7 @@ pub fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .timeout(TIMEOUT)
-        .user_agent("cosmic-mail")
+        .user_agent("cosmic-ext-postnova")
         .build()
         .ok()
 }

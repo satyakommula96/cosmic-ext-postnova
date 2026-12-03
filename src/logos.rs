@@ -89,7 +89,7 @@ pub fn domain_for(email: &str) -> Option<String> {
 pub type Pixels = Vec<u8>;
 
 fn cache_dir() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("cosmic-mail").join("logos"))
+    Some(dirs::cache_dir()?.join("postnova").join("logos"))
 }
 
 /// The cached logo, `Some(None)` for a recent miss, `None` when unknown.

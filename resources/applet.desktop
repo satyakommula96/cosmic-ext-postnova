@@ -1,9 +1,9 @@
 [Desktop Entry]
-Name=COSMIC Mail
+Name=Postnova
 Comment=Unread mail in the panel
 Type=Application
-Exec=cosmic-mail-applet
-Icon=io.github.satyakommula96.CosmicMail-symbolic
+Exec=cosmic-ext-postnova-applet
+Icon=io.github.satyakommula96.Postnova-symbolic
 Terminal=false
 Categories=COSMIC;
 Keywords=COSMIC;Applet;Mail;Email;Unread;

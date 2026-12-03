@@ -23,7 +23,7 @@ use crate::pages::{message_list, reader};
 use crate::settings::Settings;
 use mail_core::compose::ReplyKind;
 
-pub const APP_ID: &str = "io.github.satyakommula96.CosmicMail";
+pub const APP_ID: &str = "io.github.satyakommula96.Postnova";
 const LIST_LIMIT: usize = 500;
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(700);
@@ -240,7 +240,7 @@ struct Ahead {
 }
 
 /// Where the source and issues live.
-const REPOSITORY: &str = "https://github.com/satyakommula96/cosmic-mail";
+const REPOSITORY: &str = "https://github.com/satyakommula96/cosmic-ext-postnova";
 
 /// The header menu's entries (libcosmic's menu bar, as in the COSMIC app
 /// template).
@@ -710,7 +710,7 @@ impl cosmic::Application for App {
             about: cosmic::widget::about::About::default()
                 .name(fl!("app-title"))
                 .icon(widget::icon::from_svg_bytes(include_bytes!(
-                    "../resources/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg"
+                    "../resources/icons/hicolor/scalable/apps/io.github.satyakommula96.Postnova.svg"
                 )))
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments(fl!("about-comments"))
@@ -1891,7 +1891,7 @@ impl App {
                         // A private folder per message keeps names from clashing.
                         let dir = dirs::cache_dir()
                             .unwrap_or_else(std::env::temp_dir)
-                            .join("cosmic-mail")
+                            .join("postnova")
                             .join("attachments")
                             .join(id.to_string());
                         tokio::fs::create_dir_all(&dir)

@@ -13,7 +13,7 @@ use zbus::Variant;
 use crate::app::APP_ID;
 
 const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
-const PATH: &str = "/io/github/satyakommula96/CosmicMail/LauncherEntry";
+const PATH: &str = "/io/github/satyakommula96/Postnova/LauncherEntry";
 
 /// Shows `count` on the icon, or no badge for zero.
 pub async fn set_count(connection: zbus::Connection, count: u32) {

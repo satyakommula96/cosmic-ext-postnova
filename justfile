@@ -1,5 +1,5 @@
-name := 'cosmic-mail'
-appid := 'io.github.satyakommula96.CosmicMail'
+name := 'cosmic-ext-postnova'
+appid := 'io.github.satyakommula96.Postnova'
 rootdir := ''
 prefix := '/usr'
 target-dir := 'target/release'
@@ -59,7 +59,7 @@ tag version:
     sed -i '0,/^version = ".*"/s//version = "{{version}}"/' Cargo.toml
     cargo update --workspace --offline
     git commit -am "Release {{version}}"
-    git tag -a "v{{version}}" -m "COSMIC Mail {{version}}"
+    git tag -a "v{{version}}" -m "Postnova {{version}}"
     @echo 'Now: git push && git push origin v{{version}}'
 
 # AppImage (portable, for most distributions): target/appimage/*.AppImage.
@@ -75,7 +75,7 @@ appimage:
     install -Dm0644 resources/icons/hicolor/scalable/apps/{{appid}}.svg target/AppDir/usr/share/icons/hicolor/scalable/apps/{{appid}}.svg
     ln -sf usr/bin/{{name}} target/AppDir/AppRun
     mkdir -p target/appimage
-    ARCH=x86_64 "${APPIMAGETOOL:-appimagetool}" --appimage-extract-and-run --no-appstream target/AppDir "target/appimage/COSMIC_Mail-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-x86_64.AppImage"
+    ARCH=x86_64 "${APPIMAGETOOL:-appimagetool}" --appimage-extract-and-run --no-appstream target/AppDir "target/appimage/Postnova-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-x86_64.AppImage"
 
 # Test coverage (needs cargo-llvm-cov): summary here, HTML report opened
 coverage:

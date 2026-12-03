@@ -1,14 +1,20 @@
 <div align="center">
-  <img src="resources/icons/hicolor/scalable/apps/io.github.satyakommula96.CosmicMail.svg" width="128" height="128" alt="COSMIC Mail icon: an envelope in orbit" />
-  <h1>COSMIC Mail</h1>
-  <p><strong>Private, fast email for the COSMIC desktop.</strong></p>
+  <img src="resources/icons/hicolor/scalable/apps/io.github.satyakommula96.Postnova.svg" width="128" height="128" alt="Postnova icon: an envelope in orbit" />
+  <h1>Postnova</h1>
+  <p><strong>Private, fast email for the COSMIC™ desktop.</strong></p>
   <p>
     Push mail · no JavaScript in your inbox · PGP / S/MIME · calendar invites · send later
   </p>
 </div>
 
-A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop, built with
+A lightweight email client for the [COSMIC™](https://system76.com/cosmic) desktop, built with
 [libcosmic](https://github.com/pop-os/libcosmic) (iced) and Rust.
+
+> Postnova is an independent project. It is not affiliated with, endorsed by, or official
+> software of System76; COSMIC™ is a trademark of System76, used here only to name the desktop
+> Postnova is made for ([trademark policy](https://github.com/pop-os/cosmic-epoch/blob/master/TRADEMARK.md)).
+> It was first released as "COSMIC Mail" and renamed to follow that policy; data from it is moved
+> over on first start.
 
 > **Status:** in active development and usable day to day: IMAP accounts (password, Google or
 > Microsoft sign-in) with push, a native HTML renderer, conversations, search with operators,
@@ -16,23 +22,23 @@ A lightweight email client for the [COSMIC](https://system76.com/cosmic) desktop
 > panel applet, and PGP / S/MIME signing and encryption through GnuPG. See
 > [docs/PLAN.md](docs/PLAN.md).
 
-Mail is cached in `~/.local/share/cosmic-mail/`; passwords are kept in the desktop keyring.
+Mail is cached in `~/.local/share/postnova/`; passwords are kept in the desktop keyring.
 
-Closing the window keeps COSMIC Mail checking for new mail (turn this off in Settings →
+Closing the window keeps Postnova checking for new mail (turn this off in Settings →
 Background, or quit with Ctrl+Q). Launching it again reopens the window. Settings can also add
-a login entry that starts it hidden (`cosmic-mail --background`). The inbox's unread count is
+a login entry that starts it hidden (`cosmic-ext-postnova --background`). The inbox's unread count is
 published for docks that read the Unity launcher API. COSMIC's dock doesn't read it yet
 ([pop-os/cosmic-applets#1563](https://github.com/pop-os/cosmic-applets/issues/1563)), so the
-window title carries it, and the **COSMIC Mail panel applet** (`cosmic-mail-applet`, installed with
+window title carries it, and the **Postnova panel applet** (`cosmic-ext-postnova-applet`, installed with
 the package) shows it in the panel: add it in Settings → Desktop → Panel → Applets.
 
 ## Debugging
 
-Logs go to the terminal and to `~/.local/state/cosmic-mail/cosmic-mail.log`
-(the previous run is kept as `cosmic-mail.log.1`). Passwords and message contents are never logged.
+Logs go to the terminal and to `~/.local/state/postnova/postnova.log`
+(the previous run is kept as `postnova.log.1`). Passwords and message contents are never logged.
 
 ```sh
-COSMIC_MAIL_DEBUG=1 cargo run        # detailed logs for COSMIC Mail
+POSTNOVA_DEBUG=1 cargo run        # detailed logs for Postnova
 RUST_LOG=debug cargo run             # everything, including libraries
 cargo run -- --test-notification     # check desktop notifications work
 ```
@@ -66,9 +72,9 @@ sudo just install # install binary, desktop file, metainfo and icon
 ### Debian package
 
 ```sh
-just deb                                        # target/debian/cosmic-mail_<version>_<arch>.deb
-sudo apt install ./target/debian/cosmic-mail_*.deb
-sudo apt remove cosmic-mail                     # uninstall; mail cache and settings stay in ~/.local/share and ~/.config
+just deb                                        # target/debian/cosmic-ext-postnova_<version>_<arch>.deb
+sudo apt install ./target/debian/cosmic-ext-postnova_*.deb
+sudo apt remove cosmic-ext-postnova                     # uninstall; mail cache and settings stay in ~/.local/share and ~/.config
 ```
 
 Passwords are stored in the desktop keyring (Secret Service), so a keyring

@@ -199,7 +199,7 @@ impl Invite {
         attendee.push_str(&format!(":mailto:{}", me.email));
         let mut out = vec![
             "BEGIN:VCALENDAR".to_owned(),
-            "PRODID:-//COSMIC Mail//EN".to_owned(),
+            "PRODID:-//Postnova//EN".to_owned(),
             "VERSION:2.0".to_owned(),
             "METHOD:REPLY".to_owned(),
         ];

@@ -167,7 +167,7 @@ impl App {
             .sum()
     }
 
-    /// "COSMIC Mail", or "COSMIC Mail (3)" with unread mail in the inboxes
+    /// "Postnova", or "Postnova (3)" with unread mail in the inboxes
     /// (COSMIC's dock shows no badges yet, so the title carries the count).
     pub(super) fn window_title(&self) -> String {
         match self.inbox_unread() {

@@ -1,7 +1,7 @@
 [package]
 name = "mail-core"
 version = "0.1.0"
-description = "Accounts, sync, storage and sending for COSMIC Mail"
+description = "Accounts, sync, storage and sending for Postnova"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -33,6 +33,7 @@ ring = "0.17.14"
 base64 = "0.23.1"
 url = "2.5.9"
 tempfile = "3.27.0"
+socket2 = { version = "0.6", features = ["all"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 
 [dev-dependencies]

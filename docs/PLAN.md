@@ -1,4 +1,4 @@
-# COSMIC Mail roadmap
+# Postnova roadmap
 
 Linux (COSMIC) first; Windows and macOS later. Written from scratch in Rust.
 

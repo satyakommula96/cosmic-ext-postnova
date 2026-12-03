@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! COSMIC panel applet: COSMIC Mail's icon with the inboxes' unread count.
+//! COSMIC panel applet: Postnova's icon with the inboxes' unread count.
 //! Clicking it shows the newest unread messages (click one to read it) and
-//! New message, Check for new mail, Open COSMIC Mail and Quit COSMIC Mail
+//! New message, Check for new mail, Open Postnova and Quit Postnova
 //! (which stops its background checks too).
 //!
-//! The mail comes from COSMIC Mail's database (read-only), read at start,
+//! The mail comes from Postnova's database (read-only), read at start,
 //! every half minute and when the popup opens; the count also follows the
 //! app at once through the launcher badge signal it sends
-//! (`com.canonical.Unity.LauncherEntry`). Actions start `cosmic-mail` with
+//! (`com.canonical.Unity.LauncherEntry`). Actions start `cosmic-ext-postnova` with
 //! an option, which a running app receives (it is a single-instance app).
 
 use std::time::Duration;
@@ -21,15 +21,15 @@ use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget;
 use futures::StreamExt;
 
-const APP_ID: &str = "io.github.satyakommula96.CosmicMail.Applet";
-const MAIL_ID: &str = "io.github.satyakommula96.CosmicMail";
+const APP_ID: &str = "io.github.satyakommula96.Postnova.Applet";
+const MAIL_ID: &str = "io.github.satyakommula96.Postnova";
 const REFRESH: Duration = Duration::from_secs(30);
 /// Unread messages listed in the popup.
 const RECENT: usize = 5;
-/// COSMIC Mail's own symbolic icon (an envelope): the icon theme's mail
+/// Postnova's own symbolic icon (an envelope): the icon theme's mail
 /// status icons are plain circles in COSMIC's theme.
 const ICON: &[u8] = include_bytes!(
-    "../../../resources/icons/hicolor/symbolic/apps/io.github.satyakommula96.CosmicMail-symbolic.svg"
+    "../../../resources/icons/hicolor/symbolic/apps/io.github.satyakommula96.Postnova-symbolic.svg"
 );
 
 fn main() -> cosmic::iced::Result {
@@ -68,11 +68,11 @@ struct Applet {
 enum Message {
     /// Read the database again.
     Refresh,
-    /// The count COSMIC Mail just announced.
+    /// The count Postnova just announced.
     Count(u32),
     Surface(cosmic::surface::Action<Message>),
     PopupClosed(Id),
-    /// Run `cosmic-mail` with these options, closing the popup.
+    /// Run `cosmic-ext-postnova` with these options, closing the popup.
     Launch(Vec<String>),
 }
 
@@ -114,7 +114,7 @@ impl cosmic::Application for Applet {
                 }
             }
             Message::Count(n) => {
-                tracing::debug!(n, "COSMIC Mail announced its unread count");
+                tracing::debug!(n, "Postnova announced its unread count");
                 // The list catches up when it is next read.
                 if n != self.mail.count {
                     self.mail.count = n;
@@ -194,9 +194,9 @@ impl cosmic::Application for Applet {
                 )),
             });
         let tip = if self.mail.count == 0 {
-            "COSMIC Mail".to_owned()
+            "Postnova".to_owned()
         } else {
-            format!("COSMIC Mail: {} unread", self.mail.count)
+            format!("Postnova: {} unread", self.mail.count)
         };
         applet
             .applet_tooltip(button, tip, self.popup.is_some(), Message::Surface, None)
@@ -299,13 +299,13 @@ impl Applet {
             ))
             .push(menu_item(
                 "mail-folder-inbox-symbolic",
-                "Open COSMIC Mail",
+                "Open Postnova",
                 launch(&[]),
             ))
             .push(widget::divider::horizontal::light())
             .push(menu_item(
                 "application-exit-symbolic",
-                "Quit COSMIC Mail",
+                "Quit Postnova",
                 launch(&["--quit"]),
             ))
             .into()
@@ -330,10 +330,16 @@ fn when(date: chrono::DateTime<chrono::Local>) -> String {
     }
 }
 
-/// Unread inbox mail from COSMIC Mail's database. `None` when it cannot be
+/// Unread inbox mail from Postnova's database. `None` when it cannot be
 /// read (not set up yet).
 fn read_mail() -> Option<Mail> {
-    let path = dirs::data_dir()?.join("cosmic-mail").join("mail.sqlite3");
+    let data = dirs::data_dir()?;
+    // Before the app first starts as Postnova, its cache is still in the old
+    // folder ("COSMIC Mail").
+    let path = [data.join("postnova"), data.join("cosmic-mail")]
+        .into_iter()
+        .map(|dir| dir.join("mail.sqlite3"))
+        .find(|p| p.exists())?;
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -381,24 +387,27 @@ fn sender(json: &str) -> String {
         .to_owned()
 }
 
-/// Starts `cosmic-mail` with `args`; it hands them to a running app.
+/// Starts `cosmic-ext-postnova` with `args`; it hands them to a running app.
 fn launch(args: &[String]) {
-    match std::process::Command::new("cosmic-mail").args(args).spawn() {
+    match std::process::Command::new("cosmic-ext-postnova")
+        .args(args)
+        .spawn()
+    {
         // Reaped off the UI thread; the launch hands over and exits.
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
         }
-        Err(e) => tracing::warn!("could not start COSMIC Mail: {e}"),
+        Err(e) => tracing::warn!("could not start Postnova: {e}"),
     }
 }
 
-/// Counts COSMIC Mail sends on the session bus as it changes.
+/// Counts Postnova sends on the session bus as it changes.
 fn announced_counts() -> impl futures::Stream<Item = u32> {
     futures::stream::once(async {
         match listen().await {
             Ok(stream) => stream,
             Err(e) => {
-                tracing::info!("not following COSMIC Mail's count: {e}");
+                tracing::info!("not following Postnova's count: {e}");
                 futures::stream::empty().boxed()
             }
         }

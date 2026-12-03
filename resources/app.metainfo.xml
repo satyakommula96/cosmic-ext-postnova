@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.satyakommula96.CosmicMail</id>
+  <id>io.github.satyakommula96.Postnova</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
-  <name>COSMIC Mail</name>
+  <name>Postnova</name>
   <summary>Read and send email</summary>
   <developer id="io.github.satyakommula96">
     <name>Satya Kommula</name>
   </developer>
   <description>
     <p>
-      A native mail client for the COSMIC desktop, written in Rust with libcosmic. It keeps your
+      A native mail client for the COSMIC™ desktop, written in Rust with libcosmic. It keeps your
       mail private and fast: messages are drawn without running any code from them, and
       everything is cached locally for instant search.
     </p>
@@ -24,14 +24,14 @@
       <li>Keeps checking for mail in the background, with a panel applet for unread mail</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.satyakommula96.CosmicMail.desktop</launchable>
-  <url type="homepage">https://github.com/satyakommula96/cosmic-mail</url>
-  <url type="bugtracker">https://github.com/satyakommula96/cosmic-mail/issues</url>
-  <url type="vcs-browser">https://github.com/satyakommula96/cosmic-mail</url>
+  <launchable type="desktop-id">io.github.satyakommula96.Postnova.desktop</launchable>
+  <url type="homepage">https://github.com/satyakommula96/cosmic-ext-postnova</url>
+  <url type="bugtracker">https://github.com/satyakommula96/cosmic-ext-postnova/issues</url>
+  <url type="vcs-browser">https://github.com/satyakommula96/cosmic-ext-postnova</url>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <binary>cosmic-mail</binary>
-    <binary>cosmic-mail-applet</binary>
+    <binary>cosmic-ext-postnova</binary>
+    <binary>cosmic-ext-postnova-applet</binary>
     <mediatype>x-scheme-handler/mailto</mediatype>
   </provides>
   <requires>

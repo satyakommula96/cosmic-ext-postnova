@@ -94,7 +94,7 @@ pub fn reply(
     let attribution = format!("On {when}, {} wrote:", original.from.display());
     let html = html.map(|h| {
         format!(
-            "<div class=\"cosmic-mail-quote\"><p>{}</p>\
+            "<div class=\"postnova-quote\"><p>{}</p>\
              <blockquote type=\"cite\" style=\"margin:0 0 0 0.8ex;border-left:2px solid #cccccc;padding-left:1ex\">{}</blockquote></div>",
             escape_html(&attribution),
             embeddable_html(h)
@@ -144,7 +144,7 @@ pub fn forward(original: &MessageSummary, text: &str, html: Option<&str>) -> Dra
             .map(|(k, v)| format!("{k}: {}<br>", escape_html(v)))
             .collect();
         format!(
-            "<div class=\"cosmic-mail-quote\"><p>{MARK}<br>{rows}</p>{}</div>",
+            "<div class=\"postnova-quote\"><p>{MARK}<br>{rows}</p>{}</div>",
             embeddable_html(h)
         )
     });
@@ -260,7 +260,7 @@ pub fn assemble(body: &str, quote: Option<&Quote>) -> (String, Option<String>) {
 /// Splits a saved draft back into the new text and the quote that
 /// [`assemble`] added, so reopening it keeps the quote's formatting.
 pub fn split_saved(text: &str, html: Option<&str>) -> (String, Option<Quote>) {
-    const QUOTE_DIV: &str = "<div class=\"cosmic-mail-quote\">";
+    const QUOTE_DIV: &str = "<div class=\"postnova-quote\">";
     // Where the quote starts in the text: a forward header, or the last
     // "On …, … wrote:" line.
     let forward_at = text.find(&format!(
@@ -281,7 +281,10 @@ pub fn split_saved(text: &str, html: Option<&str>) -> (String, Option<Quote>) {
         return (text.to_owned(), None);
     };
     let quote_html = html.and_then(|h| {
-        let start = h.find(QUOTE_DIV)?;
+        // Drafts saved before the rename mark the quote with the old class.
+        let start = h
+            .find(QUOTE_DIV)
+            .or_else(|| h.find("<div class=\"cosmic-mail-quote\">"))?;
         let mut q = &h[start..];
         for tail in ["</html>", "</body>"] {
             if let Some(end) = q.to_ascii_lowercase().rfind(tail) {

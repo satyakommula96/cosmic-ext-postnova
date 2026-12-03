@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! User preferences, kept with cosmic-config like other COSMIC apps
-//! (`~/.config/cosmic/io.github.satyakommula96.CosmicMail/v1/`, one file
+//! (`~/.config/cosmic/io.github.satyakommula96.Postnova/v1/`, one file
 //! per setting). Settings from earlier versions
-//! (`~/.config/cosmic-mail/settings.json`) are taken over once.
+//! (`~/.config/postnova/settings.json`) are taken over once.
 
 use std::path::PathBuf;
 

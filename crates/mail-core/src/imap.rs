@@ -57,10 +57,67 @@ fn flags_query(gmail: bool) -> &'static str {
 /// Bodies larger than this are not downloaded ahead of time.
 const PREFETCH_MAX_BYTES: u32 = 512 * 1024;
 
+/// How long a server may stay silent while an answer is awaited. A
+/// connection a network change left open but dead would otherwise hang the
+/// operation (and every sync behind it) forever.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
-pub enum Stream {
+enum Transport {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+/// A connection to the server that fails an operation when the server
+/// answers nothing for `timeout` while it is awaited (not while the
+/// connection merely waits unused in the pool).
+#[derive(Debug)]
+pub struct Stream {
+    transport: Transport,
+    timeout: Option<Duration>,
+    read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Stream {
+    fn new(transport: Transport, timeout: Option<Duration>) -> Self {
+        Self {
+            transport,
+            timeout,
+            read_deadline: None,
+            write_deadline: None,
+        }
+    }
+}
+
+/// `Pending` turns into a timeout error once the deadline passes.
+fn guard<T>(
+    poll: Poll<std::io::Result<T>>,
+    deadline: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    timeout: Option<Duration>,
+    cx: &mut Context<'_>,
+) -> Poll<std::io::Result<T>> {
+    use std::future::Future;
+    match poll {
+        Poll::Ready(result) => {
+            *deadline = None;
+            Poll::Ready(result)
+        }
+        Poll::Pending => {
+            let Some(limit) = timeout else {
+                return Poll::Pending;
+            };
+            let sleep = deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+            if sleep.as_mut().poll(cx).is_ready() {
+                *deadline = None;
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the mail server stopped answering",
+                )));
+            }
+            Poll::Pending
+        }
+    }
 }
 
 impl AsyncRead for Stream {
@@ -69,10 +126,12 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_read(cx, buf),
-        }
+        let this = self.get_mut();
+        let poll = match &mut this.transport {
+            Transport::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        };
+        guard(poll, &mut this.read_deadline, this.timeout, cx)
     }
 }
 
@@ -82,23 +141,27 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Stream::Tls(s) => Pin::new(s).poll_write(cx, buf),
-        }
+        let this = self.get_mut();
+        let poll = match &mut this.transport {
+            Transport::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        };
+        guard(poll, &mut this.write_deadline, this.timeout, cx)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
-            Stream::Tls(s) => Pin::new(s).poll_flush(cx),
-        }
+        let this = self.get_mut();
+        let poll = match &mut this.transport {
+            Transport::Plain(s) => Pin::new(s).poll_flush(cx),
+            Transport::Tls(s) => Pin::new(s).poll_flush(cx),
+        };
+        guard(poll, &mut this.write_deadline, this.timeout, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Stream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        match &mut self.get_mut().transport {
+            Transport::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -142,34 +205,62 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+/// TCP keepalive: a connection a network change left open but dead (common
+/// after long idle periods, e.g. a router forgetting it) fails within about
+/// two minutes instead of hanging.
+fn keep_alive(tcp: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(4);
+    if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive) {
+        tracing::debug!("TCP keepalive not set: {e}");
+    }
+}
+
 pub async fn connect(
     server: &ServerConfig,
     username: &str,
     credential: &Credential,
 ) -> Result<Session> {
+    connect_with(server, username, credential, Some(READ_TIMEOUT)).await
+}
+
+/// [`connect`] with a chosen silence limit; `None` for an IDLE connection,
+/// which is silent by design (its commands are timed by the caller).
+pub async fn connect_with(
+    server: &ServerConfig,
+    username: &str,
+    credential: &Credential,
+    timeout: Option<Duration>,
+) -> Result<Session> {
     let started = std::time::Instant::now();
     tracing::debug!(host = server.host, port = server.port, security = ?server.security, "IMAP connecting");
     let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let tcp = TcpStream::connect((server.host.as_str(), server.port)).await?;
+        keep_alive(&tcp);
         let client = match server.security {
             Security::Tls => {
                 let tls = crate::tls::connect(tcp, &server.host).await?;
-                let mut client = async_imap::Client::new(Stream::Tls(Box::new(tls)));
+                let mut client =
+                    async_imap::Client::new(Stream::new(Transport::Tls(Box::new(tls)), timeout));
                 read_greeting(&mut client).await?;
                 client
             }
             Security::StartTls => {
-                let mut client = async_imap::Client::new(Stream::Plain(tcp));
+                let mut client =
+                    async_imap::Client::new(Stream::new(Transport::Plain(tcp), timeout));
                 read_greeting(&mut client).await?;
                 client.run_command_and_check_ok("STARTTLS", None).await?;
-                let Stream::Plain(tcp) = client.into_inner() else {
+                let Transport::Plain(tcp) = client.into_inner().transport else {
                     unreachable!()
                 };
                 let tls = crate::tls::connect(tcp, &server.host).await?;
-                async_imap::Client::new(Stream::Tls(Box::new(tls)))
+                async_imap::Client::new(Stream::new(Transport::Tls(Box::new(tls)), timeout))
             }
             Security::None => {
-                let mut client = async_imap::Client::new(Stream::Plain(tcp));
+                let mut client =
+                    async_imap::Client::new(Stream::new(Transport::Plain(tcp), timeout));
                 read_greeting(&mut client).await?;
                 client
             }

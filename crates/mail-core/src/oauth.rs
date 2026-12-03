@@ -54,34 +54,65 @@ impl Builtin {
 
     /// The provider, or why it cannot be used in this build.
     pub fn provider(self) -> std::result::Result<Provider, String> {
-        let (id_var, secret_var, id_built, secret_built) = match self {
+        // POSTNOVA_* names, at run time or build time; the COSMIC_MAIL_* names
+        // from before the rename still work.
+        let (id_var, values) = match self {
             Builtin::Google => (
-                "COSMIC_MAIL_GOOGLE_CLIENT_ID",
-                "COSMIC_MAIL_GOOGLE_CLIENT_SECRET",
-                option_env!("COSMIC_MAIL_GOOGLE_CLIENT_ID"),
-                option_env!("COSMIC_MAIL_GOOGLE_CLIENT_SECRET"),
+                "POSTNOVA_GOOGLE_CLIENT_ID",
+                [
+                    (
+                        std::env::var("POSTNOVA_GOOGLE_CLIENT_ID").ok(),
+                        std::env::var("POSTNOVA_GOOGLE_CLIENT_SECRET").ok(),
+                    ),
+                    (
+                        std::env::var("COSMIC_MAIL_GOOGLE_CLIENT_ID").ok(),
+                        std::env::var("COSMIC_MAIL_GOOGLE_CLIENT_SECRET").ok(),
+                    ),
+                    (
+                        option_env!("POSTNOVA_GOOGLE_CLIENT_ID").map(str::to_owned),
+                        option_env!("POSTNOVA_GOOGLE_CLIENT_SECRET").map(str::to_owned),
+                    ),
+                    (
+                        option_env!("COSMIC_MAIL_GOOGLE_CLIENT_ID").map(str::to_owned),
+                        option_env!("COSMIC_MAIL_GOOGLE_CLIENT_SECRET").map(str::to_owned),
+                    ),
+                ],
             ),
             Builtin::Microsoft => (
-                "COSMIC_MAIL_MICROSOFT_CLIENT_ID",
-                "COSMIC_MAIL_MICROSOFT_CLIENT_SECRET",
-                option_env!("COSMIC_MAIL_MICROSOFT_CLIENT_ID"),
-                option_env!("COSMIC_MAIL_MICROSOFT_CLIENT_SECRET"),
+                "POSTNOVA_MICROSOFT_CLIENT_ID",
+                [
+                    (
+                        std::env::var("POSTNOVA_MICROSOFT_CLIENT_ID").ok(),
+                        std::env::var("POSTNOVA_MICROSOFT_CLIENT_SECRET").ok(),
+                    ),
+                    (
+                        std::env::var("COSMIC_MAIL_MICROSOFT_CLIENT_ID").ok(),
+                        std::env::var("COSMIC_MAIL_MICROSOFT_CLIENT_SECRET").ok(),
+                    ),
+                    (
+                        option_env!("POSTNOVA_MICROSOFT_CLIENT_ID").map(str::to_owned),
+                        option_env!("POSTNOVA_MICROSOFT_CLIENT_SECRET").map(str::to_owned),
+                    ),
+                    (
+                        option_env!("COSMIC_MAIL_MICROSOFT_CLIENT_ID").map(str::to_owned),
+                        option_env!("COSMIC_MAIL_MICROSOFT_CLIENT_SECRET").map(str::to_owned),
+                    ),
+                ],
             ),
         };
-        let client_id = std::env::var(id_var)
-            .ok()
-            .or(id_built.map(str::to_owned))
-            .filter(|s| !s.trim().is_empty())
+        // The first place with a client ID gives both the ID and its secret.
+        let (client_id, client_secret) = values
+            .into_iter()
+            .find_map(|(id, secret)| {
+                id.filter(|s| !s.trim().is_empty())
+                    .map(|id| (id, secret.filter(|s| !s.is_empty())))
+            })
             .ok_or_else(|| {
                 format!(
                     "{} sign-in is not set up in this build ({id_var} is missing).",
                     self.label()
                 )
             })?;
-        let client_secret = std::env::var(secret_var)
-            .ok()
-            .or(secret_built.map(str::to_owned))
-            .filter(|s| !s.is_empty());
         Ok(match self {
             Builtin::Google => Provider {
                 name: "Google".into(),
@@ -312,7 +343,7 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
         let page = format!(
             "<!doctype html><meta charset=utf-8><title>{title}</title>\
              <body style=\"font-family:sans-serif;text-align:center;margin-top:20vh\">\
-             <h1>{title}</h1><p>You can close this tab and return to COSMIC Mail.</p></body>"
+             <h1>{title}</h1><p>You can close this tab and return to Postnova.</p></body>"
         );
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",

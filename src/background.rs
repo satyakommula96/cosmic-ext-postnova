@@ -88,7 +88,7 @@ fn executable() -> String {
         .is_some_and(|p| p.starts_with("/usr") || p.starts_with("/app"));
     match exe {
         Some(path) if !installed => path.display().to_string(),
-        _ => "cosmic-mail".to_owned(),
+        _ => "cosmic-ext-postnova".to_owned(),
     }
 }
 
@@ -127,14 +127,14 @@ mod tests {
 
     #[test]
     fn autostart_entry_starts_hidden() {
-        let entry = autostart_entry("/usr/bin/cosmic-mail");
-        assert!(entry.contains("\nExec=/usr/bin/cosmic-mail --background\n"));
+        let entry = autostart_entry("/usr/bin/cosmic-ext-postnova");
+        assert!(entry.contains("\nExec=/usr/bin/cosmic-ext-postnova --background\n"));
         assert!(entry.contains("\nNoDisplay=true\n"));
     }
 
     #[test]
     fn autostart_paths_with_spaces_are_quoted() {
-        let entry = autostart_entry("/home/a b/cosmic-mail");
-        assert!(entry.contains("\nExec=\"/home/a b/cosmic-mail\" --background\n"));
+        let entry = autostart_entry("/home/a b/cosmic-ext-postnova");
+        assert!(entry.contains("\nExec=\"/home/a b/cosmic-ext-postnova\" --background\n"));
     }
 }

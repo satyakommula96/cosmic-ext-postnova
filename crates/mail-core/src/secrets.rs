@@ -9,7 +9,10 @@ use std::sync::Mutex;
 use crate::error::{Error, Result};
 use crate::models::AccountId;
 
-const SERVICE: &str = "io.github.satyakommula96.CosmicMail";
+const SERVICE: &str = "io.github.satyakommula96.Postnova";
+/// Where passwords were kept before the app was renamed from "COSMIC Mail";
+/// read when the new entry is missing, and copied under the new name.
+const OLD_SERVICE: &str = "io.github.satyakommula96.CosmicMail";
 
 pub trait SecretStore: Send + Sync {
     fn set(&self, account: AccountId, secret: &str) -> Result<()>;
@@ -22,7 +25,11 @@ pub struct Keyring;
 
 impl Keyring {
     fn entry(account: AccountId) -> Result<keyring::Entry> {
-        keyring::Entry::new(SERVICE, &format!("account-{account}"))
+        Self::entry_in(SERVICE, account)
+    }
+
+    fn entry_in(service: &str, account: AccountId) -> Result<keyring::Entry> {
+        keyring::Entry::new(service, &format!("account-{account}"))
             .map_err(|e| Error::Secret(e.to_string()))
     }
 }
@@ -35,16 +42,28 @@ impl SecretStore for Keyring {
     }
 
     fn get(&self, account: AccountId) -> Result<String> {
-        Self::entry(account)?
-            .get_password()
-            .map_err(|e| Error::Secret(e.to_string()))
+        match Self::entry(account)?.get_password() {
+            Err(keyring::Error::NoEntry) => {
+                // Saved before the rename: copied to the new name (the old
+                // entry stays, for the old version until it is replaced).
+                let secret = Self::entry_in(OLD_SERVICE, account)?
+                    .get_password()
+                    .map_err(|e| Error::Secret(e.to_string()))?;
+                let _ = self.set(account, &secret);
+                Ok(secret)
+            }
+            result => result.map_err(|e| Error::Secret(e.to_string())),
+        }
     }
 
     fn delete(&self, account: AccountId) -> Result<()> {
-        match Self::entry(account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(Error::Secret(e.to_string())),
+        for service in [SERVICE, OLD_SERVICE] {
+            match Self::entry_in(service, account)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(Error::Secret(e.to_string())),
+            }
         }
+        Ok(())
     }
 }
 

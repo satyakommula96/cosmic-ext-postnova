@@ -119,7 +119,7 @@ fn build(summary: &str, body: &str, single: bool) -> Notification {
     n
 }
 
-/// `cosmic-mail --test-notification`: shows a sample and reports the result.
+/// `cosmic-ext-postnova --test-notification`: shows a sample and reports the result.
 pub fn test() -> Result<(), notify_rust::error::Error> {
     let info = notify_rust::get_server_information()?;
     println!(
@@ -128,7 +128,7 @@ pub fn test() -> Result<(), notify_rust::error::Error> {
     );
     let handle = build(
         "Ada Lovelace",
-        "Test notification from COSMIC Mail\nClick or pick an action to check they work.",
+        "Test notification from Postnova\nClick or pick an action to check they work.",
         true,
     )
     .show()?;

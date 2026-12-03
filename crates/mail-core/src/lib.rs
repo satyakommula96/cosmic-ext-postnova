@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Mail backend for COSMIC Mail: accounts, IMAP sync into a local SQLite
+//! Mail backend for Postnova: accounts, IMAP sync into a local SQLite
 //! cache, message bodies, flags and SMTP sending. Independent of the UI.
 
 pub mod autoconfig;

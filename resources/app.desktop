@@ -1,9 +1,9 @@
 [Desktop Entry]
-Name=COSMIC Mail
+Name=Postnova
 Comment=Read and send email
 Type=Application
-Exec=cosmic-mail %u
-Icon=io.github.satyakommula96.CosmicMail
+Exec=cosmic-ext-postnova %u
+Icon=io.github.satyakommula96.Postnova
 Terminal=false
 Categories=Network;Email;COSMIC;
 Keywords=Email;Mail;IMAP;SMTP;
@@ -13,4 +13,4 @@ Actions=compose;
 
 [Desktop Action compose]
 Name=New Message
-Exec=cosmic-mail --compose
+Exec=cosmic-ext-postnova --compose

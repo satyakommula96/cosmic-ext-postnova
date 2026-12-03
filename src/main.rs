@@ -6,6 +6,7 @@ mod badge;
 mod i18n;
 mod logging;
 mod logos;
+mod migrate;
 mod notifications;
 mod pages;
 mod resume;
@@ -24,12 +25,14 @@ fn main() -> cosmic::iced::Result {
         return Ok(());
     }
 
+    // Data from before the rename to Postnova, moved before anything opens it.
+    migrate::run();
     let log = logging::init();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         log = ?log,
         db = %mail_core::service::default_db_path().display(),
-        "COSMIC Mail starting"
+        "Postnova starting"
     );
 
     let requested = i18n_embed::DesktopLanguageRequester::requested_languages();

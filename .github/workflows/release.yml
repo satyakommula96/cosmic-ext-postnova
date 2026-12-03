@@ -41,8 +41,8 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p dist
-          tar czf "dist/cosmic-mail-$version-x86_64-linux.tar.gz" \
-            -C target/dist cosmic-mail cosmic-mail-applet \
+          tar czf "dist/cosmic-ext-postnova-$version-x86_64-linux.tar.gz" \
+            -C target/dist cosmic-ext-postnova cosmic-ext-postnova-applet \
             -C ../../target xdgen \
             -C .. resources LICENSE README.md
           cp target/debian/*.deb target/appimage/*.AppImage dist/
@@ -52,8 +52,8 @@ jobs:
           image=$(ls dist/*.AppImage)
           chmod +x "$image"
           cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$image" --appimage-extract >/dev/null
-          test -x squashfs-root/usr/bin/cosmic-mail
-          test -f squashfs-root/io.github.satyakommula96.CosmicMail.desktop
+          test -x squashfs-root/usr/bin/cosmic-ext-postnova
+          test -f squashfs-root/io.github.satyakommula96.Postnova.desktop
       - uses: actions/upload-artifact@v7
         with:
           name: release
@@ -64,5 +64,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "COSMIC Mail ${GITHUB_REF_NAME#v}" --generate-notes
+            || gh release create "$GITHUB_REF_NAME" --title "Postnova ${GITHUB_REF_NAME#v}" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber

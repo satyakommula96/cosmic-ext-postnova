@@ -1,14 +1,14 @@
 # Browser sign-in (OAuth 2.0)
 
 Google and Microsoft accounts sign in through the browser. Each needs a
-client ID registered for COSMIC Mail. They are read at **run time** from the
+client ID registered for Postnova. They are read at **run time** from the
 environment, or baked in at **build time** from the same variables.
 
 | Variable | Needed for |
 |---|---|
-| `COSMIC_MAIL_GOOGLE_CLIENT_ID` | Gmail / Google Workspace |
-| `COSMIC_MAIL_GOOGLE_CLIENT_SECRET` | Gmail (Google requires it even for desktop apps; it is not secret) |
-| `COSMIC_MAIL_MICROSOFT_CLIENT_ID` | Outlook.com / Microsoft 365 |
+| `POSTNOVA_GOOGLE_CLIENT_ID` | Gmail / Google Workspace |
+| `POSTNOVA_GOOGLE_CLIENT_SECRET` | Gmail (Google requires it even for desktop apps; it is not secret) |
+| `POSTNOVA_MICROSOFT_CLIENT_ID` | Outlook.com / Microsoft 365 |
 
 Without them, Gmail falls back to an app password and Microsoft accounts
 cannot be added.
@@ -40,3 +40,5 @@ and scopes under *Server settings*.
 Authorization-code flow with PKCE and a one-shot loopback redirect on
 `127.0.0.1` (RFC 8252). Tokens are stored in the desktop keyring and the
 access token is refreshed automatically before it expires.
+
+The names used before the rename (`COSMIC_MAIL_GOOGLE_CLIENT_ID` and so on) still work.

@@ -32,7 +32,15 @@ const POOL_CHECK_AFTER: Duration = Duration::from_secs(60);
 /// Servers drop idle sessions after ~30 minutes; do not reuse older ones.
 const POOL_MAX_IDLE: Duration = Duration::from_secs(20 * 60);
 /// IDLE is re-issued this often; RFC 2177 asks for less than 29 minutes.
-const IDLE_REFRESH: Duration = Duration::from_secs(24 * 60);
+const IDLE_REFRESH: Duration = Duration::from_secs(10 * 60);
+/// A connection that answered nothing for this long is taken for dead
+/// (a network change can leave it open but silent): the operation fails,
+/// the connection is dropped, and the next sync starts afresh.
+const NOOP_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// One folder's full sync (with older mail, it may download thousands of
+/// headers).
+const FOLDER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Changes arriving together (e.g. several messages) are synced once.
 const IDLE_DEBOUNCE: Duration = Duration::from_millis(800);
 /// Inbox polling interval for servers without IDLE.
@@ -358,7 +366,11 @@ impl MailService {
             if idle > POOL_MAX_IDLE {
                 continue;
             }
-            if idle < POOL_CHECK_AFTER || session.noop().await.is_ok() {
+            let alive = idle < POOL_CHECK_AFTER
+                || tokio::time::timeout(NOOP_TIMEOUT, session.noop())
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+            if alive {
                 tracing::debug!(
                     account = account.id,
                     idle_s = idle.as_secs(),
@@ -515,10 +527,19 @@ impl MailService {
         let mut full: Vec<&Folder> = Vec::new();
         let mut result = Ok(());
         for folder in inboxes.iter().chain(&rest) {
-            match self.quick_sync(&mut session, id, folder, condstore).await {
+            match within(
+                COMMAND_TIMEOUT,
+                self.quick_sync(&mut session, id, folder, condstore),
+            )
+            .await
+            {
                 Ok(true) => {}
                 Ok(false) if folder.role == Some(FolderRole::Inbox) => {
-                    result = self.full_sync(&mut session, id, folder, condstore).await;
+                    result = within(
+                        FOLDER_TIMEOUT,
+                        self.full_sync(&mut session, id, folder, condstore),
+                    )
+                    .await;
                     if let Err(e) = &result {
                         tracing::warn!(folder = folder.path, "inbox sync failed: {e}");
                         break;
@@ -578,9 +599,20 @@ impl MailService {
         let started = Instant::now();
         let mut session = self.session(&account).await?;
         let condstore = self.has_condstore(id, &mut session).await;
-        let result = match self.quick_sync(&mut session, id, &inbox, condstore).await {
+        let result = match within(
+            COMMAND_TIMEOUT,
+            self.quick_sync(&mut session, id, &inbox, condstore),
+        )
+        .await
+        {
             Ok(true) => Ok(()),
-            Ok(false) => self.full_sync(&mut session, id, &inbox, condstore).await,
+            Ok(false) => {
+                within(
+                    FOLDER_TIMEOUT,
+                    self.full_sync(&mut session, id, &inbox, condstore),
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
         self.release(id, session, &result);
@@ -873,12 +905,18 @@ impl MailService {
             .await;
             return Err(Error::NotFound("inbox"));
         };
-        // A dedicated connection: an IDLE session cannot do other work.
+        // A dedicated connection: an IDLE session cannot do other work. It
+        // is silent while waiting, so its commands are timed one by one.
         let credential = self.credential(&account).await?;
-        let mut session =
-            imap::connect(&account.config.imap, &account.config.username, &credential).await?;
+        let mut session = imap::connect_with(
+            &account.config.imap,
+            &account.config.username,
+            &credential,
+            None,
+        )
+        .await?;
 
-        if !imap::has_capability(&mut session, "IDLE").await? {
+        if !within(COMMAND_TIMEOUT, imap::has_capability(&mut session, "IDLE")).await? {
             tracing::info!(
                 account = id,
                 every_s = POLL_INTERVAL.as_secs(),
@@ -891,16 +929,16 @@ impl MailService {
             }
         }
 
-        session.select(&inbox.path).await?;
+        within(COMMAND_TIMEOUT, session.select(&inbox.path)).await?;
         tracing::info!(account = id, "watching inbox with IDLE");
         loop {
             let mut idle = session.idle();
-            idle.init().await?;
+            within(COMMAND_TIMEOUT, idle.init()).await?;
             let response = {
                 let (wait, _stop) = idle.wait_with_timeout(IDLE_REFRESH);
                 wait.await?
             };
-            session = idle.done().await?;
+            session = within(COMMAND_TIMEOUT, idle.done()).await?;
             imap::drain(&mut session);
             match response {
                 async_imap::extensions::idle::IdleResponse::NewData(_) => {
@@ -931,9 +969,11 @@ impl MailService {
         let mut session = self.session(account).await?;
         let mut result = Ok(());
         for folder in folders {
-            result = self
-                .full_sync(&mut session, account.id, folder, condstore)
-                .await;
+            result = within(
+                FOLDER_TIMEOUT,
+                self.full_sync(&mut session, account.id, folder, condstore),
+            )
+            .await;
             if let Err(e) = &result {
                 tracing::warn!(folder = folder.path, "folder sync failed: {e}");
                 if !matches!(e, Error::Imap(async_imap::error::Error::No(_))) {
@@ -1564,6 +1604,17 @@ fn is_gmail(account: &Account) -> bool {
 pub fn default_db_path() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("cosmic-mail")
+        .join("postnova")
         .join("mail.sqlite3")
+}
+
+/// `fut`, or [`Error::Timeout`] when it takes longer than `limit`.
+async fn within<T, E: Into<Error>>(
+    limit: Duration,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Into::into)
 }
