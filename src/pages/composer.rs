@@ -1059,8 +1059,10 @@ impl Composer {
                 widget::tooltip::Position::Top,
             )
         };
+        // A thin line between groups of tools. (The "light" divider is
+        // trimmed by 8px at each end: at this height only a dot was left.)
         let sep = || -> Element<'_, Msg> {
-            widget::divider::vertical::light()
+            widget::divider::vertical::default()
                 .height(Length::Fixed(20.0))
                 .into()
         };

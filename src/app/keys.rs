@@ -10,10 +10,7 @@ impl App {
     /// Runs a keyboard shortcut against the open conversation.
     pub(super) fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         match shortcut {
-            Shortcut::Help => {
-                self.show_help = true;
-                Task::none()
-            }
+            Shortcut::Help => cosmic::Application::update(self, Message::OpenHelp),
             Shortcut::Quit => self.quit(),
             Shortcut::Search => cosmic::widget::text_input::focus(search_id()),
             _ => match self.shortcut_message(shortcut) {

@@ -13,14 +13,18 @@ pub enum SettingsTab {
     Notifications,
     Privacy,
     Accounts,
+    Shortcuts,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Notifications,
         Self::Privacy,
         Self::Accounts,
+        Self::Shortcuts,
+        Self::About,
     ];
 
     fn label(self) -> String {
@@ -29,6 +33,8 @@ impl SettingsTab {
             Self::Notifications => fl!("notifications"),
             Self::Privacy => fl!("settings-privacy"),
             Self::Accounts => fl!("accounts"),
+            Self::Shortcuts => fl!("keyboard-shortcuts"),
+            Self::About => fl!("about"),
         }
     }
 }
@@ -41,13 +47,17 @@ impl App {
             SettingsTab::Notifications => self.notification_settings(),
             SettingsTab::Privacy => self.privacy_settings(),
             SettingsTab::Accounts => self.account_settings(),
+            SettingsTab::Shortcuts => shortcuts_list(),
+            SettingsTab::About => {
+                widget::about(&self.about, |url| Message::OpenLink(url.to_owned()))
+            }
         };
         widget::column::with_capacity(2)
             .spacing(cosmic::theme::spacing().space_m)
             .push(
                 // Buttons sized to their labels (a segmented control squeezes
                 // them to equal widths and cuts long names), wrapping when
-                // the drawer is narrow.
+                // space is short. They stay put; the page below scrolls.
                 widget::flex_row(
                     SettingsTab::ALL
                         .into_iter()
@@ -64,7 +74,7 @@ impl App {
                 .row_spacing(cosmic::theme::spacing().space_xxs)
                 .column_spacing(cosmic::theme::spacing().space_xxs),
             )
-            .push(page)
+            .push(widget::scrollable(page).height(Length::Fixed(460.0)))
             .into()
     }
 
@@ -300,4 +310,99 @@ fn field_style(
         value: on,
         selection: cosmic.accent.base.into(),
     }
+}
+
+impl App {
+    /// Settings as a centred dialog, or the account form (adding or editing
+    /// an account) in its place; Settings is back once the form closes.
+    pub(super) fn settings_dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(form) = &self.form {
+            return Some(account_form_dialog(form));
+        }
+        if !self.settings_open {
+            return None;
+        }
+        Some(
+            widget::dialog()
+                .title(fl!("settings"))
+                .control(self.settings_view())
+                .primary_action(
+                    widget::button::suggested(fl!("close")).on_press(Message::CloseSettings),
+                )
+                .into(),
+        )
+    }
+}
+
+/// Keyboard shortcuts, for the Settings tab: a table per group, each row
+/// an action and its keys.
+fn shortcuts_list<'a>() -> Element<'a, Message> {
+    let (mut mail, composer) = crate::shortcuts::help_rows();
+    mail.extend([
+        ("Ctrl/Shift+click".to_owned(), fl!("select-all")),
+        ("Esc".to_owned(), fl!("close")),
+    ]);
+    let table = |title: String, rows: Vec<(String, String)>| {
+        let mut section = widget::settings::section().title(title);
+        for (keys, what) in rows {
+            // "J, ↓": one key cap each.
+            let mut cell = widget::row::with_capacity(2)
+                .spacing(cosmic::theme::spacing().space_xxs)
+                .align_y(Alignment::Center);
+            for cap in keys.split(", ") {
+                cell = cell.push(key_cap(cap.to_owned()));
+            }
+            section = section.add(widget::settings::item(what, cell));
+        }
+        section
+    };
+    widget::column::with_capacity(2)
+        .spacing(cosmic::theme::spacing().space_m)
+        .push(table(fl!("shortcuts-mail"), mail))
+        .push(table(fl!("shortcut-while-writing"), composer))
+        .into()
+}
+
+/// A key drawn as a small key cap.
+fn key_cap<'a>(text: String) -> Element<'a, Message> {
+    widget::container(widget::text::caption(text).font(cosmic::font::mono()))
+        .padding([2, 6])
+        .class(cosmic::theme::Container::custom(|theme| {
+            let cosmic = theme.cosmic();
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Color::from(cosmic.bg_component_color()).into()),
+                border: cosmic::iced::Border {
+                    radius: 4.0.into(),
+                    width: 1.0,
+                    color: cosmic.bg_divider().into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Adding or editing an account, as a centred dialog.
+fn account_form_dialog(form: &Form) -> Element<'_, Message> {
+    let connect = if form.busy && form.uses_browser() {
+        widget::button::suggested(fl!("waiting-for-browser"))
+    } else if form.busy {
+        widget::button::suggested(fl!("connecting"))
+    } else if form.lookup == add_account::Lookup::Searching {
+        widget::button::suggested(form.connect_label())
+    } else {
+        widget::button::suggested(form.connect_label()).on_press(Message::SubmitAccount)
+    };
+    widget::dialog()
+        .title(if form.editing.is_some() {
+            fl!("edit-account")
+        } else {
+            fl!("add-account")
+        })
+        .control(widget::scrollable(form.view().map(Message::Form)).height(Length::Fixed(460.0)))
+        .primary_action(connect)
+        .secondary_action(
+            widget::button::standard(fl!("cancel")).on_press(Message::CloseAccountForm),
+        )
+        .into()
 }

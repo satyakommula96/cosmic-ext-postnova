@@ -315,8 +315,6 @@ pub enum MenuAction {
     NewMessage,
     Refresh,
     Settings,
-    Shortcuts,
-    About,
     Quit,
 }
 
@@ -328,8 +326,6 @@ impl cosmic::widget::menu::action::MenuAction for MenuAction {
             Self::NewMessage => Message::Compose(ComposeKind::New),
             Self::Refresh => Message::Refresh,
             Self::Settings => Message::OpenSettings,
-            Self::Shortcuts => Message::Shortcut(Shortcut::Help),
-            Self::About => Message::OpenAbout,
             Self::Quit => Message::Quit,
         }
     }
@@ -376,8 +372,6 @@ pub enum Message {
     SetFullHistory(bool),
     /// Show one message dark or light (or back to the setting).
     ToggleMessageTheme(MessageId),
-    /// Show the About page.
-    OpenAbout,
     /// A popup (right-click menu) asks libcosmic to show or hide itself.
     Surface(cosmic::surface::Action<Message>),
     /// Copy an email address to the clipboard.
@@ -433,6 +427,11 @@ pub enum Message {
     FolderDeleted(String, Result<(), String>),
     RemoveAccount(AccountId),
     CancelDialog,
+    CloseSettings,
+    /// Closes the account form (back to Settings, if it was open).
+    CloseAccountForm,
+    /// Settings, on the keyboard shortcuts tab.
+    OpenHelp,
     OpenLink(String),
     Compose(ComposeKind),
     Composer(composer::Msg),
@@ -469,7 +468,6 @@ pub enum Message {
     Step(i32),
     CloseReader,
     Shortcut(Shortcut),
-    CloseHelp,
     CopyCode(String),
     LoadImages(MessageId),
     ToggleSimpleView(MessageId),
@@ -651,7 +649,6 @@ pub struct App {
     reader_measured: std::rc::Rc<std::cell::Cell<f32>>,
     list_filter: ListFilter,
     show_filters: bool,
-    show_help: bool,
     server_searching: bool,
     /// Bumped on each composer edit; autosave waits for a quiet moment.
     compose_gen: u64,
@@ -718,7 +715,6 @@ pub struct App {
     notify_folders_open: bool,
     /// The About page (libcosmic's about widget) and whether it is shown.
     about: cosmic::widget::about::About,
-    about_open: bool,
     /// Messages waiting in the outbox (scheduled, or kept while offline).
     queued: Vec<mail_core::db::Queued>,
     outbox_open: bool,
@@ -808,7 +804,6 @@ impl cosmic::Application for App {
             reader_measured: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             list_filter: ListFilter::All,
             show_filters: false,
-            show_help: false,
             server_searching: false,
             compose_gen: 0,
             key_check_pending: None,
@@ -854,7 +849,6 @@ impl cosmic::Application for App {
                     (fl!("about-report-issue"), format!("{REPOSITORY}/issues")),
                     (fl!("about-releases"), format!("{REPOSITORY}/releases")),
                 ]),
-            about_open: false,
             settings_tab: settings_page::SettingsTab::default(),
             notify_folders_open: false,
             dark_override: HashMap::new(),
@@ -930,9 +924,8 @@ impl cosmic::Application for App {
                     menu::Item::Button(fl!("new-message"), None, MenuAction::NewMessage),
                     menu::Item::Button(fl!("refresh"), None, MenuAction::Refresh),
                     menu::Item::Divider,
+                    // Keyboard shortcuts and About are tabs in Settings.
                     menu::Item::Button(fl!("settings"), None, MenuAction::Settings),
-                    menu::Item::Button(fl!("keyboard-shortcuts"), None, MenuAction::Shortcuts),
-                    menu::Item::Button(fl!("about"), None, MenuAction::About),
                     menu::Item::Divider,
                     menu::Item::Button(fl!("quit"), None, MenuAction::Quit),
                 ],
@@ -980,55 +973,6 @@ impl cosmic::Application for App {
                     .into(),
             );
         }
-        if self.show_help {
-            let (mut rows, composer) = crate::shortcuts::help_rows();
-            rows.extend([
-                (
-                    "from:  to:  cc:  subject:".to_owned(),
-                    fl!("search-help-fields"),
-                ),
-                (
-                    "has:attachment  is:unread  is:starred".to_owned(),
-                    fl!("search-help-state"),
-                ),
-                (
-                    "before:2024-05-01  after:  in:folder".to_owned(),
-                    fl!("search-help-when"),
-                ),
-                (
-                    "-word  \"exact phrase\"".to_owned(),
-                    fl!("search-help-words"),
-                ),
-                ("Ctrl/Shift+click".to_owned(), fl!("select-all")),
-                ("Esc".to_owned(), fl!("close")),
-            ]);
-            rows.push((String::new(), String::new()));
-            rows.push((fl!("shortcut-while-writing"), String::new()));
-            rows.extend(composer);
-            let mut list = widget::column::with_capacity(rows.len())
-                .spacing(cosmic::theme::spacing().space_xxs);
-            for (keys, what) in rows {
-                list = list.push(
-                    widget::row::with_capacity(2)
-                        .push(
-                            widget::text::body(keys)
-                                .font(cosmic::font::mono())
-                                .width(Length::Fixed(220.0)),
-                        )
-                        .push(widget::text::body(what)),
-                );
-            }
-            let list = widget::scrollable(list).height(Length::Fixed(420.0));
-            return Some(
-                widget::dialog()
-                    .title(fl!("keyboard-shortcuts"))
-                    .control(list)
-                    .primary_action(
-                        widget::button::suggested(fl!("close")).on_press(Message::CloseHelp),
-                    )
-                    .into(),
-            );
-        }
         if let Some(id) = self.confirm_delete_folder
             && let Some(folder) = self.folders.values().flatten().find(|f| f.id == id)
         {
@@ -1059,7 +1003,9 @@ impl cosmic::Application for App {
                     .into(),
             );
         }
-        let id = self.confirm_remove?;
+        let Some(id) = self.confirm_remove else {
+            return self.settings_dialog();
+        };
         let email = self
             .accounts
             .iter()
@@ -1255,49 +1201,14 @@ impl cosmic::Application for App {
         if !self.core.window.show_context {
             return None;
         }
-        if self.about_open && self.form.is_none() {
-            return Some(context_drawer::about(
-                &self.about,
-                |url| Message::OpenLink(url.to_owned()),
-                Message::CloseDrawer,
-            ));
-        }
-        if self.outbox_open && self.form.is_none() {
+        // Only the outbox: settings and the account form are dialogs.
+        if self.outbox_open {
             return Some(
                 context_drawer::context_drawer(self.outbox_view(), Message::CloseDrawer)
                     .title(fl!("outbox")),
             );
         }
-        if self.settings_open && self.form.is_none() {
-            return Some(
-                context_drawer::context_drawer(self.settings_view(), Message::CloseDrawer)
-                    .title(fl!("settings")),
-            );
-        }
-        let form = self.form.as_ref()?;
-        let connect = if form.busy && form.uses_browser() {
-            widget::button::suggested(fl!("waiting-for-browser"))
-        } else if form.busy {
-            widget::button::suggested(fl!("connecting"))
-        } else if form.lookup == add_account::Lookup::Searching {
-            widget::button::suggested(form.connect_label())
-        } else {
-            widget::button::suggested(form.connect_label()).on_press(Message::SubmitAccount)
-        };
-        let footer = widget::row::with_capacity(3)
-            .spacing(cosmic::theme::spacing().space_xs)
-            .push(widget::space::horizontal())
-            .push(widget::button::standard(fl!("cancel")).on_press(Message::CloseDrawer))
-            .push(connect);
-        Some(
-            context_drawer::context_drawer(form.view().map(Message::Form), Message::CloseDrawer)
-                .title(if form.editing.is_some() {
-                    fl!("edit-account")
-                } else {
-                    fl!("add-account")
-                })
-                .footer(footer),
-        )
+        None
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1314,13 +1225,15 @@ impl cosmic::Application for App {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
-        if self.move_menu {
+        if self.form.is_some() {
+            // Settings (if it was open) shows again.
+            self.form = None;
+        } else if self.settings_open {
+            self.settings_open = false;
+        } else if self.move_menu {
             self.move_menu = false;
         } else if self.core.window.show_context {
-            self.form = None;
-            self.settings_open = false;
             self.outbox_open = false;
-            self.about_open = false;
             self.core.window.show_context = false;
         } else if self.composer.as_ref().is_some_and(Composer::is_blank) {
             self.composer = None;
@@ -1657,7 +1570,6 @@ impl App {
             }
             Message::OpenOutbox => {
                 self.reload_outbox();
-                self.about_open = false;
                 self.form = None;
                 self.settings_open = false;
                 self.outbox_open = true;
@@ -2449,7 +2361,6 @@ impl App {
                 self.settings.email_theme = crate::settings::EmailTheme::ALL[i.min(2)];
                 self.settings.save();
             }
-            Message::CloseHelp => self.show_help = false,
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::CloseReader => {
                 if let Some(id) = self.selected
@@ -2575,20 +2486,26 @@ impl App {
             }
             Message::SettingsTab(tab) => self.settings_tab = tab,
             Message::ToggleNotifyFolders => self.notify_folders_open = !self.notify_folders_open,
-            Message::OpenAbout => {
-                self.form = None;
-                self.settings_open = false;
-                self.outbox_open = false;
-                self.about_open = true;
-                self.core.window.show_context = true;
+            Message::OpenHelp => {
+                let task = cosmic::Application::update(self, Message::OpenSettings);
+                self.settings_tab = settings_page::SettingsTab::Shortcuts;
+                return task;
             }
             Message::OpenSettings => {
+                // From the menu: the settings themselves, not About or
+                // the shortcuts last looked at (those open their own tab).
+                if matches!(
+                    self.settings_tab,
+                    settings_page::SettingsTab::About | settings_page::SettingsTab::Shortcuts
+                ) {
+                    self.settings_tab = settings_page::SettingsTab::General;
+                }
                 self.load_signature_editor();
                 self.outbox_open = false;
-                self.about_open = false;
                 self.form = None;
                 self.settings_open = true;
-                self.core.window.show_context = true;
+                // A dialog: the side panel (outbox, account form) closes.
+                self.core.window.show_context = false;
             }
             Message::CloseRequested(id) => return cosmic::iced::window::close(id),
             Message::WindowClosed(id) => {
@@ -2901,21 +2818,17 @@ impl App {
             }
             Message::OpenAddAccount => {
                 self.form = Some(Form::default());
-                self.core.window.show_context = true;
             }
             Message::EditAccount(id) => {
                 if let Some(account) = self.accounts.iter().find(|a| a.id == id) {
                     self.form = Some(Form::for_account(account));
-                    self.settings_open = false;
                     self.account_menu = None;
-                    self.core.window.show_context = true;
                 }
             }
             Message::AccountUpdated(result) => match result {
                 Ok(account) => {
                     tracing::info!(account = account.id, "account settings saved");
                     self.form = None;
-                    self.core.window.show_context = false;
                     self.reload();
                     return self
                         .toasts
@@ -2931,10 +2844,10 @@ impl App {
                 }
             },
             Message::CloseDrawer => {
+                // Settings (a dialog) shows again once the account form
+                // closes.
                 self.form = None;
-                self.settings_open = false;
                 self.outbox_open = false;
-                self.about_open = false;
                 self.core.window.show_context = false;
             }
             Message::Form(msg) => {
@@ -3029,7 +2942,6 @@ impl App {
             Message::AccountAdded(result) => match result {
                 Ok(account) => {
                     self.form = None;
-                    self.core.window.show_context = false;
                     self.reload();
                     let Ok(service) = self.service.clone() else {
                         return Task::none();
@@ -3258,6 +3170,8 @@ impl App {
                     self.notice = Some(fl!("folder-delete-failed", name = name, error = e));
                 }
             },
+            Message::CloseSettings => self.settings_open = false,
+            Message::CloseAccountForm => self.form = None,
             Message::CancelDialog => {
                 self.confirm_delete_folder = None;
                 self.confirm_remove = None;

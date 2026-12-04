@@ -471,7 +471,7 @@ fn menu_row<'a>(icon_name: &'static str, label: String, msg: Message) -> Element
 }
 
 /// Shortens text to `max` characters with an ellipsis.
-fn ellipsize(text: &str, max: usize) -> String {
+pub fn ellipsize(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
