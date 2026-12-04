@@ -93,6 +93,37 @@ install:
 uninstall:
     rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}} {{symbolic-dst}} {{applet-dst}} {{applet-desktop-dst}}
 
+# Quits the running app, puts the new app and applet binaries in place of
+# the installed ones (sudo) and starts them again. Installing a .deb later
+# puts the packaged binaries back.
+# Build a release and swap it in for the installed Postnova (for testing)
+dev-install: build-release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Matched on the command line: process names are cut to 15 letters,
+    # the same for the app and the applet.
+    app='^(/usr/bin/)?{{name}}( |$)'
+    applet='^(/usr/bin/)?{{applet}}( |$)'
+    if pgrep -f "$app" >/dev/null; then
+        echo "Quitting Postnova…"
+        {{bin-dst}} --quit || true
+        # It may finish sending queued mail first; then it is stopped.
+        for _ in $(seq 20); do pgrep -f "$app" >/dev/null || break; sleep 0.5; done
+        if pgrep -f "$app" >/dev/null; then
+            echo "Still running after 10 s: stopping it."
+            pkill -f "$app" || true
+        fi
+    fi
+    sudo install -s -m 0755 {{target-dir}}/{{name}} {{bin-dst}}
+    sudo install -s -m 0755 {{target-dir}}/{{applet}} {{applet-dst}}
+    # The panel starts its applets again when one exits.
+    pkill -f "$applet" || true
+    setsid {{bin-dst}} --background >/dev/null 2>&1 < /dev/null &
+    sleep 3
+    pgrep -f "$applet" >/dev/null \
+        || echo "The panel did not restart the applet: log out and in, or re-add it in Panel settings."
+    echo "Installed {{bin-dst}} and {{applet-dst}}; Postnova is running in the background."
+
 # Debian package for Pop!_OS / Ubuntu: target/debian/*.deb
 deb:
     packaging/deb.sh
