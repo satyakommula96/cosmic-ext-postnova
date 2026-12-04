@@ -104,6 +104,17 @@ dev-install: build-release
     # the same for the app and the applet.
     app='^(/usr/bin/)?{{name}}( |$)'
     applet='^(/usr/bin/)?{{applet}}( |$)'
+    # Root first, so a refused password leaves the app running. sudo needs
+    # a terminal to ask; without one (e.g. Claude Code's `!`) the desktop
+    # asks instead, through pkexec, when the binaries are copied.
+    if [ -t 0 ]; then
+        sudo -v
+        as_root=(sudo)
+    else
+        command -v pkexec >/dev/null \
+            || { echo "No terminal to ask for the password: run this in a terminal."; exit 1; }
+        as_root=(pkexec)
+    fi
     if pgrep -f "$app" >/dev/null; then
         echo "Quitting Postnova…"
         {{bin-dst}} --quit || true
@@ -114,8 +125,14 @@ dev-install: build-release
             pkill -f "$app" || true
         fi
     fi
-    sudo install -s -m 0755 {{target-dir}}/{{name}} {{bin-dst}}
-    sudo install -s -m 0755 {{target-dir}}/{{applet}} {{applet-dst}}
+    # One command, so pkexec asks once. If it is refused, start the
+    # installed app again before giving up.
+    if ! "${as_root[@]}" sh -c 'install -s -m 0755 "$1" "$2" && install -s -m 0755 "$3" "$4"' sh \
+        "$PWD/{{target-dir}}/{{name}}" {{bin-dst}} "$PWD/{{target-dir}}/{{applet}}" {{applet-dst}}; then
+        echo "Not installed; starting the installed Postnova again."
+        setsid {{bin-dst}} --background >/dev/null 2>&1 < /dev/null &
+        exit 1
+    fi
     # The panel starts its applets again when one exits.
     pkill -f "$applet" || true
     setsid {{bin-dst}} --background >/dev/null 2>&1 < /dev/null &
