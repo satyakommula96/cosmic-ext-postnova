@@ -62,6 +62,9 @@ struct Applet {
     core: Core,
     mail: Mail,
     popup: Option<Id>,
+    /// Whether Postnova is running (it owns its name on the session bus).
+    /// When it is not, no mail is checked and the count may be old.
+    running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +73,8 @@ enum Message {
     Refresh,
     /// The count Postnova just announced.
     Count(u32),
+    /// Postnova started or stopped.
+    Running(bool),
     Surface(cosmic::surface::Action<Message>),
     PopupClosed(Id),
     /// Run `cosmic-ext-postnova` with these options, closing the popup.
@@ -97,6 +102,8 @@ impl cosmic::Application for Applet {
                 core,
                 mail,
                 popup: None,
+                // Until the bus says otherwise.
+                running: true,
             },
             Task::none(),
         )
@@ -122,6 +129,10 @@ impl cosmic::Application for Applet {
                         self.mail = mail;
                     }
                 }
+            }
+            Message::Running(running) => {
+                tracing::debug!(running, "Postnova running");
+                self.running = running;
             }
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
@@ -193,11 +204,14 @@ impl cosmic::Application for Applet {
                     })),
                 )),
             });
-        let tip = if self.mail.count == 0 {
+        let mut tip = if self.mail.count == 0 {
             "Postnova".to_owned()
         } else {
             format!("Postnova: {} unread", self.mail.count)
         };
+        if !self.running {
+            tip.push_str(" (not running)");
+        }
         applet
             .applet_tooltip(button, tip, self.popup.is_some(), Message::Surface, None)
             .into()
@@ -212,6 +226,7 @@ impl cosmic::Application for Applet {
         Subscription::batch([
             cosmic::iced::time::every(REFRESH).map(|_| Message::Refresh),
             Subscription::run(|| announced_counts().map(Message::Count)),
+            Subscription::run(|| running_changes().map(Message::Running)),
         ])
     }
 
@@ -252,6 +267,14 @@ impl Applet {
                 widget::container(widget::text::heading(heading))
                     .padding([spacing.space_xxs, spacing.space_s]),
             );
+        if !self.running {
+            column = column.push(
+                widget::container(widget::text::caption(
+                    "Postnova is not running, so new mail is not being checked.",
+                ))
+                .padding([0, spacing.space_s, spacing.space_xxs, spacing.space_s]),
+            );
+        }
         for m in &self.mail.recent {
             column = column.push(
                 widget::button::custom(
@@ -302,12 +325,14 @@ impl Applet {
                 "Open Postnova",
                 launch(&[]),
             ))
-            .push(widget::divider::horizontal::light())
-            .push(menu_item(
-                "application-exit-symbolic",
-                "Quit Postnova",
-                launch(&["--quit"]),
-            ))
+            .push_maybe(self.running.then(widget::divider::horizontal::light))
+            .push_maybe(self.running.then(|| {
+                menu_item(
+                    "application-exit-symbolic",
+                    "Quit Postnova",
+                    launch(&["--quit"]),
+                )
+            }))
             .into()
     }
 }
@@ -413,6 +438,37 @@ fn announced_counts() -> impl futures::Stream<Item = u32> {
         }
     })
     .flatten()
+}
+
+/// Whether Postnova is running: now, then each time it starts or stops.
+fn running_changes() -> impl futures::Stream<Item = bool> {
+    futures::stream::once(async {
+        match watch_running().await {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::info!("not following whether Postnova runs: {e}");
+                futures::stream::empty().boxed()
+            }
+        }
+    })
+    .flatten()
+}
+
+async fn watch_running() -> zbus::Result<futures::stream::BoxStream<'static, bool>> {
+    let connection = zbus::Connection::session().await?;
+    let bus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let name = zbus::names::BusName::try_from(MAIL_ID)?;
+    // Subscribe first, so a start between the two is not missed.
+    let changes = bus
+        .receive_name_owner_changed_with_args(&[(0, MAIL_ID)])
+        .await?;
+    let now = bus.name_has_owner(name).await?;
+    Ok(futures::stream::once(async move { now })
+        .chain(changes.filter_map(|signal| async move {
+            let args = signal.args().ok()?;
+            Some(args.new_owner().is_some())
+        }))
+        .boxed())
 }
 
 async fn listen() -> zbus::Result<futures::stream::BoxStream<'static, u32>> {

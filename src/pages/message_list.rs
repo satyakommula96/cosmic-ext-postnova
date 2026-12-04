@@ -21,6 +21,8 @@ pub struct ListStyle<'a> {
     pub width: f32,
     /// Selection mode: checkboxes instead of avatars; clicks pick.
     pub selecting: bool,
+    /// A mailbox is being read: an empty list is not "No messages" yet.
+    pub loading: bool,
     /// The open folder's path; its Gmail label is not shown on cards.
     pub folder_label: Option<&'a str>,
     /// Sender logos by domain, when turned on.
@@ -52,6 +54,7 @@ pub fn view<'a>(
         compact,
         width,
         selecting,
+        loading,
         folder_label,
         logos,
         window,
@@ -59,6 +62,10 @@ pub fn view<'a>(
     let spacing = cosmic::theme::spacing();
 
     if messages.is_empty() {
+        // Blank while a mailbox is read, not "No messages" for a moment.
+        if loading {
+            return widget::space::vertical().height(Length::Fill).into();
+        }
         return widget::container(widget::text::body(if searching {
             fl!("no-results")
         } else {
