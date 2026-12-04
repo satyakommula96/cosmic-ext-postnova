@@ -460,6 +460,9 @@ pub enum Message {
     SearchServer,
     ServerSearchDone(Result<usize, String>),
     SelectMailbox(Mailbox),
+    /// The list read for an opened mailbox (`App::load_messages`), with
+    /// the request's number.
+    ListLoaded(u64, Vec<MessageSummary>),
     ToggleAccount(AccountId),
     ToggleAccountMenu(AccountId),
     FolderFilter(String),
@@ -681,6 +684,10 @@ pub struct App {
     quit_when_sent: bool,
     /// Conversations picked with Ctrl/Shift-click.
     picked: HashSet<MessageId>,
+    /// Counts list reads: a list arriving from an older one is dropped.
+    list_generation: u64,
+    /// The list for the open mailbox is being read.
+    list_loading: bool,
     pick_anchor: Option<MessageId>,
     modifiers: cosmic::iced::keyboard::Modifiers,
     /// Per account: folder names and ids, for "Move to".
@@ -827,6 +834,8 @@ impl cosmic::Application for App {
             outbox: Vec::new(),
             quit_when_sent: false,
             picked: HashSet::new(),
+            list_generation: 0,
+            list_loading: false,
             pick_anchor: None,
             modifiers: cosmic::iced::keyboard::Modifiers::empty(),
             move_targets: HashMap::new(),
@@ -1813,11 +1822,12 @@ impl App {
                 self.selected = None;
                 self.composer = None;
                 self.clear_reader();
-                self.reload_messages();
                 if self.core.is_condensed() {
                     self.show_sidebar = false;
                 }
+                return self.load_messages();
             }
+            Message::ListLoaded(generation, list) => self.list_loaded(generation, list),
             Message::ToggleAccount(id) => {
                 if !self.collapsed.remove(&id) {
                     self.collapsed.insert(id);
@@ -3609,6 +3619,7 @@ impl App {
                 compact: self.settings.compact_list,
                 width: self.settings.list_width,
                 selecting: self.selecting,
+                loading: self.list_loading,
                 folder_label,
                 logos: self.settings.sender_logos.then_some(&self.logos),
                 window: self.core.main_window_id(),

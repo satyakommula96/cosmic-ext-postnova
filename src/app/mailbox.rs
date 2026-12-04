@@ -346,37 +346,77 @@ impl App {
             .map(|(a, _)| *a)
     }
 
+    /// Reads the list again, here and now (it is quick in small folders,
+    /// and callers expect it updated at once).
     pub(super) fn reload_messages(&mut self) {
         let Ok(service) = &self.service else { return };
-        let searching = !self.search.trim().is_empty();
-        let result = match self.active_mailbox() {
-            _ if searching => service.search(&self.search, SEARCH_LIMIT),
-            Some(Mailbox::Folder(id)) => service.threads(id, LIST_LIMIT),
-            Some(Mailbox::Combined(role)) => service.role_threads(role, LIST_LIMIT),
-            Some(Mailbox::Starred) => service.starred_threads(LIST_LIMIT),
-            None => service.unified_threads(LIST_LIMIT),
+        // A list still being read elsewhere is out of date now.
+        self.list_generation += 1;
+        self.list_loading = false;
+        let list = read_list(service, self.list_query());
+        self.show_list(list);
+    }
+
+    /// Reads the list on another thread, so opening a big folder does not
+    /// stall the window: the list fills in when it arrives
+    /// (`Message::ListLoaded`).
+    pub(super) fn load_messages(&mut self) -> Task<Message> {
+        let Ok(service) = self.service.clone() else {
+            return Task::none();
         };
+        self.list_generation += 1;
+        self.list_loading = true;
+        // Not the last folder's mail meanwhile: it could be acted on.
+        self.messages.clear();
+        self.picked.clear();
+        let generation = self.list_generation;
+        let query = self.list_query();
+        cosmic::task::future(async move {
+            let list = tokio::task::spawn_blocking(move || read_list(&service, query))
+                .await
+                .unwrap_or_default();
+            Message::ListLoaded(generation, list)
+        })
+    }
+
+    /// A list read by `load_messages`, unless another was asked for since.
+    pub(super) fn list_loaded(&mut self, generation: u64, list: Vec<MessageSummary>) {
+        if generation == self.list_generation {
+            self.list_loading = false;
+            self.show_list(list);
+        }
+    }
+
+    /// What the list shows: the search, or else the open mailbox.
+    fn list_query(&self) -> (Option<String>, Option<Mailbox>) {
+        let search = Some(self.search.clone()).filter(|s| !s.trim().is_empty());
+        (search, self.active_mailbox())
+    }
+
+    /// Puts a freshly read list in place, filtered, keeping the open
+    /// conversation and the picked messages that are still listed.
+    fn show_list(&mut self, list: Vec<MessageSummary>) {
+        let Ok(service) = &self.service else { return };
         let filter = self.list_filter;
         // The open conversation stays listed even once it no longer
         // matches (e.g. it was just read under the Unread filter).
         let keep = self.selected;
-        let result = result.map(|list| {
-            list.into_iter()
-                .filter(|m| {
-                    Some(m.id) == keep
-                        || match filter {
-                            ListFilter::All => true,
-                            ListFilter::Unread => m.unread,
-                            ListFilter::Starred => m.flagged,
-                        }
-                })
-                .collect::<Vec<_>>()
-        });
+        let list: Vec<_> = list
+            .into_iter()
+            .filter(|m| {
+                Some(m.id) == keep
+                    || match filter {
+                        ListFilter::All => true,
+                        ListFilter::Unread => m.unread,
+                        ListFilter::Starred => m.flagged,
+                    }
+            })
+            .collect();
         let selected_thread = self
             .selected
             .and_then(|id| self.messages.iter().find(|m| m.id == id))
             .map(|m| (m.thread_key.clone(), m.folder_id));
-        self.messages = result.unwrap_or_default();
+        self.messages = list;
         // Conversations waiting out their undo window stay hidden, or
         // read when being marked read.
         let ids_of = |read: bool| -> HashSet<MessageId> {
@@ -420,7 +460,26 @@ impl App {
             }
         }
     }
+}
 
+/// The list for `App::list_query`'s answer, from the database.
+fn read_list(
+    service: &MailService,
+    (search, mailbox): (Option<String>, Option<Mailbox>),
+) -> Vec<MessageSummary> {
+    let result = match (search, mailbox) {
+        (Some(search), _) => service.search(&search, SEARCH_LIMIT),
+        (None, Some(Mailbox::Folder(id))) => service.threads(id, LIST_LIMIT),
+        (None, Some(Mailbox::Combined(role))) => service.role_threads(role, LIST_LIMIT),
+        (None, Some(Mailbox::Starred)) => service.starred_threads(LIST_LIMIT),
+        (None, None) => service.unified_threads(LIST_LIMIT),
+    };
+    result
+        .map_err(|e| tracing::warn!("could not read the message list: {e}"))
+        .unwrap_or_default()
+}
+
+impl App {
     /// Schedules another sync while offline: after 15 s, then 30 s, 1, 2,
     /// and every 5 minutes.
     pub(super) fn retry_later(&mut self) -> Task<Message> {
