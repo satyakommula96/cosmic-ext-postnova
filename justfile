@@ -29,6 +29,11 @@ check:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
+# Which cached emails render differently than at BASE (default main), with
+# before/after PNGs in target/render-diff/png
+render-diff base='main':
+    scripts/render-diff.sh {{base}}
+
 # Stricter lints, as in the COSMIC templates (warnings only)
 check-pedantic:
     cargo clippy --workspace --all-targets -- -W clippy::pedantic
