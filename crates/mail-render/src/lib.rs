@@ -788,6 +788,12 @@ fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand:
     break_long_words_in_cells(&mut doc);
     doc.resolve(0.0);
 
+    // Cells a mobile layout turns into blocks stack, instead of vanishing.
+    if stack_block_cells(&mut doc) > 0 {
+        doc.resolve(0.0);
+        forget_former_tables(&mut doc);
+    }
+
     // Bullets of right-to-left lists go on the right.
     if rtl_list_markers_inside(&mut doc) > 0 {
         doc.resolve(0.0);
@@ -1079,6 +1085,175 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     drop(mutator);
     tracing::debug!(count = targets.len(), "expanded scroll areas");
     targets.len()
+}
+
+/// Responsive emails stack their columns on narrow screens by making table
+/// cells blocks (`@media (max-width:660px) { .stack .column {
+/// display:block } }`). A browser wraps such cells in an anonymous cell,
+/// so they stack; Blitz lays them out at no height, and the email, its
+/// sections all in such cells, comes out empty. The tables holding them
+/// become blocks throughout (row groups, rows and their other visible
+/// cells too), so the columns stack as they would on a phone. Returns how
+/// many elements changed.
+fn stack_block_cells(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    use style::values::specified::box_::Display;
+    let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
+    };
+    let display = |doc: &BaseDocument, id: NodeId| -> Option<Display> {
+        Some(doc.get_node(id)?.primary_styles()?.get_box().display)
+    };
+    let table_of = |doc: &BaseDocument, row: NodeId| -> Option<NodeId> {
+        let mut up = doc.get_node(row).and_then(|n| n.parent);
+        while let Some(p) = up {
+            if tag(doc, p).as_deref() == Some("table") {
+                return Some(p);
+            }
+            up = doc.get_node(p).and_then(|n| n.parent);
+        }
+        None
+    };
+    // A browser wraps a row's cells that are no longer cells, each run of
+    // them, in one anonymous cell. A row of such cells only (two or more)
+    // so stacks them, and its table becomes blocks; a lone one, or one
+    // beside real cells, keeps to its column and becomes a cell again.
+    let mut tables: Vec<NodeId> = Vec::new();
+    let mut cells_again: Vec<(NodeId, NodeId)> = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        if !matches!(tag(doc, id).as_deref(), Some("td" | "th")) {
+            continue;
+        }
+        let Some(shown) = display(doc, id) else {
+            continue;
+        };
+        if shown == Display::TableCell || shown == Display::None {
+            continue;
+        }
+        let Some(row) = node
+            .parent
+            .filter(|&p| tag(doc, p).as_deref() == Some("tr"))
+        else {
+            continue;
+        };
+        let Some(table) = table_of(doc, row) else {
+            continue;
+        };
+        let siblings: Vec<Display> = doc
+            .get_node(row)
+            .map(|r| {
+                r.children
+                    .iter()
+                    .filter(|&&c| matches!(tag(doc, c).as_deref(), Some("td" | "th")))
+                    .filter_map(|&c| display(doc, c))
+                    .filter(|&d| d != Display::None)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if siblings.len() >= 2 && !siblings.contains(&Display::TableCell) {
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        } else {
+            cells_again.push((id, table));
+        }
+    }
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for table in tables.iter().copied() {
+        // The table and its own row groups, rows and cells (not those of
+        // tables inside it), unless hidden.
+        let mut stack = vec![table];
+        while let Some(id) = stack.pop() {
+            let Some(t) = tag(doc, id) else { continue };
+            let own = id == table
+                || matches!(t.as_str(), "thead" | "tbody" | "tfoot" | "tr" | "td" | "th");
+            if !own || display(doc, id) == Some(Display::None) {
+                continue;
+            }
+            let style = doc
+                .get_node(id)
+                .and_then(|n| n.element_data())
+                .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .to_owned();
+            // In a table a row's or cell's height is only its least
+            // height; a block would keep it and let what is taller spill
+            // over what follows (mobile rules like `tr { height: 14px }`).
+            let least = (id != table)
+                .then(|| doc.get_node(id)?.primary_styles())
+                .flatten()
+                .and_then(|s| match s.get_position().height.clone() {
+                    style::values::computed::Size::LengthPercentage(lp) => {
+                        lp.0.to_length().map(|l| l.px())
+                    }
+                    _ => None,
+                })
+                .map(|px| format!(";height:auto !important;min-height:{px}px !important"))
+                .unwrap_or_default();
+            targets.push((id, format!("{style};display:block !important{least}")));
+            if !matches!(t.as_str(), "td" | "th")
+                && let Some(n) = doc.get_node(id)
+            {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+    }
+    // Cells of a stacked table are blocks like the rest of it.
+    for (id, table) in cells_again {
+        if tables.contains(&table) {
+            continue;
+        }
+        let style = doc
+            .get_node(id)
+            .and_then(|n| n.element_data())
+            .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        targets.push((id, format!("{style};display:table-cell !important")));
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    tracing::debug!(count = targets.len(), "stacked tables with block cells");
+    targets.len()
+}
+
+/// Blitz keeps the table data (column grid, collapsed borders) of an
+/// element laid out as a table once, even after it becomes a block, and
+/// paints its collapsed borders from it: with `border-collapse: collapse`,
+/// every row of a stacked table got the first cell's lines. Elements that
+/// are no longer table roots lose that data. Returns how many did.
+fn forget_former_tables(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::node::SpecialElementData;
+    let stale: Vec<blitz_traits::node_id::NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, node)| {
+            !node.flags.is_table_root()
+                && node
+                    .element_data()
+                    .is_some_and(|el| matches!(el.special_data, SpecialElementData::TableRoot(_)))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    for &id in &stale {
+        if let Some(el) = doc.get_node_mut(id).and_then(|n| n.element_data_mut()) {
+            el.special_data = SpecialElementData::None;
+        }
+    }
+    stale.len()
 }
 
 /// Blitz always draws `list-style-position: outside` markers to the left
@@ -2621,6 +2796,97 @@ mod tests {
             pixel(&page, 2, 2)[..3],
             [0, 255, 0],
             "no margin at the top left"
+        );
+    }
+
+    #[tokio::test]
+    async fn columns_a_mobile_layout_turns_into_blocks_stack() {
+        // Responsive emails make cells blocks on narrow screens; Blitz drew
+        // such cells at no height, so their content (here the two coloured
+        // columns, in a real email all of it) went missing.
+        let renderer = Renderer::new();
+        let cell = |bg: &str| {
+            format!(
+                r#"<td width="50%" style="display:block;width:100%;height:30px;background:{bg}"></td>"#
+            )
+        };
+        let html = format!(
+            r#"<body style="margin:0"><table width="100%"><tr><td><table width="640" style="width:100%"><tr>{}{}</tr></table></td></tr></table></body>"#,
+            cell("#00ff00"),
+            cell("#ff0000")
+        );
+        let page = renderer.render_all(19, html, opts(false)).await.unwrap();
+        let column = |rgb: [u8; 3]| (0..page.height).find(|&y| pixel(&page, 200, y)[..3] == rgb);
+        let (Some(green), Some(red)) = (column([0, 255, 0]), column([255, 0, 0])) else {
+            panic!("both columns are drawn");
+        };
+        assert!(red >= green + 25, "stacked: green at {green}, red at {red}");
+    }
+
+    #[tokio::test]
+    async fn stacked_collapsed_tables_keep_only_their_own_lines() {
+        // A collapsed table with one red line on top: once stacked (a row
+        // of block cells), every row got that line.
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><table style="width:100%;border-collapse:collapse">
+            <tr><td style="border-top:2px solid #ff0000;height:30px"></td></tr>
+            <tr><td style="display:block;height:30px"></td><td style="display:block;height:30px"></td></tr>
+            <tr><td style="height:30px"></td></tr>
+            <tr><td style="height:30px"></td></tr></table></body>"#;
+        let page = renderer
+            .render_all(20, html.into(), opts(false))
+            .await
+            .unwrap();
+        let red = (0..page.height)
+            .filter(|&y| {
+                let p = pixel(&page, 200, y);
+                p[0] > 200 && p[1] < 80 && p[2] < 80
+            })
+            .count();
+        assert!((1..=4).contains(&red), "one line, {red} red rows");
+    }
+
+    #[tokio::test]
+    async fn stacked_rows_grow_with_their_content() {
+        // Mobile rules give rows a small height, which in a table only sets
+        // the least: once stacked, a 40px green box spilled over the red
+        // row under it.
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><style>tr{height:10px !important}</style>
+            <table width="100%"><tr><td style="display:block"><div style="height:40px;background:#00ff00"></div></td><td style="display:block"></td></tr>
+            <tr><td><div style="height:20px;background:#ff0000"></div></td></tr></table></body>"#;
+        let page = renderer
+            .render_all(21, html.into(), opts(false))
+            .await
+            .unwrap();
+        let green = (0..page.height)
+            .filter(|&y| pixel(&page, 200, y)[..3] == [0, 255, 0])
+            .count();
+        assert!(green >= 38, "the green box shows whole: {green} rows");
+    }
+
+    #[tokio::test]
+    async fn a_block_cell_beside_cells_keeps_its_column() {
+        // As in a browser (Jira's logo cell): one block cell next to a real
+        // cell stays beside it, rather than stacking under it.
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><table width="100%" cellspacing="0" cellpadding="0"><tr>
+            <td><div style="height:30px;background:#ff0000"></div></td>
+            <td style="display:block;width:100px"><div style="height:30px;background:#00ff00"></div></td>
+            </tr></table></body>"#;
+        let page = renderer
+            .render_all(22, html.into(), opts(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            pixel(&page, 100, 10)[..3],
+            [255, 0, 0],
+            "text cell on the left"
+        );
+        assert_eq!(
+            pixel(&page, 350, 10)[..3],
+            [0, 255, 0],
+            "block cell beside it"
         );
     }
 
