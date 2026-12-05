@@ -3672,9 +3672,16 @@ impl App {
             )
         };
 
-        let selected = self
-            .selected
-            .and_then(|id| self.messages.iter().find(|m| m.id == id));
+        // A message opened from a tab may no longer be in the list (another
+        // folder or search shows, or a newer reply now heads its thread):
+        // its conversation, loaded when it was opened, still has it.
+        let selected = self.selected.and_then(|id| {
+            self.messages
+                .iter()
+                .find(|m| m.id == id)
+                .or_else(|| self.conversation.iter().find(|m| m.id == id))
+                .or_else(|| self.conversation.last())
+        });
         let role = selected.and_then(|m| self.roles.get(&m.folder_id).copied());
         // Built inside `responsive` so the pane's real width is known; it is
         // recorded for the next render and used to fit the email.
