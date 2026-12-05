@@ -249,8 +249,9 @@ impl App {
                     .push(icon::from_name("network-offline-symbolic").size(20))
                     .push(text)
                     .push(
-                        widget::button::standard(fl!("retry-now"))
-                            .on_press_maybe(self.syncing.is_empty().then_some(Message::RetryNow)),
+                        // Always pressable: a sync under way may be stuck
+                        // on a dead connection, and Retry starts afresh.
+                        widget::button::standard(fl!("retry-now")).on_press(Message::RetryNow),
                     ),
             )
             .padding(spacing.space_s)

@@ -77,6 +77,8 @@ pub struct MailService {
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// One sync at a time per account.
     sync_locks: Arc<Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Stops the syncs under way (see [`Self::restart_syncs`]).
+    sync_restart: Arc<tokio::sync::Notify>,
     secrets: Arc<dyn SecretStore>,
     events: broadcast::Sender<Event>,
     /// Wakes the outbox sender (a message was queued or is wanted now).
@@ -104,6 +106,7 @@ impl MailService {
             condstore: Arc::default(),
             refresh_lock: Arc::default(),
             sync_locks: Arc::default(),
+            sync_restart: Arc::default(),
             secrets,
             events: broadcast::channel(64).0,
             outbox_wake: Arc::default(),
@@ -465,15 +468,35 @@ impl MailService {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Stops every sync under way, for one started right after: when the
+    /// network comes back, or on Retry, one may be stuck waiting on a dead
+    /// connection. A stopped sync reports nothing; the new one does.
+    pub fn restart_syncs(&self) {
+        self.sync_restart.notify_waiters();
+    }
+
     pub async fn sync_account(&self, id: AccountId) -> Result<()> {
+        // Listening before the sync starts, so a restart is never missed.
+        let restart = self.sync_restart.notified();
+        tokio::pin!(restart);
+        restart.as_mut().enable();
         self.emit(Event::SyncStarted(id));
-        match self.sync_account_inner(id).await {
+        let result = tokio::select! {
+            result = self.sync_account_inner(id) => result,
+            () = restart => {
+                tracing::info!(account = id, "sync stopped, to start again");
+                return Ok(());
+            }
+        };
+        match result {
             Ok(()) => {
                 self.emit(Event::SyncFinished(id));
                 Ok(())
             }
             Err(e) if e.is_network() => {
                 tracing::info!(account = id, "sync: server not reachable: {e}");
+                // The account's other pooled connections went the same way.
+                self.pool.lock().unwrap().remove(&id);
                 self.emit(Event::SyncOffline(id));
                 Err(e)
             }
@@ -848,6 +871,10 @@ impl MailService {
     pub fn rewatch_all(&self) {
         // The network is probably back: try waiting messages too.
         self.outbox_wake.notify_one();
+        // Pooled connections are as likely dead. One used in the last
+        // minute is reused unchecked, so the next sync would wait out the
+        // read timeout on it and report being offline again.
+        self.pool.lock().unwrap().clear();
         for account in self.accounts().unwrap_or_default() {
             self.unwatch(account.id);
             self.watch(account.id);
