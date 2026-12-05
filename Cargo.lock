@@ -4426,6 +4426,7 @@ dependencies = [
  "blitz-traits",
  "data-url",
  "mail-core",
+ "parley",
  "reqwest",
  "rusqlite",
  "stylo",
