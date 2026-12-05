@@ -802,6 +802,14 @@ fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand:
         }
         doc.resolve(0.0);
     }
+    // Tables whose content needs more room than that let their cells'
+    // padding give way too.
+    for _ in 0..3 {
+        if squeeze_cell_padding(&mut doc) == 0 {
+            break;
+        }
+        doc.resolve(0.0);
+    }
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
     // are expanded to show all of their content.
@@ -1116,6 +1124,155 @@ fn rtl_list_markers_inside(doc: &mut BaseDocument) -> usize {
     targets.len()
 }
 
+/// A table's own cells (not those of tables inside it), each with its
+/// row, and how far they reach past the table's box: Blitz lets columns
+/// that need more room run past it without counting them in its scroll
+/// width.
+fn table_cells(
+    doc: &BaseDocument,
+    table: blitz_traits::node_id::NodeId,
+) -> (
+    Vec<(blitz_traits::node_id::NodeId, blitz_traits::node_id::NodeId)>,
+    f32,
+) {
+    use blitz_traits::node_id::NodeId;
+    let Some(node) = doc.get_node(table) else {
+        return (Vec::new(), 0.0);
+    };
+    let tag = |id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
+    };
+    let mut cells = Vec::new();
+    let mut right = f32::MIN;
+    let mut stack: Vec<(NodeId, Option<NodeId>)> =
+        node.children.iter().map(|&c| (c, None)).collect();
+    while let Some((id, row)) = stack.pop() {
+        match tag(id).as_deref() {
+            Some("table") | None => {}
+            Some("td" | "th") => {
+                if let Some(n) = doc.get_node(id) {
+                    right =
+                        right.max(n.absolute_position(0.0, 0.0).x + n.final_layout().size.width);
+                }
+                if let Some(row) = row {
+                    cells.push((row, id));
+                }
+            }
+            Some(t) => {
+                let row = if t == "tr" { Some(id) } else { row };
+                if let Some(n) = doc.get_node(id) {
+                    stack.extend(n.children.iter().map(|&c| (c, row)));
+                }
+            }
+        }
+    }
+    let edge = node.absolute_position(0.0, 0.0).x + node.final_layout().size.width;
+    let over = if cells.is_empty() { 0.0 } else { right - edge };
+    (cells, over)
+}
+
+/// Cell padding never shrinks below this (CSS pixels a side).
+const MIN_CELL_PADDING: f32 = 4.0;
+
+/// Tables still wider than their box once asked column widths gave way:
+/// their content needs more room than there is (seven columns of words
+/// that cannot break). A browser would let them run past their card or
+/// scroll them; here the cells' side padding shrinks, all by the same
+/// share and not below [`MIN_CELL_PADDING`], just enough to fit. Tables
+/// that would not fit even then are left as they are (they scroll
+/// sideways): cramped and still too wide is the worst of both. Returns how
+/// many cells changed.
+fn squeeze_cell_padding(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use blitz_traits::node_id::NodeId;
+    let tables: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, n)| {
+            n.element_data()
+                .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+                && !n.primary_styles().is_some_and(|s| {
+                    s.clone_table_layout() == style::computed_values::table_layout::T::Fixed
+                })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for table in tables {
+        let (cells, over) = table_cells(doc, table);
+        if over <= 1.0 {
+            continue;
+        }
+        let padding = |id: NodeId| {
+            doc.get_node(id).map_or((0.0, 0.0), |n| {
+                let p = n.final_layout().padding;
+                (p.left, p.right)
+            })
+        };
+        // The row with the most padding that can give way sets the share.
+        let spare = |row: NodeId| -> f32 {
+            cells
+                .iter()
+                .filter(|c| c.0 == row)
+                .map(|&(_, id)| {
+                    let (l, r) = padding(id);
+                    (l - MIN_CELL_PADDING).max(0.0) + (r - MIN_CELL_PADDING).max(0.0)
+                })
+                .sum()
+        };
+        let most = cells
+            .iter()
+            .map(|&(row, _)| spare(row))
+            .fold(0.0f32, f32::max);
+        if most < over + 1.0 {
+            continue;
+        }
+        let keep = ((most - over - 1.0) / most).clamp(0.0, 1.0);
+        for &(_, id) in &cells {
+            let (l, r) = padding(id);
+            let shrink = |p: f32| {
+                if p <= MIN_CELL_PADDING {
+                    p
+                } else {
+                    (MIN_CELL_PADDING + (p - MIN_CELL_PADDING) * keep).floor()
+                }
+            };
+            let (nl, nr) = (shrink(l), shrink(r));
+            if nl >= l - 0.5 && nr >= r - 0.5 {
+                continue;
+            }
+            let style = doc
+                .get_node(id)
+                .and_then(|n| n.element_data())
+                .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .to_owned();
+            targets.push((
+                id,
+                format!("{style};padding-left:{nl}px !important;padding-right:{nr}px !important"),
+            ));
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    tracing::debug!(
+        count = targets.len(),
+        "squeezed padding of overflowing tables"
+    );
+    targets.len()
+}
+
 /// Tables wider than the box holding them, where cells ask for fixed
 /// widths (`<th style="width:80px">`). A browser keeps those widths and
 /// scrolls the table inside its `overflow-x: auto` wrapper, or lets it run
@@ -1176,42 +1333,22 @@ fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
         {
             continue;
         }
-        // This table's own cells that ask for a fixed width, by row; not
-        // those of tables inside it.
-        let mut cells: Vec<(NodeId, NodeId, f32)> = Vec::new();
-        // Where the cells end: Blitz lets columns run past the table's box
-        // without counting them in its scroll width.
-        let mut right = 0.0f32;
-        let mut stack: Vec<(NodeId, Option<NodeId>)> =
-            node.children.iter().map(|&c| (c, None)).collect();
-        while let Some((id, row)) = stack.pop() {
-            match tag(doc, id).as_deref() {
-                Some("table") | None => {}
-                Some("td" | "th") => {
-                    let px = asked_width(doc, id).filter(|w| is_fixed(w)).and_then(|w| {
-                        let w = w.to_ascii_lowercase();
-                        w.strip_suffix("px")
-                            .unwrap_or(&w)
-                            .trim()
-                            .parse::<f32>()
-                            .ok()
-                    });
-                    if let Some(n) = doc.get_node(id) {
-                        right = right
-                            .max(n.absolute_position(0.0, 0.0).x + n.final_layout().size.width);
-                    }
-                    if let (Some(px), Some(row)) = (px, row) {
-                        cells.push((row, id, px));
-                    }
-                }
-                Some(t) => {
-                    let row = if t == "tr" { Some(id) } else { row };
-                    if let Some(n) = doc.get_node(id) {
-                        stack.extend(n.children.iter().map(|&c| (c, row)));
-                    }
-                }
-            }
-        }
+        // This table's own cells that ask for a fixed width, by row.
+        let (own, over) = table_cells(doc, table);
+        let cells: Vec<(NodeId, NodeId, f32)> = own
+            .into_iter()
+            .filter_map(|(row, id)| {
+                let w = asked_width(doc, id).filter(|w| is_fixed(w))?;
+                let w = w.to_ascii_lowercase();
+                let px = w
+                    .strip_suffix("px")
+                    .unwrap_or(&w)
+                    .trim()
+                    .parse::<f32>()
+                    .ok()?;
+                Some((row, id, px))
+            })
+            .collect();
         // The row asking for the most sets the columns. The widest asks
         // give way first, down to a common width, until the overflow is
         // gone: narrow columns (a count, a date) keep theirs.
@@ -1222,7 +1359,6 @@ fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
                 widths = w;
             }
         }
-        let over = right - (node.absolute_position(0.0, 0.0).x + node.final_layout().size.width);
         if widths.is_empty() || over <= 1.0 {
             continue;
         }
@@ -2486,6 +2622,36 @@ mod tests {
             [0, 255, 0],
             "no margin at the top left"
         );
+    }
+
+    #[tokio::test]
+    async fn padding_gives_way_when_that_makes_a_table_fit() {
+        // Five unbreakable 64px boxes with 12px padding a side need 440px
+        // in a 400px pane; with the padding cut they fit.
+        let renderer = Renderer::new();
+        let cell =
+            r#"<td style="padding:8px 12px"><div style="width:64px;height:10px"></div></td>"#;
+        let html = format!(
+            r#"<body style="margin:0"><table style="width:100%;border-collapse:collapse"><tr>{}</tr></table></body>"#,
+            cell.repeat(5)
+        );
+        let page = renderer.render_all(17, html, opts(false)).await.unwrap();
+        assert_eq!(page.width, 400, "fits the pane");
+    }
+
+    #[tokio::test]
+    async fn tables_padding_cannot_fit_are_left_alone() {
+        // Five 90px boxes need 450px even with no padding: the table keeps
+        // its padding and scrolls sideways, as before.
+        let renderer = Renderer::new();
+        let cell =
+            r#"<td style="padding:8px 12px"><div style="width:90px;height:10px"></div></td>"#;
+        let html = format!(
+            r#"<body style="margin:0"><table style="width:100%;border-collapse:collapse"><tr>{}</tr></table></body>"#,
+            cell.repeat(5)
+        );
+        let page = renderer.render_all(18, html, opts(false)).await.unwrap();
+        assert!(page.width >= 5 * (90 + 24), "padding kept: {}", page.width);
     }
 
     #[tokio::test]
