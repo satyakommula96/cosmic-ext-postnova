@@ -11,6 +11,9 @@ pub enum Event {
     /// A sync could not reach the server (no network): the app shows it is
     /// offline and tries again.
     SyncOffline(AccountId),
+    /// A sync was stopped to make way for a new one
+    /// ([`crate::MailService::restart_syncs`]): it reports nothing else.
+    SyncStopped(AccountId),
     /// Folders or messages of this account changed in the local cache.
     MailboxChanged(AccountId),
     /// New unread messages arrived in an inbox or one of the user's own

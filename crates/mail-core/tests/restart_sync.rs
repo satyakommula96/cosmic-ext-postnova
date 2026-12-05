@@ -42,6 +42,7 @@ async fn a_restart_stops_a_stuck_sync() {
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(account.id, "secret").unwrap();
     let service = MailService::with_db(db, secrets);
+    let mut events = service.subscribe();
 
     let sync = tokio::spawn({
         let service = service.clone();
@@ -53,4 +54,17 @@ async fn a_restart_stops_a_stuck_sync() {
     service.restart_syncs();
     let stopped = tokio::time::timeout(Duration::from_secs(2), sync).await;
     assert!(stopped.is_ok(), "the sync kept waiting after a restart");
+    // It says it stopped (so the app stops showing it as under way), and
+    // nothing about how it went.
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            mail_core::events::Event::SyncStarted(account.id),
+            mail_core::events::Event::SyncStopped(account.id),
+        ]
+    );
 }

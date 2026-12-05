@@ -585,7 +585,9 @@ pub struct App {
     conversation: Vec<MessageSummary>,
     bodies: HashMap<MessageId, BodyState>,
     expanded: HashSet<MessageId>,
-    syncing: HashSet<AccountId>,
+    /// Syncs under way per account. A count, not a flag: a sync stopped
+    /// for a new one may report after the new one has started.
+    syncing: HashMap<AccountId, u32>,
     form: Option<Form>,
     notice: Option<String>,
     /// Folder roles, to offer the right actions (e.g. "Not junk").
@@ -766,7 +768,7 @@ impl cosmic::Application for App {
             conversation: Vec::new(),
             bodies: HashMap::new(),
             expanded: HashSet::new(),
-            syncing: HashSet::new(),
+            syncing: HashMap::new(),
             form: None,
             notice: None,
             roles: HashMap::new(),
@@ -1264,16 +1266,29 @@ impl Hash for Events {
 }
 
 impl App {
+    /// One sync of the account ended, however it went.
+    fn sync_ended(&mut self, id: AccountId) {
+        if let Some(count) = self.syncing.get_mut(&id) {
+            *count -= 1;
+            if *count == 0 {
+                self.syncing.remove(&id);
+            }
+        }
+    }
+
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Core(event) => {
                 tracing::debug!(?event, "core event");
                 match event {
                     Event::SyncStarted(id) => {
-                        self.syncing.insert(id);
+                        *self.syncing.entry(id).or_default() += 1;
+                    }
+                    Event::SyncStopped(id) => {
+                        self.sync_ended(id);
                     }
                     Event::SyncFinished(id) => {
-                        self.syncing.remove(&id);
+                        self.sync_ended(id);
                         // Back online: the offline bar goes, retries stop.
                         if self.offline.remove(&id) && self.offline.is_empty() {
                             self.retry_after = None;
@@ -1281,12 +1296,12 @@ impl App {
                         }
                     }
                     Event::SyncOffline(id) => {
-                        self.syncing.remove(&id);
+                        self.sync_ended(id);
                         self.offline.insert(id);
                         return self.retry_later();
                     }
                     Event::SyncFailed(id, error) => {
-                        self.syncing.remove(&id);
+                        self.sync_ended(id);
                         // The server answered, so not offline: the error is
                         // shown instead of a bar promising retries.
                         if self.offline.remove(&id) && self.offline.is_empty() {

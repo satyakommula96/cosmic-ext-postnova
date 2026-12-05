@@ -470,7 +470,8 @@ impl MailService {
 
     /// Stops every sync under way, for one started right after: when the
     /// network comes back, or on Retry, one may be stuck waiting on a dead
-    /// connection. A stopped sync reports nothing; the new one does.
+    /// connection. A stopped sync reports only that it stopped
+    /// ([`Event::SyncStopped`]); the new one reports how it went.
     pub fn restart_syncs(&self) {
         self.sync_restart.notify_waiters();
     }
@@ -485,6 +486,7 @@ impl MailService {
             result = self.sync_account_inner(id) => result,
             () = restart => {
                 tracing::info!(account = id, "sync stopped, to start again");
+                self.emit(Event::SyncStopped(id));
                 return Ok(());
             }
         };
