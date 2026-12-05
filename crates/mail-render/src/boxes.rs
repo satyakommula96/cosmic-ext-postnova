@@ -208,3 +208,149 @@ pub(crate) fn square_one_sided_borders(doc: &mut BaseDocument) -> usize {
     drop(mutator);
     targets.len()
 }
+
+/// Blitz sizes an `inline-flex` or `inline-grid` box to its content on one
+/// line, however wide that is; a browser stops it at the width its
+/// container has, and the text inside wraps. Jira notifications set their
+/// issue title link `display: inline-flex`, so a long title ran off the
+/// page on one line and made the whole email scroll sideways. Such boxes
+/// wider than their container get `max-width: 100%`. Returns how many
+/// changed.
+pub(crate) fn fit_inline_boxes(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    use style::values::specified::box_::{Display, DisplayOutside};
+    let display = |doc: &BaseDocument, id: NodeId| -> Option<Display> {
+        Some(doc.get_node(id)?.primary_styles()?.get_box().display)
+    };
+    let targets: Vec<(NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let shown = display(doc, id)?;
+            if shown != Display::InlineFlex && shown != Display::InlineGrid {
+                return None;
+            }
+            // The block it sits in, past any inline elements around it.
+            let mut up = node.parent;
+            let container = loop {
+                let p = up?;
+                if display(doc, p)?.outside() != DisplayOutside::Inline {
+                    break doc.get_node(p)?;
+                }
+                up = doc.get_node(p)?.parent;
+            };
+            let outer = container.final_layout();
+            let room = outer.size.width
+                - outer.padding.left
+                - outer.padding.right
+                - outer.border.left
+                - outer.border.right;
+            (room > 0.0 && node.final_layout().size.width > room + 1.0).then(|| {
+                let style = node
+                    .element_data()?
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                Some((id, format!("{style};max-width:100% !important")))
+            })?
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}
+
+/// Blitz clips `text-overflow: ellipsis` text where its box ends, often
+/// mid-letter, without the "…" (a long file name in a Gmail Drive chip, a
+/// heading in a narrow column). Text that overflows such a box, a single
+/// line of left-to-right text with nothing but text inside, is cut at the
+/// last letter that leaves room for "…", which follows it. Returns how
+/// many changed.
+pub(crate) fn ellipsize_overflowing_text(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    use parley::layout::PositionedLayoutItem;
+    use style::computed_values::direction::T as Direction;
+    use style::values::computed::Overflow;
+    use style::values::specified::text::TextOverflowSide;
+    let scale = doc.viewport().scale();
+    let targets: Vec<(NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let styles = node.primary_styles()?;
+            let overflow = &styles.get_text().text_overflow;
+            let ellipsis = matches!(overflow.second, TextOverflowSide::Ellipsis)
+                || (overflow.sides_are_logical
+                    && matches!(overflow.first, TextOverflowSide::Ellipsis));
+            if !ellipsis
+                || styles.get_box().overflow_x == Overflow::Visible
+                || styles.get_inherited_box().direction == Direction::Rtl
+            {
+                return None;
+            }
+            // Only text inside, so the cut text can replace it.
+            let text_only = !node.children.is_empty()
+                && node
+                    .children
+                    .iter()
+                    .all(|&c| doc.get_node(c).is_some_and(|n| n.text_data().is_some()));
+            if !text_only {
+                return None;
+            }
+            let inline = node.element_data()?.inline_layout_data.as_ref()?;
+            let layout = &inline.layout;
+            let line = layout.lines().next()?;
+            if layout.lines().nth(1).is_some() {
+                return None;
+            }
+            let outer = node.final_layout();
+            let room = outer.size.width
+                - outer.padding.left
+                - outer.padding.right
+                - outer.border.left
+                - outer.border.right;
+            if room <= 0.0 || layout.width() / scale <= room + 0.5 {
+                return None;
+            }
+            // Room for the text before "…", about an em wide.
+            let em = styles.get_font().font_size.computed_size().px();
+            let limit = (room - em) * scale;
+            let mut cut = None;
+            'runs: for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let mut x = run.offset();
+                for cluster in run.run().clusters() {
+                    x += cluster.advance();
+                    if x > limit {
+                        cut = Some(cluster.text_range().start);
+                        break 'runs;
+                    }
+                }
+            }
+            let text = inline.text.get(..cut?)?.trim();
+            Some((id, format!("{text}…")))
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, text) in &targets {
+        // The first text child gets the cut text, the others none.
+        let children = mutator.child_ids(*id);
+        for (i, child) in children.into_iter().enumerate() {
+            mutator.set_node_text(child, if i == 0 { text } else { "" });
+        }
+    }
+    drop(mutator);
+    targets.len()
+}

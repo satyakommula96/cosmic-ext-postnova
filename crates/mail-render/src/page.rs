@@ -161,6 +161,11 @@ pub(crate) fn start(
         forget_former_tables(&mut doc);
     }
 
+    // Inline flex boxes stop at their container's width, as in a browser.
+    if fit_inline_boxes(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Bullets of right-to-left lists go on the right.
     if rtl_list_markers_inside(&mut doc) > 0 {
         doc.resolve(0.0);
@@ -184,6 +189,12 @@ pub(crate) fn start(
         doc.resolve(0.0);
     }
 
+    // Identifiers and paths in tables that still do not fit wrap at their
+    // `_`, `.` and `/`.
+    if break_identifiers_in_overflowing_tables(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Scroll areas inside the email cannot scroll in a painted page, so they
     // are expanded to show all of their content.
     if expand && expand_scroll_areas(&mut doc) > 0 {
@@ -192,6 +203,12 @@ pub(crate) fn start(
 
     // Columns too narrow for their unbreakable content get widened.
     if widen_squeezed_columns(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
+    // Text cut short by its box ends in "…", once the boxes have their
+    // final widths.
+    if ellipsize_overflowing_text(&mut doc) > 0 {
         doc.resolve(0.0);
     }
 
@@ -405,6 +422,7 @@ pub(crate) fn wide_rows(
         .collect()
 }
 
+/// The right edge of the widest laid-out element, in CSS pixels.
 pub(crate) fn natural_width(doc: &BaseDocument) -> f32 {
     if std::env::var_os("MAIL_RENDER_DEBUG_WIDTH").is_some() {
         let mut widest: Vec<(f32, String)> = doc

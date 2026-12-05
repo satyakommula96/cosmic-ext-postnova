@@ -15,6 +15,15 @@ pub(crate) fn picture_rects(doc: &BaseDocument, scale: f32) -> Vec<(u32, u32, u3
             if !matches!(tag, "img" | "svg" | "video" | "canvas" | "picture") {
                 return None;
             }
+            // An image not loaded (remote images are blocked) shows only
+            // the white page under it, which must darken with the rest.
+            if tag == "img"
+                && !el
+                    .image_data()
+                    .is_some_and(|d| !matches!(d, blitz_dom::node::ImageData::None))
+            {
+                return None;
+            }
             let pos = node.absolute_position(0.0, 0.0);
             let size = node.final_layout().size;
             if size.width < 1.0 || size.height < 1.0 {

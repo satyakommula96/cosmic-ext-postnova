@@ -5,6 +5,8 @@
 #
 #   just render-diff [base]      LIMIT=150 WIDTH=700 by default
 set -euo pipefail
+# sort and join must agree on the order of the ids, whatever the locale.
+export LC_ALL=C
 
 base=${1:-main}
 limit=${LIMIT:-150}

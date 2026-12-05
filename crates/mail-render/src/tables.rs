@@ -504,62 +504,220 @@ pub(crate) fn percent_cells_border_box(doc: &mut BaseDocument) -> usize {
     targets.len()
 }
 
-/// Table cells holding a very long word (a path, a hash) let it break
-/// anywhere. In a browser such a table would scroll sideways inside its
-/// box; a painted page cannot scroll there, so the word wraps instead.
-/// Only those cells: letting every cell break anywhere makes Blitz squeeze
-/// some columns down to a letter. Returns how many changed.
-pub(crate) fn break_long_words_in_cells(doc: &mut BaseDocument) -> usize {
-    let targets: Vec<(blitz_traits::node_id::NodeId, String)> = doc
-        .tree()
-        .iter()
-        .filter_map(|(id, node)| {
-            let el = node.element_data()?;
-            let tag: &str = el.name.local.as_ref();
-            if tag != "td" && tag != "th" {
-                return None;
+/// A zero-width space: a place a line may break, drawing nothing.
+pub(crate) const BREAK: char = '\u{200B}';
+
+/// `text` with places to break after the `_`, `.` and `/` of its words
+/// of at least `min` characters (`release_functional_gke`, a path, a
+/// dotted name), as a browser lets URLs and code wrap; `None` when none
+/// were added. Not inside numbers, and after a run (`__`) only once.
+pub(crate) fn with_break_points(text: &str, min: usize) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut changed = false;
+    for word in text.split_inclusive(char::is_whitespace) {
+        if word.trim_end().chars().count() < min {
+            out.push_str(word);
+            continue;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        for (j, &c) in chars.iter().enumerate() {
+            out.push(c);
+            let next = chars.get(j + 1).copied();
+            let Some(next) = next.filter(|n| !n.is_whitespace() && *n != BREAK) else {
+                continue;
+            };
+            // Not inside a number (`6.6155E9`, `19.548`).
+            let in_number =
+                c == '.' && next.is_ascii_digit() && j > 0 && chars[j - 1].is_ascii_digit();
+            if matches!(c, '_' | '/' | '.') && next != c && !in_number {
+                out.push(BREAK);
+                changed = true;
             }
-            // Innermost cells only: the style is inherited, and a layout
-            // cell holding a whole nested table would pass it on to it.
-            fn holds_table(doc: &BaseDocument, id: blitz_traits::node_id::NodeId) -> bool {
-                doc.get_node(id).is_some_and(|n| {
-                    n.children.iter().any(|&c| {
-                        doc.get_node(c)
-                            .and_then(|n| n.element_data())
-                            .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
-                            || holds_table(doc, c)
-                    })
-                })
-            }
-            if holds_table(doc, id) {
-                return None;
-            }
-            let long = node
-                .text_content()
-                .split(|c: char| c.is_whitespace() || c == '-')
-                .any(|word| word.chars().count() > LONG_WORD);
-            long.then(|| {
-                let style = el
-                    .attr(blitz_dom::local_name!("style"))
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches(';')
-                    .to_owned();
-                (id, format!("{style};overflow-wrap:anywhere"))
-            })
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The text nodes under `id` that are shown (not those of `<style>` or
+/// `<script>`).
+fn shown_text_nodes(
+    doc: &BaseDocument,
+    id: blitz_traits::node_id::NodeId,
+) -> Vec<blitz_traits::node_id::NodeId> {
+    let mut found = Vec::new();
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if node.text_data().is_some() {
+            found.push(id);
+        } else if !node.element_data().is_some_and(|el| {
+            matches!(
+                AsRef::<str>::as_ref(&el.name.local),
+                "style" | "script" | "title"
+            )
+        }) {
+            stack.extend(node.children.iter().copied());
+        }
+    }
+    found
+}
+
+/// Gives the text nodes under `id` places to break in their words of at
+/// least `min` characters. Returns how many changed.
+fn add_break_points(
+    doc: &mut BaseDocument,
+    id: blitz_traits::node_id::NodeId,
+    min: usize,
+) -> usize {
+    let changes: Vec<_> = shown_text_nodes(doc, id)
+        .into_iter()
+        .filter_map(|t| {
+            let text = &doc.get_node(t)?.text_data()?.content;
+            Some((t, with_break_points(text, min)?))
         })
         .collect();
     let mut mutator = doc.mutate();
-    for (id, css) in &targets {
+    for (t, text) in &changes {
+        mutator.set_node_text(*t, text);
+    }
+    drop(mutator);
+    changes.len()
+}
+
+/// Whether a node holds a table, at any depth.
+fn holds_table(doc: &BaseDocument, id: blitz_traits::node_id::NodeId) -> bool {
+    doc.get_node(id).is_some_and(|n| {
+        n.children.iter().any(|&c| {
+            doc.get_node(c)
+                .and_then(|n| n.element_data())
+                .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+                || holds_table(doc, c)
+        })
+    })
+}
+
+/// Table cells holding a very long word (a path, a hash). Its `_`, `.` and
+/// `/` become places to break; if a piece is still too long, the cell lets
+/// words break anywhere. In a browser such a table would scroll sideways
+/// inside its box; a painted page cannot scroll there, so the word wraps
+/// instead. Only those cells: letting every cell break anywhere makes
+/// Blitz squeeze some columns down to a letter. Returns how many cells
+/// changed.
+pub(crate) fn break_long_words_in_cells(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    let too_long = |text: &str| {
+        text.split(|c: char| c.is_whitespace() || c == '-' || c == BREAK)
+            .any(|word| word.chars().count() > LONG_WORD)
+    };
+    // Innermost cells only: the style is inherited, and a layout cell
+    // holding a whole nested table would pass it on to it.
+    let cells: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(id, node)| {
+            node.element_data()
+                .is_some_and(|el| matches!(AsRef::<str>::as_ref(&el.name.local), "td" | "th"))
+                && !holds_table(doc, *id)
+                && too_long(&node.text_content())
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let mut changed = 0;
+    for id in cells {
+        add_break_points(doc, id, LONG_WORD + 1);
+        changed += 1;
+        let Some(node) = doc.get_node(id) else {
+            continue;
+        };
+        if !too_long(&node.text_content()) {
+            continue;
+        }
+        let style = node
+            .element_data()
+            .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
         let name = blitz_dom::QualName::new(
             None,
             blitz_dom::Namespace::from(""),
             blitz_dom::local_name!("style"),
         );
-        mutator.set_attribute(*id, name, css);
+        doc.mutate()
+            .set_attribute(id, name, &format!("{style};overflow-wrap:anywhere"));
     }
-    drop(mutator);
-    targets.len()
+    changed
+}
+
+/// The shortest word given places to break in a table that still does not
+/// fit (see [`break_identifiers_in_overflowing_tables`]).
+const IDENTIFIER: usize = 12;
+
+/// Tables still wider than their box once columns and padding gave way:
+/// the `_`, `.` and `/` of their cells' longer words (identifiers, paths,
+/// dotted names) become places to break, so those wrap there rather than
+/// run past the card, and cells with a word that still cannot break (a
+/// commit hash) let it break anywhere. Returns how many text nodes and
+/// cells changed.
+pub(crate) fn break_identifiers_in_overflowing_tables(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    let tables: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, node)| {
+            node.element_data()
+                .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let mut cells: Vec<NodeId> = Vec::new();
+    for table in tables {
+        let (own, over) = table_cells(doc, table);
+        if over > 1.0 {
+            cells.extend(
+                own.into_iter()
+                    .map(|(_, cell)| cell)
+                    .filter(|&cell| !holds_table(doc, cell)),
+            );
+        }
+    }
+    let mut changed = 0;
+    for cell in cells {
+        changed += add_break_points(doc, cell, IDENTIFIER);
+        // What still cannot break (a commit hash) may break anywhere.
+        let Some(node) = doc.get_node(cell) else {
+            continue;
+        };
+        let unbroken = node
+            .text_content()
+            .split(|c: char| c.is_whitespace() || c == '-' || c == BREAK)
+            .any(|piece| piece.chars().count() >= 2 * IDENTIFIER);
+        if !unbroken {
+            continue;
+        }
+        let style = node
+            .element_data()
+            .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        doc.mutate()
+            .set_attribute(cell, name, &format!("{style};overflow-wrap:anywhere"));
+        changed += 1;
+    }
+    if changed > 0 {
+        tracing::debug!(count = changed, "let words in overflowing tables break");
+    }
+    changed
 }
 
 /// Table cells whose content overflows them, e.g. `white-space: nowrap`

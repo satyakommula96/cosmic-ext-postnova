@@ -4,7 +4,6 @@
 
 use super::*;
 
-/// The right edge of the widest laid-out element, in CSS pixels.
 /// Sets the text selection (see [`Renderer::select`]) and repaints the
 /// rows of painted strips where it was or now is.
 pub(crate) fn select(
@@ -59,7 +58,12 @@ pub(crate) fn select(
         doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
     }
     Selection {
-        text: doc.get_selected_text().filter(|t| !t.trim().is_empty()),
+        // Without the places to break added to identifiers (see
+        // `with_break_points`), which would come along when pasted.
+        text: doc
+            .get_selected_text()
+            .map(|t| t.replace(crate::tables::BREAK, ""))
+            .filter(|t| !t.trim().is_empty()),
         patches,
     }
 }

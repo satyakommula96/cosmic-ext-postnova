@@ -626,3 +626,116 @@ fn inlines_cid_images() {
     );
     assert_eq!(out, r#"<img src="data:image/png;base64,AQID">"#);
 }
+
+#[tokio::test]
+async fn inline_flex_titles_wrap_within_the_pane() {
+    // Jira sets its issue title link `display: inline-flex`; Blitz kept it
+    // on one line, as wide as the words, and the page scrolled sideways.
+    let renderer = Renderer::new();
+    let title = "word ".repeat(40);
+    let html = format!(
+        r#"<body style="margin:0"><div><a href="https://example.com" style="display:inline-flex;font-size:20px">{title}</a></div></body>"#
+    );
+    let page = renderer.render_all(30, html, opts(false)).await.unwrap();
+    assert_eq!(page.width, 400, "the title wraps");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identifiers_in_tables_too_wide_wrap_at_their_punctuation() {
+    // Two 30-character identifiers in monospace need about 580px; they
+    // wrap at their `_` and `.`, and copied text has them whole.
+    let renderer = Renderer::new();
+    let cell = |text: &str| format!(r#"<td style="font:16px monospace">{text}</td>"#);
+    let html = format!(
+        r#"<body style="margin:0"><table style="width:100%"><tr>{}{}</tr></table></body>"#,
+        cell("release_functional_gke.config"),
+        cell("tpcds001tb_parquet_decimal.v2")
+    );
+    let page = renderer.render_all(31, html, opts(false)).await.unwrap();
+    assert_eq!(page.width, 400, "no overflow");
+    let selection = renderer
+        .select(31, page.generation, Some(((2.0, 8.0), (300.0, 30.0))))
+        .await
+        .unwrap();
+    let text = selection.text.expect("text is selected");
+    assert!(text.contains("release_functional_gke.config"), "{text:?}");
+    assert!(!text.contains(tables::BREAK), "{text:?}");
+}
+
+#[tokio::test]
+async fn commit_hashes_in_tables_too_wide_break() {
+    // 40 hex digits have nowhere to break; in a table that cannot fit
+    // otherwise they break anywhere.
+    let renderer = Renderer::new();
+    let hash = "97f701ddb82c09f0dc7e90707d6b8489d0d8c252";
+    let html = format!(
+        r#"<body style="margin:0"><table style="width:100%"><tr><td style="font:16px monospace">{hash}</td><td style="font:16px monospace">{hash}</td></tr></table></body>"#
+    );
+    let page = renderer.render_all(32, html, opts(false)).await.unwrap();
+    assert_eq!(page.width, 400, "no overflow");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_cut_short_by_its_box_ends_in_an_ellipsis() {
+    let renderer = Renderer::new();
+    let html = r#"<body style="margin:0"><span style="display:inline-block;width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Quarterly_financial_report_final_version.xlsx</span></body>"#;
+    let page = renderer
+        .render_all(33, html.into(), opts(false))
+        .await
+        .unwrap();
+    let selection = renderer
+        .select(33, page.generation, Some(((2.0, 9.0), (148.0, 10.0))))
+        .await
+        .unwrap();
+    let text = selection.text.expect("text is selected");
+    assert!(text.trim_end().ends_with('…'), "{text:?}");
+    assert!(text.starts_with("Quarterly_fin"), "{text:?}");
+}
+
+#[test]
+fn identifiers_get_places_to_break_after_their_punctuation() {
+    let b = tables::BREAK;
+    assert_eq!(
+        tables::with_break_points("see release_functional_gke", 12).as_deref(),
+        Some(format!("see release_{b}functional_{b}gke").as_str())
+    );
+    assert_eq!(
+        tables::with_break_points("manual__2026", 12).as_deref(),
+        Some(format!("manual__{b}2026").as_str()),
+        "once after a run"
+    );
+    assert_eq!(
+        tables::with_break_points("59.279 a_b", 12),
+        None,
+        "short words stay"
+    );
+    assert_eq!(
+        tables::with_break_points("-6.615580883130165E9", 12),
+        None,
+        "nor numbers"
+    );
+    assert_eq!(
+        tables::with_break_points("trailing_ dot.", 3),
+        None,
+        "not at a word's end"
+    );
+}
+
+#[tokio::test]
+async fn blocked_images_darken_with_the_page() {
+    // A remote image not loaded showed the white page under it, as a
+    // bright box in dark mode.
+    let renderer = Renderer::new();
+    let html = r#"<body style="margin:0;background:#ffffff">
+        <img src="https://example.com/logo.png" style="display:block;width:60px;height:60px"></body>"#;
+    let options = Options {
+        dark: true,
+        ..opts(false)
+    };
+    let page = renderer.render_all(34, html.into(), options).await.unwrap();
+    let spot = pixel(&page, 30, 30);
+    assert!(
+        spot[0] < 60 && spot[1] < 60 && spot[2] < 60,
+        "dark, got {spot:?}"
+    );
+}
