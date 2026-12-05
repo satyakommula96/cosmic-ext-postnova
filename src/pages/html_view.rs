@@ -41,9 +41,25 @@ pub struct ReadyPage {
     scale: f32,
 }
 
+/// Images at or over this size reach the GPU in the background, and are
+/// not drawn until then (iced's `MAX_SYNC_SIZE` is 2 MiB): a strip shown
+/// as one image would vanish for a frame each time the selection repaints
+/// it. Strips are shown in pieces below it instead.
+const PIECE_BYTES: usize = 3 * 512 * 1024;
+
+/// Rows of a painted strip shown as one image.
+pub struct Piece {
+    pub handle: widget::image::Handle,
+    /// First row in the strip, and how many (physical pixels).
+    pub top: u32,
+    pub rows: u32,
+}
+
 /// A painted strip, in logical pixels.
 pub struct Tile {
-    pub handle: widget::image::Handle,
+    pub pieces: Vec<Piece>,
+    /// Physical width of the strip's pixels.
+    pub pixel_width: u32,
     pub width: f32,
     pub height: f32,
     /// Holds content wider than the pane: it scrolls sideways on its own.
@@ -89,7 +105,8 @@ impl ReadyPage {
             // The renderer keeps no copy, so the pixels move without one.
             let pixels = std::sync::Arc::try_unwrap(strip.pixels).unwrap_or_else(|p| (*p).clone());
             self.tiles.push(Tile {
-                handle: widget::image::Handle::from_rgba(strip.width, strip.height, pixels),
+                pieces: pieces(strip.width, strip.height, pixels),
+                pixel_width: strip.width,
                 width: strip.width as f32 / self.scale,
                 height: strip.height as f32 / self.scale,
                 wide: strip.wide,
@@ -101,31 +118,38 @@ impl ReadyPage {
     }
 
     /// Puts repainted rows (the text selection changed) into the strips.
+    /// Only the pieces those rows touch become new images.
     pub fn apply_patches(&mut self, patches: Vec<mail_render::Patch>) {
         for patch in patches {
             let Some(tile) = self.tiles.get_mut(patch.strip) else {
                 continue;
             };
-            let widget::image::Handle::Rgba {
-                width,
-                height,
-                pixels,
-                ..
-            } = &tile.handle
-            else {
-                continue;
-            };
-            let (width, height) = (*width, *height);
-            if width != patch.width || patch.top + patch.height > height {
+            let width = tile.pixel_width;
+            let row_bytes = width as usize * 4;
+            let height: u32 = tile.pieces.iter().map(|p| p.rows).sum();
+            if width != patch.width
+                || patch.top + patch.height > height
+                || patch.pixels.len() != patch.height as usize * row_bytes
+            {
                 continue;
             }
-            let mut copy = pixels.to_vec();
-            let start = (patch.top * width * 4) as usize;
-            let Some(rows) = copy.get_mut(start..start + patch.pixels.len()) else {
-                continue;
-            };
-            rows.copy_from_slice(&patch.pixels);
-            tile.handle = widget::image::Handle::from_rgba(width, height, copy);
+            let (start, end) = (patch.top, patch.top + patch.height);
+            for piece in &mut tile.pieces {
+                let (top, bottom) = (piece.top, piece.top + piece.rows);
+                if bottom <= start || top >= end {
+                    continue;
+                }
+                let widget::image::Handle::Rgba { pixels, .. } = &piece.handle else {
+                    continue;
+                };
+                let mut copy = pixels.to_vec();
+                let (from, to) = (start.max(top), end.min(bottom));
+                let dst = (from - top) as usize * row_bytes;
+                let src = (from - start) as usize * row_bytes;
+                let len = (to - from) as usize * row_bytes;
+                copy[dst..dst + len].copy_from_slice(&patch.pixels[src..src + len]);
+                piece.handle = widget::image::Handle::from_rgba(width, piece.rows, copy);
+            }
         }
     }
 
@@ -134,6 +158,34 @@ impl ReadyPage {
         let painted: f32 = self.tiles.iter().map(|t| t.height).sum();
         (self.height - painted).max(0.0)
     }
+}
+
+/// A strip's pixels (`width` × `height` RGBA) as images small enough to
+/// reach the GPU at once.
+fn pieces(width: u32, height: u32, pixels: Vec<u8>) -> Vec<Piece> {
+    let row_bytes = (width as usize * 4).max(1);
+    let rows_per_piece = (PIECE_BYTES / row_bytes).max(1) as u32;
+    if height <= rows_per_piece {
+        return vec![Piece {
+            handle: widget::image::Handle::from_rgba(width, height, pixels),
+            top: 0,
+            rows: height,
+        }];
+    }
+    let mut out = Vec::with_capacity(height.div_ceil(rows_per_piece) as usize);
+    let mut top = 0;
+    while top < height {
+        let rows = rows_per_piece.min(height - top);
+        let start = top as usize * row_bytes;
+        let bytes = pixels[start..start + rows as usize * row_bytes].to_vec();
+        out.push(Piece {
+            handle: widget::image::Handle::from_rgba(width, rows, bytes),
+            top,
+            rows,
+        });
+        top += rows;
+    }
+    out
 }
 
 impl ReadyPage {
@@ -298,13 +350,15 @@ pub fn view<'a>(
                 let mut strips = widget::column::with_capacity(run.len());
                 let mut height = 0.0;
                 for tile in run {
-                    strips = strips.push(
-                        widget::image(tile.handle.clone())
-                            .width(Length::Fixed(tile.width * factor))
-                            .height(Length::Fixed(tile.height * factor))
-                            .content_fit(cosmic::iced::ContentFit::Fill)
-                            .filter_method(filter),
-                    );
+                    for piece in &tile.pieces {
+                        strips = strips.push(
+                            widget::image(piece.handle.clone())
+                                .width(Length::Fixed(tile.width * factor))
+                                .height(Length::Fixed(piece.rows as f32 / page.scale * factor))
+                                .content_fit(cosmic::iced::ContentFit::Fill)
+                                .filter_method(filter),
+                        );
+                    }
                     height += tile.height * factor;
                 }
                 let offset = top;
@@ -387,4 +441,93 @@ pub fn toolbar<'a>(tools: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         row = row.push(t);
     }
     row.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page of one `width` × `height` strip, each row filled with its
+    /// row number.
+    fn page(width: u32, height: u32) -> ReadyPage {
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| std::iter::repeat_n((y % 251) as u8, width as usize * 4))
+            .collect();
+        ReadyPage::new(mail_render::Page {
+            key: 1,
+            generation: 1,
+            options: mail_render::Options {
+                width,
+                scale: 1.0,
+                allow_remote: false,
+                dark: false,
+            },
+            width,
+            height,
+            scale: 1.0,
+            tiles: vec![mail_render::Strip {
+                pixels: std::sync::Arc::new(pixels),
+                width,
+                height,
+                wide: false,
+            }],
+            more: false,
+            blocked: 0,
+            truncated: false,
+        })
+    }
+
+    fn row(page: &ReadyPage, y: u32) -> u8 {
+        let piece = page.tiles[0]
+            .pieces
+            .iter()
+            .find(|p| p.top <= y && y < p.top + p.rows)
+            .unwrap();
+        let widget::image::Handle::Rgba { pixels, width, .. } = &piece.handle else {
+            panic!("not pixels");
+        };
+        pixels[((y - piece.top) * width * 4) as usize]
+    }
+
+    #[test]
+    fn strips_are_shown_in_pieces_small_enough_to_draw_at_once() {
+        let page = page(1400, 4096);
+        let pieces = &page.tiles[0].pieces;
+        assert!(pieces.len() > 1);
+        assert!(
+            pieces
+                .iter()
+                .all(|p| p.rows as usize * 1400 * 4 <= PIECE_BYTES)
+        );
+        assert_eq!(pieces.iter().map(|p| p.rows).sum::<u32>(), 4096);
+        assert_eq!(
+            (row(&page, 0), row(&page, 300), row(&page, 4095)),
+            (0, 49, 79)
+        );
+    }
+
+    #[test]
+    fn a_selection_patch_across_pieces_lands_in_both() {
+        let mut page = page(1400, 4096);
+        let boundary = page.tiles[0].pieces[1].top;
+        let untouched = page.tiles[0].pieces[3].handle.id();
+        let (top, height) = (boundary - 2, 4);
+        page.apply_patches(vec![mail_render::Patch {
+            strip: 0,
+            top,
+            width: 1400,
+            height,
+            pixels: vec![250; (height * 1400 * 4) as usize],
+        }]);
+        for y in top..top + height {
+            assert_eq!(row(&page, y), 250, "row {y}");
+        }
+        assert_eq!(row(&page, top - 1), ((top - 1) % 251) as u8);
+        assert_eq!(row(&page, top + height), ((top + height) % 251) as u8);
+        assert_eq!(
+            page.tiles[0].pieces[3].handle.id(),
+            untouched,
+            "others kept"
+        );
+    }
 }
