@@ -57,7 +57,17 @@ pub const CANCELLED: &str = "cancelled";
 pub const EVICTED: &str = "the page is no longer kept";
 
 /// Light background and safe defaults under the email's own styles.
-const BASE_STYLE: &str = "<style>html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:break-word}</style>";
+const BASE_STYLE: &str = "html{background:#ffffff;color:#1f1f1f;font-family:sans-serif}body{margin:16px;overflow-wrap:break-word}";
+
+/// Blitz's default sheet and ours, parsed once. As user-agent sheets they
+/// rank below everything the email says, its old attributes included
+/// (`<body leftmargin="0">`), as a browser's own defaults do.
+fn base_stylesheets() -> Vec<blitz_dom::UserAgentStylesheet> {
+    use blitz_dom::UserAgentStylesheet;
+    static SHEET: std::sync::LazyLock<UserAgentStylesheet> =
+        std::sync::LazyLock::new(|| UserAgentStylesheet::parse(BASE_STYLE));
+    vec![UserAgentStylesheet::default_sheet(), SHEET.clone()]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
@@ -711,6 +721,29 @@ fn render(
     finish(started)
 }
 
+/// Fonts for a new document. Without one Blitz builds a fresh collection
+/// per document and looks the system fonts up again on every email; clones
+/// of one collection share that work (as Blitz's own browser does).
+fn shared_fonts() -> blitz_dom::FontContext {
+    use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+    static FONTS: std::sync::OnceLock<blitz_dom::FontContext> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = blitz_dom::FontContext {
+                source_cache: SourceCache::new_shared(),
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts: true,
+                }),
+            };
+            fonts
+                .collection
+                .register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
+            fonts
+        })
+        .clone()
+}
+
 /// Parses `html` and lays it out; allowed remote images start downloading.
 fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand: bool) -> Started {
     let scale = options.scale.max(0.5);
@@ -736,9 +769,15 @@ fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand:
         // after the first layout, and incremental relayout can then trip
         // over stale layout-tree state.
         incremental: Some(false),
+        font_ctx: Some(shared_fonts()),
+        ua_stylesheets: base_stylesheets(),
         ..Default::default()
     };
-    let source = format!("{BASE_STYLE}{}", color_emoji(html));
+    // Always parsed as HTML, as mail clients do: Blitz takes a page that
+    // starts with an XHTML doctype or `<html xmlns=...>` for XML, and most
+    // such email templates are not well-formed XML (an unclosed `<br>`
+    // swallows the rest of its block). Anything before them stops that.
+    let source = format!("<!---->{}", color_emoji(html));
     let mut doc = HtmlDocument::from_html(&source, config).into_inner();
 
     // Each layout pass costs as much as the first on long emails, so fixes
@@ -748,6 +787,16 @@ fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand:
     // Long paths and IDs in cells may break anywhere, so they fit.
     break_long_words_in_cells(&mut doc);
     doc.resolve(0.0);
+
+    // Tables wider than their box only because of the column widths they
+    // ask for let those widths give way, so they fit instead of bleeding.
+    // Text wraps anew in the narrower columns, so it may take another go.
+    for _ in 0..3 {
+        if relax_overflowing_columns(&mut doc) == 0 {
+            break;
+        }
+        doc.resolve(0.0);
+    }
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
     // are expanded to show all of their content.
@@ -1016,6 +1065,164 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     }
     drop(mutator);
     tracing::debug!(count = targets.len(), "expanded scroll areas");
+    targets.len()
+}
+
+/// Tables wider than the box holding them, where cells ask for fixed
+/// widths (`<th style="width:80px">`). A browser keeps those widths and
+/// scrolls the table inside its `overflow-x: auto` wrapper, or lets it run
+/// past its card; a painted page can do neither well, so the widest of
+/// those widths shrink, down to a common width, until the table fits. Tables
+/// that set their own fixed width, or `table-layout: fixed`, are left
+/// alone. Returns how many cells changed.
+fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use blitz_traits::node_id::NodeId;
+    let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
+    };
+    // The width an element asks for in its style or `width` attribute.
+    let asked_width = |doc: &BaseDocument, id: NodeId| -> Option<String> {
+        let el = doc.get_node(id)?.element_data()?;
+        let style = el.attr(blitz_dom::local_name!("style")).unwrap_or("");
+        style
+            .split(';')
+            .filter_map(|decl| {
+                let (prop, value) = decl.split_once(':')?;
+                prop.trim().eq_ignore_ascii_case("width").then(|| {
+                    value
+                        .trim()
+                        .trim_end_matches("!important")
+                        .trim()
+                        .to_owned()
+                })
+            })
+            .next_back()
+            .or_else(|| {
+                el.attr(blitz_dom::local_name!("width"))
+                    .map(|v| v.trim().to_owned())
+            })
+    };
+    let is_fixed = |v: &str| {
+        let v = v.to_ascii_lowercase();
+        let number = v.strip_suffix("px").unwrap_or(&v).trim();
+        number.parse::<f32>().is_ok_and(|n| n > 0.0)
+    };
+
+    let tables: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(id, _)| tag(doc, *id).as_deref() == Some("table"))
+        .map(|(id, _)| id)
+        .collect();
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for table in tables {
+        let Some(node) = doc.get_node(table) else {
+            continue;
+        };
+        if asked_width(doc, table).is_some_and(|w| is_fixed(&w))
+            || node.primary_styles().is_some_and(|s| {
+                s.clone_table_layout() == style::computed_values::table_layout::T::Fixed
+            })
+        {
+            continue;
+        }
+        // This table's own cells that ask for a fixed width, by row; not
+        // those of tables inside it.
+        let mut cells: Vec<(NodeId, NodeId, f32)> = Vec::new();
+        // Where the cells end: Blitz lets columns run past the table's box
+        // without counting them in its scroll width.
+        let mut right = 0.0f32;
+        let mut stack: Vec<(NodeId, Option<NodeId>)> =
+            node.children.iter().map(|&c| (c, None)).collect();
+        while let Some((id, row)) = stack.pop() {
+            match tag(doc, id).as_deref() {
+                Some("table") | None => {}
+                Some("td" | "th") => {
+                    let px = asked_width(doc, id).filter(|w| is_fixed(w)).and_then(|w| {
+                        let w = w.to_ascii_lowercase();
+                        w.strip_suffix("px")
+                            .unwrap_or(&w)
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
+                    });
+                    if let Some(n) = doc.get_node(id) {
+                        right = right
+                            .max(n.absolute_position(0.0, 0.0).x + n.final_layout().size.width);
+                    }
+                    if let (Some(px), Some(row)) = (px, row) {
+                        cells.push((row, id, px));
+                    }
+                }
+                Some(t) => {
+                    let row = if t == "tr" { Some(id) } else { row };
+                    if let Some(n) = doc.get_node(id) {
+                        stack.extend(n.children.iter().map(|&c| (c, row)));
+                    }
+                }
+            }
+        }
+        // The row asking for the most sets the columns. The widest asks
+        // give way first, down to a common width, until the overflow is
+        // gone: narrow columns (a count, a date) keep theirs.
+        let mut widths: Vec<f32> = Vec::new();
+        for &(row, ..) in &cells {
+            let w: Vec<f32> = cells.iter().filter(|c| c.0 == row).map(|c| c.2).collect();
+            if w.iter().sum::<f32>() > widths.iter().sum::<f32>() {
+                widths = w;
+            }
+        }
+        let over = right - (node.absolute_position(0.0, 0.0).x + node.final_layout().size.width);
+        if widths.is_empty() || over <= 1.0 {
+            continue;
+        }
+        let cut = |level: f32| widths.iter().map(|w| (w - level).max(0.0)).sum::<f32>();
+        let (mut low, mut high) = (0.0f32, widths.iter().copied().fold(0.0, f32::max));
+        for _ in 0..24 {
+            let mid = (low + high) / 2.0;
+            if cut(mid) > over + 1.0 {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let level = low.floor();
+        for (_, id, px) in cells {
+            if px <= level {
+                continue;
+            }
+            let style = doc
+                .get_node(id)
+                .and_then(|n| n.element_data())
+                .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .to_owned();
+            let css = if level >= 1.0 {
+                format!("{style};width:{level}px !important")
+            } else {
+                format!("{style};width:auto !important")
+            };
+            targets.push((id, css));
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    tracing::debug!(
+        count = targets.len(),
+        "relaxed column widths of overflowing tables"
+    );
     targets.len()
 }
 
@@ -2213,6 +2420,59 @@ mod tests {
         assert!(
             out.ends_with(r#"<style>.x{content:"📦"}</style>"#),
             "styles untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_margin_attributes_win_over_our_defaults() {
+        // Old newsletters drop the page margin with attributes; our 16px
+        // default must not put it back.
+        let renderer = Renderer::new();
+        let html = r#"<body leftmargin="0" topmargin="0"><div style="background:#00ff00;height:20px"></div></body>"#;
+        let page = renderer
+            .render_all(13, html.into(), opts(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            pixel(&page, 2, 2)[..3],
+            [0, 255, 0],
+            "no margin at the top left"
+        );
+    }
+
+    #[tokio::test]
+    async fn xhtml_templates_are_parsed_as_html() {
+        // Many email templates carry an XHTML doctype but unclosed <br>s.
+        // Parsed as XML, lines after a <br> go missing: the page must come
+        // out the same as without the doctype.
+        let renderer = Renderer::new();
+        let body =
+            r#"<body style="margin:0"><div>&copy;one<br>two<br>three</div><br>four</body></html>"#;
+        let xhtml = format!(
+            r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml">{body}"#
+        );
+        let plain = format!("<html>{body}");
+        let xhtml = renderer.render_all(14, xhtml, opts(false)).await.unwrap();
+        let plain = renderer.render_all(15, plain, opts(false)).await.unwrap();
+        assert_eq!(xhtml.height, plain.height, "every line is there");
+    }
+
+    #[tokio::test]
+    async fn columns_asking_too_much_shrink_to_fit() {
+        // Cells asking for 80px each make this table wider than its box; a
+        // browser would scroll it inside the wrapper. Here the asked widths
+        // give way, so it fits instead of running past its card.
+        let renderer = Renderer::new();
+        let th = r#"<th style="width:80px;padding:10px 12px">Count</th>"#.repeat(5);
+        let td = r#"<td style="padding:10px 12px">1</td>"#.repeat(5);
+        let html = format!(
+            r#"<body style="margin:0"><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><tr><th>Operator group</th>{th}</tr><tr><td>DPRegressionOperator</td>{td}</tr></table></div></body>"#
+        );
+        let page = renderer.render_all(12, html, opts(false)).await.unwrap();
+        assert_eq!(page.width, 400, "no overflow");
+        assert!(
+            page.tiles.iter().all(|t| !t.wide),
+            "nothing scrolls sideways"
         );
     }
 
