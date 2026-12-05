@@ -788,6 +788,11 @@ fn start(html: &str, options: Options, runtime: &tokio::runtime::Handle, expand:
     break_long_words_in_cells(&mut doc);
     doc.resolve(0.0);
 
+    // Bullets of right-to-left lists go on the right.
+    if rtl_list_markers_inside(&mut doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Tables wider than their box only because of the column widths they
     // ask for let those widths give way, so they fit instead of bleeding.
     // Text wraps anew in the narrower columns, so it may take another go.
@@ -1065,6 +1070,49 @@ fn expand_scroll_areas(doc: &mut BaseDocument) -> usize {
     }
     drop(mutator);
     tracing::debug!(count = targets.len(), "expanded scroll areas");
+    targets.len()
+}
+
+/// Blitz always draws `list-style-position: outside` markers to the left
+/// of the item, so in a right-to-left list they land off the page or
+/// under the text. Such items get `inside` markers, which are part of the
+/// first line and follow its direction to the right-hand side, as in a
+/// browser (only lines after the first wrap under the marker rather than
+/// beside it). Returns how many changed.
+fn rtl_list_markers_inside(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use style::computed_values::direction::T as Direction;
+    use style::computed_values::list_style_position::T as Position;
+    let targets: Vec<(blitz_traits::node_id::NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            let el = node.element_data()?;
+            let styles = node.primary_styles()?;
+            let rtl_outside = styles.get_box().display.is_list_item()
+                && styles.clone_direction() == Direction::Rtl
+                && styles.clone_list_style_position() == Position::Outside;
+            rtl_outside.then(|| {
+                let style = el
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                (id, format!("{style};list-style-position:inside !important"))
+            })
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
     targets.len()
 }
 
@@ -2437,6 +2485,30 @@ mod tests {
             pixel(&page, 2, 2)[..3],
             [0, 255, 0],
             "no margin at the top left"
+        );
+    }
+
+    #[tokio::test]
+    async fn bullets_of_right_to_left_lists_are_on_the_right() {
+        // Only the bullet is green (it takes the item's colour; the text is
+        // black). Blitz would draw it left of the item, off the page.
+        let renderer = Renderer::new();
+        let html = r#"<body style="margin:0"><ul dir="rtl" style="margin:0;font-size:40px"><li style="color:#00ff00"><span style="color:#000000">نص</span></li></ul></body>"#;
+        let page = renderer
+            .render_all(16, html.into(), opts(false))
+            .await
+            .unwrap();
+        let green = |x: u32, y: u32| {
+            let p = pixel(&page, x, y);
+            p[1] > 200 && p[0] < 100 && p[2] < 100
+        };
+        let found: Vec<u32> = (0..page.height)
+            .flat_map(|y| (0..page.width).filter(move |&x| green(x, y)))
+            .collect();
+        assert!(!found.is_empty(), "the bullet is drawn");
+        assert!(
+            found.iter().all(|&x| x > page.width / 2),
+            "on the right-hand side"
         );
     }
 
