@@ -261,6 +261,18 @@ pub async fn refresh(provider: &Provider, tokens: &Tokens) -> Result<Tokens> {
     Ok(fresh)
 }
 
+/// No answer from the provider: the network, not the sign-in, so a sync
+/// that needed a fresh token counts as offline and is tried again.
+fn unreachable(provider: &Provider, e: &reqwest::Error) -> Error {
+    if e.is_timeout() {
+        return Error::Timeout;
+    }
+    Error::Io(std::io::Error::other(format!(
+        "could not reach {}: {e}",
+        provider.name
+    )))
+}
+
 async fn token_request(
     provider: &Provider,
     form: &[(&str, String)],
@@ -276,12 +288,12 @@ async fn token_request(
         .body(body)
         .send()
         .await
-        .map_err(|e| Error::Auth(format!("could not reach {}: {e}", provider.name)))?;
+        .map_err(|e| unreachable(provider, &e))?;
     let status = response.status();
     let body = response
         .text()
         .await
-        .map_err(|e| Error::Auth(e.to_string()))?;
+        .map_err(|e| unreachable(provider, &e))?;
     if !status.is_success() {
         let detail = serde_json::from_str::<TokenError>(&body)
             .map(|e| e.error_description.unwrap_or(e.error))
@@ -377,6 +389,31 @@ pub fn xoauth2(user: &str, access_token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_provider_counts_as_offline() {
+        // A port nothing listens on: the connection is refused at once.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let provider = Provider {
+            name: "Test".into(),
+            auth_url: String::new(),
+            token_url: format!("http://127.0.0.1:{port}/token"),
+            scopes: Vec::new(),
+            client_id: "id".into(),
+            client_secret: None,
+        };
+        let tokens = Tokens {
+            access_token: "old".into(),
+            refresh_token: Some("refresh".into()),
+            expires_at: None,
+        };
+        let error = refresh(&provider, &tokens).await.unwrap_err();
+        assert!(error.is_network(), "{error:?}");
+    }
 
     #[test]
     fn xoauth2_format() {
