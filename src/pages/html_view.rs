@@ -218,15 +218,25 @@ impl ReadyPage {
     }
 }
 
+/// How a rendered message is shown.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    /// Fitted to the pane width instead of at 100%.
+    pub fit_width: bool,
+    /// The pointer is on one of its links.
+    pub on_link: bool,
+}
+
 pub fn view<'a>(
     id: MessageId,
     state: &'a PageState,
     remote_allowed: bool,
     available: f32,
     sender: &'a str,
-    fit_width: bool,
+    shown: Shown,
     extra_tools: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    let Shown { fit_width, on_link } = shown;
     let spacing = cosmic::theme::spacing();
     match state {
         PageState::Rendering(_) => widget::text::body(fl!("rendering")).into(),
@@ -392,7 +402,12 @@ pub fn view<'a>(
             // press or drag.
             let clickable = cosmic::iced::widget::mouse_area(sheet)
                 .on_exit(Message::PageLeave(id))
-                .interaction(cosmic::iced::mouse::Interaction::Text);
+                // A hand over links, as in a browser; text elsewhere.
+                .interaction(if on_link {
+                    cosmic::iced::mouse::Interaction::Pointer
+                } else {
+                    cosmic::iced::mouse::Interaction::Text
+                });
             let paper_color = if page.options.dark {
                 cosmic::iced::Color::from_rgb8(30, 30, 30)
             } else {

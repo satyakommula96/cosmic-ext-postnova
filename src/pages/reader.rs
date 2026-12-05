@@ -59,6 +59,8 @@ pub struct Html<'a> {
     pub dark_default: bool,
     /// What is typed in the chat view's reply bar.
     pub quick_reply: &'a str,
+    /// The message whose link the pointer is on.
+    pub on_link: Option<MessageId>,
 }
 use mail_core::compose::ReplyKind;
 
@@ -770,7 +772,10 @@ fn body_view<'a>(
                         html.remote_allowed.contains(&id),
                         html.sheet_width,
                         sender,
-                        html.fit_width.contains(&id),
+                        html_view::Shown {
+                            fit_width: html.fit_width.contains(&id),
+                            on_link: html.on_link == Some(id),
+                        },
                         tools,
                     ))
                 }
