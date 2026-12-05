@@ -516,6 +516,8 @@ pub enum Message {
     CopySelection,
     /// The pointer left a message body.
     PageLeave(MessageId),
+    /// Whether the pointer over a page is on a link (for the cursor).
+    HoverLink(MessageId, bool),
     /// Show a message as selectable text (a drag or a right click).
     SelectText(MessageId),
     /// Right click on a rendered page: copies the link under the pointer
@@ -630,6 +632,11 @@ pub struct App {
     previews_requested: HashSet<(MessageId, usize)>,
     /// Last pointer position over a rendered page, for link clicks.
     hover: Option<(MessageId, cosmic::iced::Point)>,
+    /// The page whose link the pointer is on: the cursor is a hand there.
+    on_link: Option<MessageId>,
+    /// A link lookup for the cursor is on its way, and the pointer moved
+    /// since it was asked.
+    link_probe: (bool, bool),
     /// Where the left button went down on a message body: a click opens a
     /// link, a drag selects text.
     press: Option<(MessageId, cosmic::iced::Point)>,
@@ -799,6 +806,8 @@ impl cosmic::Application for App {
             page_select: None,
             previews_requested: HashSet::new(),
             hover: None,
+            on_link: None,
+            link_probe: (false, false),
             press: None,
             subject_select: None,
             subject_press: None,
@@ -2037,6 +2046,14 @@ impl App {
                     });
                     return Task::batch([clear, self.request_selection()]);
                 }
+                return self.probe_link();
+            }
+            Message::HoverLink(id, on_link) => {
+                self.link_probe.0 = false;
+                self.on_link = (on_link && self.hover.is_some_and(|(h, _)| h == id)).then_some(id);
+                if std::mem::take(&mut self.link_probe.1) {
+                    return self.probe_link();
+                }
             }
             Message::PageSelected(id, generation, result) => {
                 let mut text = None;
@@ -2078,6 +2095,9 @@ impl App {
                     .or(Some((id, cosmic::iced::Point::ORIGIN)));
             }
             Message::PageLeave(id) => {
+                if self.on_link == Some(id) {
+                    self.on_link = None;
+                }
                 if self.press.is_some_and(|(pressed, _)| pressed == id) {
                     self.press = None;
                 }
@@ -3716,6 +3736,7 @@ impl App {
                         quick_reply: &self.quick_reply,
                         dark_default: self.settings.email_theme.dark(cosmic::theme::is_dark()),
                         secure: &self.secure,
+                        on_link: self.on_link,
                     },
                     self.settings.chat_view,
                 );
@@ -3825,6 +3846,29 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Asks the renderer whether the pointer is on a link, for the cursor,
+    /// unless an answer is on its way (the latest position is asked about
+    /// when it arrives).
+    fn probe_link(&mut self) -> Task<Message> {
+        if self.link_probe.0 {
+            self.link_probe.1 = true;
+            return Task::none();
+        }
+        let Some((id, point)) = self.hover else {
+            return Task::none();
+        };
+        let Some(((x, y), _)) = self.page_css(id, point) else {
+            self.on_link = None;
+            return Task::none();
+        };
+        self.link_probe.0 = true;
+        let renderer = self.renderer.clone();
+        cosmic::task::future(async move {
+            let on_link = renderer.link_at(id as u64, x, y).await.is_some();
+            Message::HoverLink(id, on_link)
+        })
     }
 
     /// Asks the renderer for the current selection, unless one is on its
